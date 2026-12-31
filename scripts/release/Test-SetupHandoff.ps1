@@ -17,7 +17,15 @@ try {
  Expect-Failure {[SetupHandoff]::Decrypt((PathOf 'private'),(PathOf 'public'),(PathOf 'cipher'),(PathOf 'replay-zip'),(PathOf 'replay-setup'),$ctx+'-other-attempt')}
  $bad=[IO.File]::ReadAllBytes((PathOf 'cipher'));$bad[$bad.Length-1]=$bad[$bad.Length-1] -bxor 1;[IO.File]::WriteAllBytes((PathOf 'tampered'),$bad)
  Expect-Failure {[SetupHandoff]::Decrypt((PathOf 'private'),(PathOf 'public'),(PathOf 'tampered'),(PathOf 'bad-zip'),(PathOf 'bad-setup'),$ctx)}
- 'Encrypted handoff synthetic roundtrip, wrong-key, replay and tamper tests passed.'
+ $short=$bad[0..($bad.Length-20)];[IO.File]::WriteAllBytes((PathOf 'truncated'),$short)
+ Expect-Failure {[SetupHandoff]::Decrypt((PathOf 'private'),(PathOf 'public'),(PathOf 'truncated'),(PathOf 'short-zip'),(PathOf 'short-setup'),$ctx)}
+ # Oversized candidate is rejected before encryption/read; no output admitted.
+ $oversize=[IO.File]::Create((PathOf 'oversize'))
+ try{$oversize.SetLength(8*1024*1024+1)}finally{$oversize.Dispose()}
+ Expect-Failure {[SetupHandoff]::Encrypt((PathOf 'public'),(PathOf 'oversize'),(PathOf 'setup'),(PathOf 'oversize-cipher'),$ctx)}
+ Expect-Failure {[SetupHandoff]::Decrypt((PathOf 'private'),(PathOf 'public'),(PathOf 'cipher'),(PathOf 'out-zip'),(PathOf 'out-setup'),$ctx)}
+ foreach($name in @('wrong-zip','replay-zip','bad-zip','short-zip','oversize-cipher')){if(Test-Path -LiteralPath (PathOf $name)){throw 'Invalid handoff emitted output.'}}
+ 'Encrypted handoff synthetic roundtrip, wrong-key, replay, tamper, truncation, bounds and no-overwrite tests passed.'
 }finally{
  foreach($p in Get-ChildItem -LiteralPath $d -File){[IO.File]::Delete($p.FullName)}
  [IO.Directory]::Delete($d,$false)

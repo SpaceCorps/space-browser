@@ -26,7 +26,7 @@ function Wait-SetupHandoffArtifact([string]$Kind,[string]$Destination,[int64]$Si
         $a=$match[0]
         if($a.expired -or $a.workflow_run.id.ToString() -cne $env:GITHUB_RUN_ID -or $a.workflow_run.head_sha -cne $env:SEAL -or $a.id -le 0 -or $a.size_in_bytes -lt 1 -or $a.size_in_bytes -gt $SizeLimit){throw 'Exact handoff artifact identity/size refused.'}
         $id=$a.id
-        gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name $name --dir $Destination
+        gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name $name --dir $Destination | Out-Null
         if($LASTEXITCODE -ne 0){throw 'Handoff artifact download failed.'}
         $confirm=gh api "repos/$env:GITHUB_REPOSITORY/actions/artifacts/$id"
         if($LASTEXITCODE -ne 0){throw 'Handoff artifact identity confirmation failed.'}
