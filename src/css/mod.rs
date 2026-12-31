@@ -3,7 +3,10 @@ mod cascade;
 mod selectors;
 mod syntax;
 
-pub use cascade::{Property, StyleTable, compute};
+pub use cascade::{
+    AuthorSheetCache, CacheLimits, CacheScope, CacheStats, Property, StyleTable, compute,
+    compute_cancellable,
+};
 pub use selectors::Specificity;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,12 +63,16 @@ impl Limits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidLimits,
+    InvalidCacheScope,
+    Cancelled,
     Limit(&'static str),
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidLimits => write!(f, "invalid CSS limits"),
+            Self::InvalidCacheScope => write!(f, "invalid CSS cache scope"),
+            Self::Cancelled => write!(f, "CSS computation cancelled"),
             Self::Limit(s) => write!(f, "CSS resource limit: {s}"),
         }
     }
@@ -93,16 +100,44 @@ pub struct Stats {
     pub unique_styles: usize,
     pub unique_values: usize,
 }
+/// Cooperative cancellation for an explicitly scoped style computation.
+#[derive(Clone, Default)]
+pub struct CancelToken(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release)
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
 struct Budget {
     limits: Limits,
     stats: Stats,
+    cancel: Option<CancelToken>,
 }
 impl Budget {
     fn new(limits: Limits) -> Result<Self, Error> {
-        Ok(Self {
+        Self::with_cancel(limits, None)
+    }
+    fn with_cancel(limits: Limits, cancel: Option<&CancelToken>) -> Result<Self, Error> {
+        let budget = Self {
             limits: limits.validate()?,
             stats: Stats::default(),
-        })
+            cancel: cancel.cloned(),
+        };
+        budget.check_cancel()?;
+        Ok(budget)
+    }
+    fn check_cancel(&self) -> Result<(), Error> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
     }
     fn charge(
         counter: &mut usize,
@@ -117,6 +152,7 @@ impl Budget {
         Ok(())
     }
     fn source(&mut self, n: usize) -> Result<(), Error> {
+        self.check_cancel()?;
         Self::charge(
             &mut self.stats.source_bytes,
             n,
@@ -125,12 +161,15 @@ impl Budget {
         )
     }
     fn token(&mut self) -> Result<(), Error> {
+        self.check_cancel()?;
         Self::charge(&mut self.stats.tokens, 1, self.limits.max_tokens, "tokens")
     }
     fn rule(&mut self) -> Result<(), Error> {
+        self.check_cancel()?;
         Self::charge(&mut self.stats.rules, 1, self.limits.max_rules, "rules")
     }
     fn selector(&mut self, n: usize) -> Result<(), Error> {
+        self.check_cancel()?;
         Self::charge(
             &mut self.stats.selectors,
             n,
@@ -139,6 +178,7 @@ impl Budget {
         )
     }
     fn declaration(&mut self, n: usize) -> Result<(), Error> {
+        self.check_cancel()?;
         Self::charge(
             &mut self.stats.declarations,
             n,
@@ -147,6 +187,7 @@ impl Budget {
         )
     }
     fn work(&mut self, n: usize) -> Result<(), Error> {
+        self.check_cancel()?;
         Self::charge(
             &mut self.stats.match_work,
             n,
@@ -204,4 +245,21 @@ pub fn query_basic(
         }
     }
     Ok(Some(result))
+}
+
+#[cfg(test)]
+mod cache_cancellation_tests {
+    use super::*;
+    #[test]
+    fn cooperative_cancel_is_observed_after_actual_budget_progress() {
+        let token = CancelToken::new();
+        let mut budget = Budget::with_cancel(Limits::default(), Some(&token)).unwrap();
+        budget.work(5).unwrap();
+        budget.token().unwrap();
+        token.cancel();
+        assert_eq!(budget.work(1), Err(Error::Cancelled));
+        assert_eq!(budget.token(), Err(Error::Cancelled));
+        assert_eq!(budget.stats.match_work, 5);
+        assert_eq!(budget.stats.tokens, 1);
+    }
 }

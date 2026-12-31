@@ -1,10 +1,14 @@
 use super::{
-    Budget, Error, Limits, Stats,
+    Budget, CancelToken, Error, Limits, Stats,
     selectors::{self, Key, Selector, Specificity},
     syntax::{self, Kind, Token},
 };
 use crate::html::{Document, NodeId, NodeKind};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 macro_rules! properties {
     ($($variant:ident: $name:literal,$initial:literal,$inherited:literal;)+)=> {
@@ -81,7 +85,7 @@ properties! {
 const COUNT: usize = Property::ALL.len();
 type Style = [u32; COUNT];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Pool {
     values: Vec<Arc<str>>,
     index: BTreeMap<Arc<str>, u32>,
@@ -89,6 +93,7 @@ struct Pool {
 }
 impl Pool {
     fn intern(&mut self, s: &str, b: &Budget) -> Result<u32, Error> {
+        b.check_cancel()?;
         if let Some(&id) = self.index.get(s) {
             return Ok(id);
         }
@@ -891,7 +896,33 @@ impl StyleTable {
 /// Parse embedded style elements in DOM order, then explicitly supplied local author sheets
 /// in caller order. Inline attributes attach directly; no external resource fetching occurs.
 pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTable, Error> {
-    let mut b = Budget::new(limits)?;
+    compute_internal(doc, extra, limits, None)
+}
+pub fn compute_cancellable(
+    doc: &Document,
+    extra: &[&str],
+    limits: Limits,
+    cancel: &CancelToken,
+) -> Result<StyleTable, Error> {
+    compute_internal(doc, extra, limits, Some(cancel))
+}
+fn compute_internal(
+    doc: &Document,
+    extra: &[&str],
+    limits: Limits,
+    cancel: Option<&CancelToken>,
+) -> Result<StyleTable, Error> {
+    let (sheet, pool, b) = prepare(doc, extra, limits, cancel)?;
+    finish(doc, &sheet, pool, b)
+}
+// Original scan/parse order remains the uncached reference and miss path.
+fn prepare(
+    doc: &Document,
+    extra: &[&str],
+    limits: Limits,
+    cancel: Option<&CancelToken>,
+) -> Result<(Sheet, Pool, Budget), Error> {
+    let mut b = Budget::with_cancel(limits, cancel)?;
     let mut sheet = Sheet::default();
     let mut pool = Pool::default();
     for (i, node) in doc.nodes().iter().enumerate() {
@@ -953,6 +984,15 @@ pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTa
         stylesheet(css, &mut sheet, &mut pool, &mut b)?;
     }
     b.stats.indexed_selectors = sheet.indexed.len();
+    Ok((sheet, pool, b))
+}
+fn finish(
+    doc: &Document,
+    sheet: &Sheet,
+    mut pool: Pool,
+    mut b: Budget,
+) -> Result<StyleTable, Error> {
+    b.check_cancel()?;
     let mut initial = [0; COUNT];
     for &p in Property::ALL {
         initial[p.index()] = pool.intern(p.initial(), &b)?;
@@ -975,21 +1015,21 @@ pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTa
             .map(|s| styles[(s - 1) as usize])
             .unwrap_or(initial);
         let mut winners = [None; COUNT];
-        apply_candidates(&sheet.universal, &sheet, doc, id, &mut winners, &mut b)?;
+        apply_candidates(&sheet.universal, sheet, doc, id, &mut winners, &mut b)?;
         if let Some(candidates) = sheet.tags.get(name) {
-            apply_candidates(candidates, &sheet, doc, id, &mut winners, &mut b)?;
+            apply_candidates(candidates, sheet, doc, id, &mut winners, &mut b)?;
         }
         if let Some(name) = selectors::attribute(attributes, "id", &mut b)? {
             b.work(name.len())?;
             if let Some(candidates) = sheet.ids.get(name) {
-                apply_candidates(candidates, &sheet, doc, id, &mut winners, &mut b)?;
+                apply_candidates(candidates, sheet, doc, id, &mut winners, &mut b)?;
             }
         }
         if let Some(classes) = selectors::attribute(attributes, "class", &mut b)? {
             b.work(classes.len())?;
             for class in selectors::classes(classes) {
                 if let Some(candidates) = sheet.classes.get(class) {
-                    apply_candidates(candidates, &sheet, doc, id, &mut winners, &mut b)?;
+                    apply_candidates(candidates, sheet, doc, id, &mut winners, &mut b)?;
                 }
             }
         }
@@ -1064,6 +1104,7 @@ pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTa
     let mut values = Vec::new();
     let mut bytes = 0usize;
     for style in &mut styles {
+        b.check_cancel()?;
         for v in style {
             let old = *v as usize;
             if map[old] == u32::MAX {
@@ -1076,6 +1117,7 @@ pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTa
             *v = map[old];
         }
     }
+    b.check_cancel()?;
     b.stats.unique_styles = styles.len();
     b.stats.unique_values = values.len();
     Ok(StyleTable {
@@ -1085,4 +1127,430 @@ pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTa
         stats: b.stats,
         value_bytes: bytes,
     })
+}
+/// Explicit host-provided source/parse identity. Not a permission, CSP or SRI
+/// validator. The trusted caller still verifies raw source and origin before
+/// supplying it, and must change policy identity if parse authorization changes.
+#[derive(Clone, Eq, PartialEq)]
+pub struct CacheScope {
+    origin: String,
+    base: String,
+    policy: String,
+}
+impl std::fmt::Debug for CacheScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheScope").finish_non_exhaustive()
+    }
+}
+impl CacheScope {
+    pub fn new(origin: &str, base: &str, policy: &str) -> Result<Self, Error> {
+        if [(origin, 512), (base, 4096), (policy, 512)]
+            .iter()
+            .any(|(s, max)| {
+                s.is_empty()
+                    || s.len() > *max
+                    || !s.is_ascii()
+                    || s.bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            })
+        {
+            return Err(Error::InvalidCacheScope);
+        }
+        Ok(Self {
+            origin: origin.into(),
+            base: base.into(),
+            policy: policy.into(),
+        })
+    }
+    fn bytes(&self) -> usize {
+        self.origin.len() + self.base.len() + self.policy.len()
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct CacheLimits {
+    pub entries: usize,
+    pub max_source_bytes: usize,
+    pub max_sources: usize,
+    pub max_retained_cost: usize,
+}
+impl Default for CacheLimits {
+    fn default() -> Self {
+        Self {
+            entries: 4,
+            max_source_bytes: 512 * 1024,
+            max_sources: 64,
+            max_retained_cost: 8 * 1024 * 1024,
+        }
+    }
+}
+impl CacheLimits {
+    fn validate(self) -> Result<Self, Error> {
+        if self.entries == 0
+            || self.entries > 16
+            || self.max_source_bytes == 0
+            || self.max_source_bytes > 4 * 1024 * 1024
+            || self.max_sources == 0
+            || self.max_sources > 256
+            || self.max_retained_cost == 0
+            || self.max_retained_cost > 64 * 1024 * 1024
+        {
+            return Err(Error::InvalidLimits);
+        }
+        Ok(self)
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub bypasses: u64,
+    pub evictions: u64,
+    pub parsed_source_bytes: u64,
+    pub reused_source_bytes: u64,
+    pub entries: usize,
+    pub retained_source_bytes: usize,
+    pub retained_cost: usize,
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SourceKind {
+    Embedded,
+    External,
+}
+struct SourceRef<'a> {
+    kind: SourceKind,
+    text: Cow<'a, str>,
+}
+struct SourceOwned {
+    kind: SourceKind,
+    text: String,
+}
+struct Scan<'a> {
+    sources: Vec<SourceRef<'a>>,
+    bytes: usize,
+    budget: Budget,
+}
+/// Scan the same eligible embedded nodes/attributes and ordered external
+/// sources as the reference preparation. No parser invocation on a hit.
+/// If cache admission caps are exceeded, use the reference path directly.
+fn scan_sources<'a>(
+    doc: &'a Document,
+    extra: &'a [&'a str],
+    limits: Limits,
+    cache: CacheLimits,
+    cancel: Option<&CancelToken>,
+) -> Result<Option<Scan<'a>>, Error> {
+    let mut budget = Budget::with_cancel(limits, cancel)?;
+    let mut sources = Vec::new();
+    let mut bytes = 0usize;
+    for (i, node) in doc.nodes().iter().enumerate() {
+        budget.work(1)?;
+        if let NodeKind::Element { name, attributes } = &node.kind
+            && name == "style"
+        {
+            let css_type = selectors::attribute(attributes, "type", &mut budget)?
+                .unwrap_or("")
+                .trim();
+            let media = selectors::attribute(attributes, "media", &mut budget)?
+                .unwrap_or("")
+                .trim();
+            let disabled = selectors::attribute(attributes, "disabled", &mut budget)?.is_some();
+            if disabled
+                || (!css_type.is_empty() && !css_type.eq_ignore_ascii_case("text/css"))
+                || (!media.is_empty()
+                    && !media.eq_ignore_ascii_case("all")
+                    && !media.eq_ignore_ascii_case("screen"))
+            {
+                budget.stats.skipped_style_elements += 1;
+                continue;
+            }
+            if sources.len() >= cache.max_sources {
+                return Ok(None);
+            }
+            let id = NodeId::from_index(i as u32).unwrap();
+            let mut size = 0usize;
+            let mut pieces = 0;
+            let mut only = "";
+            for child in doc.children(id) {
+                budget.check_cancel()?;
+                if let Some(NodeKind::Text(s)) = doc.node(child).map(|n| &n.kind) {
+                    size = size
+                        .checked_add(s.len())
+                        .ok_or(Error::Limit("source bytes"))?;
+                    if size > cache.max_source_bytes.saturating_sub(bytes)
+                        || size > limits.max_source_bytes.saturating_sub(bytes)
+                    {
+                        return Ok(None);
+                    }
+                    pieces += 1;
+                    only = s;
+                }
+            }
+            let text = if pieces <= 1 {
+                Cow::Borrowed(only)
+            } else {
+                let mut text = String::with_capacity(size);
+                for child in doc.children(id) {
+                    budget.check_cancel()?;
+                    if let Some(NodeKind::Text(s)) = doc.node(child).map(|n| &n.kind) {
+                        text.push_str(s)
+                    }
+                }
+                Cow::Owned(text)
+            };
+            bytes += size;
+            sources.push(SourceRef {
+                kind: SourceKind::Embedded,
+                text,
+            });
+        }
+    }
+    for text in extra {
+        budget.work(1)?;
+        if sources.len() >= cache.max_sources
+            || text.len() > cache.max_source_bytes.saturating_sub(bytes)
+            || text.len() > limits.max_source_bytes.saturating_sub(bytes)
+        {
+            return Ok(None);
+        }
+        bytes += text.len();
+        sources.push(SourceRef {
+            kind: SourceKind::External,
+            text: Cow::Borrowed(*text),
+        });
+    }
+    if sources.is_empty() || bytes == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Scan {
+        sources,
+        bytes,
+        budget,
+    }))
+}
+struct Prepared {
+    sheet: Sheet,
+    pool: Pool,
+    parse_stats: Stats,
+}
+struct CacheEntry {
+    scope: CacheScope,
+    limits: Limits,
+    sources: Vec<SourceOwned>,
+    source_bytes: usize,
+    weight: usize,
+    prepared: Prepared,
+}
+impl CacheEntry {
+    fn matches(&self, scope: &CacheScope, limits: Limits, scan: &Scan<'_>) -> bool {
+        self.scope == *scope
+            && self.limits == limits
+            && self.source_bytes == scan.bytes
+            && self.sources.len() == scan.sources.len()
+            && self
+                .sources
+                .iter()
+                .zip(&scan.sources)
+                .all(|(a, b)| a.kind == b.kind && a.text == b.text.as_ref())
+    }
+}
+fn retained_cost(
+    sheet: &Sheet,
+    pool: &Pool,
+    source_bytes: usize,
+    source_count: usize,
+    scope_bytes: usize,
+) -> usize {
+    use std::mem::size_of;
+    let mut weight = 4096usize
+        .saturating_add(source_bytes)
+        .saturating_add(scope_bytes)
+        .saturating_add(source_count.saturating_mul(size_of::<SourceOwned>()))
+        .saturating_add(
+            sheet
+                .rules
+                .capacity()
+                .saturating_mul(size_of::<Vec<Declaration>>()),
+        )
+        .saturating_add(
+            sheet
+                .indexed
+                .capacity()
+                .saturating_mul(size_of::<Indexed>()),
+        )
+        .saturating_add(
+            sheet
+                .universal
+                .capacity()
+                .saturating_mul(size_of::<usize>()),
+        );
+    for rule in &sheet.rules {
+        weight = weight.saturating_add(rule.capacity().saturating_mul(size_of::<Declaration>()));
+    }
+    for item in &sheet.indexed {
+        weight = weight.saturating_add(item.selector.retained_dynamic_bytes());
+    }
+    for map in [&sheet.tags, &sheet.ids, &sheet.classes] {
+        for (k, v) in map {
+            weight = weight
+                .saturating_add(128)
+                .saturating_add(k.capacity())
+                .saturating_add(v.capacity().saturating_mul(size_of::<usize>()));
+        }
+    }
+    weight
+        .saturating_add(pool.bytes)
+        .saturating_add(pool.values.capacity().saturating_mul(size_of::<Arc<str>>()))
+        .saturating_add(pool.index.len().saturating_mul(128))
+}
+/// Bounded, opt-in, per-host in-memory LRU of the actual indexed author sheet
+/// and interned values. Exact ordered raw source and scope identity, no global
+/// sharing; inline style, DOM matching, inheritance and final intern table
+/// always recompute via the same reference cascade.
+pub struct AuthorSheetCache {
+    limits: CacheLimits,
+    entries: VecDeque<CacheEntry>,
+    stats: CacheStats,
+}
+impl Default for AuthorSheetCache {
+    fn default() -> Self {
+        Self::new(CacheLimits::default()).expect("valid default CSS cache limits")
+    }
+}
+impl AuthorSheetCache {
+    pub fn new(limits: CacheLimits) -> Result<Self, Error> {
+        Ok(Self {
+            limits: limits.validate()?,
+            entries: VecDeque::new(),
+            stats: CacheStats::default(),
+        })
+    }
+    pub fn stats(&self) -> CacheStats {
+        self.stats
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.stats.entries = 0;
+        self.stats.retained_cost = 0;
+        self.stats.retained_source_bytes = 0;
+    }
+    fn insert(&mut self, entry: CacheEntry) {
+        if entry.weight > self.limits.max_retained_cost
+            || entry.source_bytes > self.limits.max_source_bytes
+        {
+            return;
+        }
+        while self.entries.len() >= self.limits.entries
+            || self.stats.retained_cost.saturating_add(entry.weight) > self.limits.max_retained_cost
+            || self
+                .stats
+                .retained_source_bytes
+                .saturating_add(entry.source_bytes)
+                > self.limits.max_source_bytes
+        {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.stats.retained_cost -= old.weight;
+            self.stats.retained_source_bytes -= old.source_bytes;
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+        }
+        self.stats.retained_cost += entry.weight;
+        self.stats.retained_source_bytes += entry.source_bytes;
+        self.entries.push_back(entry);
+        self.stats.entries = self.entries.len();
+    }
+    pub fn compute(
+        &mut self,
+        scope: &CacheScope,
+        doc: &Document,
+        extra: &[&str],
+        limits: Limits,
+        cancel: Option<&CancelToken>,
+    ) -> Result<StyleTable, Error> {
+        let scan = match scan_sources(doc, extra, limits, self.limits, cancel) {
+            Ok(Some(scan)) => scan,
+            Ok(None) | Err(Error::Limit(_)) => {
+                self.stats.bypasses = self.stats.bypasses.saturating_add(1);
+                return compute_internal(doc, extra, limits, cancel);
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|e| e.matches(scope, limits, &scan))
+        {
+            let entry = self.entries.remove(index).expect("located CSS cache entry");
+            self.stats.hits = self.stats.hits.saturating_add(1);
+            self.stats.reused_source_bytes = self
+                .stats
+                .reused_source_bytes
+                .saturating_add(scan.bytes as u64);
+            let mut budget = scan.budget;
+            let scan_work = budget.stats.match_work;
+            let skipped = budget.stats.skipped_style_elements;
+            budget.stats = entry.prepared.parse_stats;
+            // Charge all original parse counters and work even when CPU parse
+            // is reused. Same limits and outcome as the reference cascade.
+            budget.stats.skipped_style_elements += skipped;
+            let result = budget.work(scan_work).and_then(|_| {
+                finish(
+                    doc,
+                    &entry.prepared.sheet,
+                    entry.prepared.pool.clone(),
+                    budget,
+                )
+            });
+            self.entries.push_back(entry);
+            return result;
+        }
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        let (sheet, pool, budget) = prepare(doc, extra, limits, cancel)?;
+        self.stats.parsed_source_bytes = self
+            .stats
+            .parsed_source_bytes
+            .saturating_add(budget.stats.source_bytes as u64);
+        let mut parse_stats = budget.stats;
+        let (Some(parse_work), Some(parse_skipped)) = (
+            parse_stats
+                .match_work
+                .checked_sub(scan.budget.stats.match_work),
+            parse_stats
+                .skipped_style_elements
+                .checked_sub(scan.budget.stats.skipped_style_elements),
+        ) else {
+            return finish(doc, &sheet, pool, budget);
+        };
+        parse_stats.match_work = parse_work;
+        parse_stats.skipped_style_elements = parse_skipped;
+        let weight = retained_cost(&sheet, &pool, scan.bytes, scan.sources.len(), scope.bytes());
+        if weight > self.limits.max_retained_cost {
+            return finish(doc, &sheet, pool, budget);
+        }
+        let result = finish(doc, &sheet, pool.clone(), budget)?;
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
+        let sources = scan
+            .sources
+            .into_iter()
+            .map(|s| SourceOwned {
+                kind: s.kind,
+                text: s.text.into_owned(),
+            })
+            .collect();
+        self.insert(CacheEntry {
+            scope: scope.clone(),
+            limits,
+            sources,
+            source_bytes: scan.bytes,
+            weight,
+            prepared: Prepared {
+                sheet,
+                pool,
+                parse_stats,
+            },
+        });
+        Ok(result)
+    }
 }

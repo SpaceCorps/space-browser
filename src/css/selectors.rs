@@ -43,6 +43,39 @@ pub(crate) struct Selector {
     combinators: Vec<Combinator>,
     pub specificity: Specificity,
 }
+impl Selector {
+    /// Dynamic selector buffers retained by the parsed-author cache. Header
+    /// storage is counted by the containing Indexed vector.
+    pub(crate) fn retained_dynamic_bytes(&self) -> usize {
+        let mut bytes = self
+            .parts
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Compound>())
+            .saturating_add(
+                self.combinators
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Combinator>()),
+            );
+        for part in &self.parts {
+            bytes = bytes
+                .saturating_add(part.tag.as_ref().map_or(0, String::capacity))
+                .saturating_add(
+                    part.simples
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Simple>()),
+                );
+            for simple in &part.simples {
+                bytes = bytes.saturating_add(match simple {
+                    Simple::Id(s) | Simple::Class(s) => s.capacity(),
+                    Simple::Attribute { name, value, .. } => {
+                        name.capacity().saturating_add(value.capacity())
+                    }
+                });
+            }
+        }
+        bytes
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
     Universal,
