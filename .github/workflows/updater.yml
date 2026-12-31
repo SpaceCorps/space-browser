@@ -43,7 +43,11 @@ jobs:
           $tamperSha=(Get-FileHash -LiteralPath $tampered -Algorithm SHA256).Hash.ToLowerInvariant()
           cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $tampered 0.1.0 $tamperSha
           if ($LASTEXITCODE -eq 0) { throw 'Tampered signed Setup accepted.' }
+      - name: Actual official public update discovery and byte download (no install)
+        shell: pwsh
+        run: cargo run --locked --manifest-path updater/Cargo.toml --example probe_release
       - name: Type-check actual native shell integration
+        if: always()
         shell: pwsh
         run: |
           cargo check --locked --manifest-path native_shell/Cargo.toml --all-targets

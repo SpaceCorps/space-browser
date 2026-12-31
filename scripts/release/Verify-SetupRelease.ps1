@@ -4,7 +4,7 @@
  [Parameter(Mandatory)][string]$UnsignedSha256,[Parameter(Mandatory)][string]$Publisher,
  [Parameter(Mandatory)][string]$AssetDirectory,[Parameter(Mandatory)][string]$ManifestSha256,
  [Parameter(Mandatory)][string]$WorkDirectory,[Parameter(Mandatory)][string]$AttestationBundle,
- [Parameter(Mandatory)][string]$TrustedRoot,[Parameter(Mandatory)][string]$SignedUninstallerSha256
+ [Parameter(Mandatory)][string]$TrustedRoot,[Parameter(Mandatory)][string]$SignedUninstallerSha256, [string]$PreviousSetup=''
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -42,6 +42,42 @@ $portableExe=Join-Path $compilerLicenseFixture 'space-browser.exe'
 Assert-ExePublisher $portableExe $signTool $Publisher
 Assert-ExeVersion $portableExe $Tag $Commit
 Assert-Render $portableExe (Join-Path $WorkDirectory 'portable.ppm')
+$profileCanary=$null
+if($Tag -ceq 'v0.1.1'){
+    if(-not $PreviousSetup -or (Get-FileHash -LiteralPath $PreviousSetup -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'd56daf2b4c0d6bec7abcc684f1d90352a6e0bc1a67b5b297ec4077d7e06133ff'){throw 'Exact publicly released v0.1.0 upgrade fixture required.'}
+    Assert-ExePublisher $PreviousSetup $signTool $Publisher
+    $oldResult=Invoke-CleanCandidate $PreviousSetup @('/S') 120000
+    if($oldResult.ExitCode -ne 0){throw 'Previous signed release fixture install failed.'}
+    $oldExe=Join-Path $install 'space-browser.exe'
+    $oldEntry=Get-ItemProperty -LiteralPath $registry
+    if($oldEntry.InstallLocation -cne $install -or $oldEntry.DisplayVersion -cne '0.1.0' -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'){throw 'Exact previous application identity mismatch.'}
+    Assert-ExePublisher $oldExe $signTool $Publisher
+    Assert-ExeVersion $oldExe v0.1.0 227ca89ec322cfc851cdb6e28ab0ede67ddb6e2f
+    # Owned user data outside installed payload must remain across upgrade and uninstall.
+    $profileDir=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SpaceCorps/SpaceBrowser'
+    [void](New-Item -ItemType Directory -Path $profileDir -Force)
+    $profileCanary=Join-Path $profileDir ('hosted-upgrade-canary-'+[guid]::NewGuid().ToString('N'))
+    [IO.File]::WriteAllText($profileCanary,'preserve-profile')
+    $unknown=Join-Path $install 'hosted-owned-canary.txt'
+    [IO.File]::WriteAllText($unknown,'preserve-existing')
+    $rejected=Invoke-CleanCandidate $setup @('/S') 120000
+    if($rejected.ExitCode -eq 0 -or (Get-Content -Raw -LiteralPath $unknown) -cne 'preserve-existing' -or (Get-ItemProperty -LiteralPath $registry).DisplayVersion -cne '0.1.0' -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'){throw 'Upgrade failed to preserve unknown file/previous owned registration.'}
+    [IO.File]::Delete($unknown)
+    # Model a second updater-enabled browser's real shared read handle; installer
+    # must refuse replacement rather than close or overwrite another instance.
+    $lockDir=Join-Path $profileDir 'updates'
+    [void](New-Item -ItemType Directory -Path $lockDir -Force)
+    $lockPath=Join-Path $lockDir 'running.lock'
+    if(Test-Path -LiteralPath $lockPath){throw 'Expected fresh test run lock.'}
+    [IO.File]::WriteAllBytes($lockPath,[byte[]]@())
+    $held=[IO.File]::Open($lockPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try{
+       $locked=Invoke-CleanCandidate $setup @('/S') 120000
+       if($locked.ExitCode -eq 0 -or (Get-ItemProperty -LiteralPath $registry).DisplayVersion -cne '0.1.0' -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'){throw 'Upgrade failed to respect shared running lock.'}
+    }finally{$held.Dispose()}
+    'Actual signed v0.1.0 installed; unsafe upgrade refused and old binary, registry, user file and shared running lock preserved.'
+    'Actual signed v0.1.0 installed; unsafe upgrade refused and old binary, registration and user file preserved.'
+}
 $result=Invoke-CleanCandidate $setup @('/S') 120000
 if($result.ExitCode -ne 0){throw 'Installer exited unsuccessfully.'}
 $exe=Join-Path $install 'space-browser.exe';$uninstaller=Join-Path $install 'uninstall.exe'
@@ -55,6 +91,7 @@ if($LASTEXITCODE -ne 0){throw 'Installed payload differs from attested browser.'
 Assert-ExePublisher $exe $signTool $Publisher
 Assert-ExePublisher $uninstaller $signTool $Publisher
 if((Get-FileHash -LiteralPath $uninstaller -Algorithm SHA256).Hash.ToLowerInvariant() -cne $SignedUninstallerSha256){throw 'Installed signed uninstaller differs from approved exact binary.'}
+if($profileCanary -and ((Get-Content -Raw -LiteralPath $profileCanary) -cne 'preserve-profile' -or (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs/Space Browser.previous')))){throw 'Upgrade profile or backup cleanup failed.'}
 Assert-ExeVersion $exe $Tag $Commit
 Assert-Render $exe (Join-Path $WorkDirectory 'installed.ppm')
 $result=Invoke-CleanCandidate $link.TargetPath @('--smoke') 60000
@@ -64,4 +101,9 @@ if($result.ExitCode -ne 0){throw 'Uninstaller exited unsuccessfully.'}
 $deadline=[DateTime]::UtcNow.AddSeconds(45)
 while(([DateTime]::UtcNow -lt $deadline) -and ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $registry) -or (Test-Path -LiteralPath $shortcut))){Start-Sleep -Milliseconds 500}
 foreach($p in @($install,$registry,$shortcut)){if(Test-Path -LiteralPath $p){throw 'Exact app did not uninstall cleanly.'}}
+if($profileCanary){
+ if((Get-Content -Raw -LiteralPath $profileCanary) -cne 'preserve-profile'){throw 'Uninstaller modified user profile.'}
+ [IO.File]::Delete($profileCanary)
+ 'Actual previous signed v0.1.0 â†’ v0.1.1 upgrade, profile preservation and exact uninstall passed.'
+}
 'Per-user signed Setup installed exact attested payload; registration, native GUI launch, signed uninstaller and removal verified on clean hosted Windows.'

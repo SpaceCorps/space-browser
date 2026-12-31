@@ -10,7 +10,7 @@ function Assert-SetupSealIdentity {
     if($env:GITHUB_SHA -cne $env:SEAL -or (git rev-parse HEAD).Trim() -cne $env:SEAL -or (git rev-parse "$env:TAG^{commit}").Trim() -cne $env:EXPECTED){throw 'Exact seal and release tag identity required.'}
     $allowed=@('.github/workflows/release-seal-setup.yml','scripts/release/SetupHandoff.cs','scripts/release/SetupHandoff.ps1','scripts/release/Test-SetupHandoff.ps1')
     $changed=@(git diff --name-only $env:RECIPE $env:SEAL)
-    if($LASTEXITCODE -ne 0 -or $changed.Count -eq 0 -or @($changed|Where-Object {$_ -cnotin $allowed}).Count){throw 'Seal-only correction may not change frozen packaging recipe.'}
+    if($LASTEXITCODE -ne 0 -or @($changed|Where-Object {$_ -cnotin $allowed}).Count){throw 'Seal-only correction may not change frozen packaging recipe.'}
 }
 function Wait-SetupHandoffArtifact([string]$Kind,[string]$Destination,[int64]$SizeLimit) {
     if($Kind -cnotin @('key','cipher') -or (Test-Path -LiteralPath $Destination)){throw 'Invalid handoff artifact output.'}

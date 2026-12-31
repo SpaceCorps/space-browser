@@ -61,6 +61,10 @@ pub enum Error {
     Manifest,
     Integrity,
     Signature,
+    Trust(i32),
+    Publisher,
+    Timestamp,
+    Metadata,
     Install,
     Io,
 }

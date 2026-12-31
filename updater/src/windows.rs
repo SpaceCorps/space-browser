@@ -54,6 +54,32 @@ fn safe_ancestors(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn private_dir(path: &Path) -> Result<()> {
+    safe_ancestors(path)?;
+    let path = wide(path.as_os_str());
+    // Protected DACL: owner and SYSTEM only, inherited by files. No API credentials, elevation or custom account.
+    let sddl = wide("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+    let mut descriptor = null_mut();
+    let ok = unsafe {
+        windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(),1,&mut descriptor,null_mut())
+    };
+    if ok == 0 || descriptor.is_null() {
+        return Err(Error::Install);
+    }
+    let attrs = windows_sys::Win32::Security::SECURITY_ATTRIBUTES {
+        nLength: size_of::<windows_sys::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    // SAFETY: fresh fixed per-user staging path and allocated self-relative descriptor, freed immediately after call.
+    let created =
+        unsafe { windows_sys::Win32::Storage::FileSystem::CreateDirectoryW(path.as_ptr(), &attrs) };
+    unsafe { windows_sys::Win32::Foundation::LocalFree(descriptor) };
+    if created == 0 {
+        return Err(Error::Install);
+    }
+    Ok(())
+}
 fn locked_file(path: &Path) -> Result<File> {
     safe_ancestors(path)?;
     let f = OpenOptions::new()
@@ -220,16 +246,16 @@ fn verify_trust(path: &Path, file: &File) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         if status != 0 || data.hWVTStateData.is_null() {
-            return Err(Error::Signature);
+            return Err(Error::Trust(status));
         }
         let provider = unsafe { WTHelperProvDataFromStateData(data.hWVTStateData) };
         if provider.is_null() {
             return Err(Error::Signature);
         }
         let sig = unsafe { WTHelperGetProvSignerFromChain(provider, 0, 0, 0) };
-        let cert = verified_signer(sig).ok_or(Error::Signature)?;
+        let cert = verified_signer(sig).ok_or(Error::Trust(0))?;
         if !subject_matches(cert) || !usage(cert, b"1.3.6.1.5.5.7.3.3") {
-            return Err(Error::Signature);
+            return Err(Error::Publisher);
         }
         // Require the actual RFC3161 timestamp attribute and a successfully verified countersigner.
         let s = unsafe { &*sig };
@@ -241,14 +267,14 @@ fn verify_trust(path: &Path, file: &File) -> Result<()> {
             || s.csCounterSigners == 0
             || s.csCounterSigners > 8
         {
-            return Err(Error::Signature);
+            return Err(Error::Timestamp);
         }
         let trusted = (0..s.csCounterSigners).any(|i| {
             let c = unsafe { WTHelperGetProvSignerFromChain(provider, 0, 1, i) };
             verified_signer(c).is_some_and(|cert| usage(cert, b"1.3.6.1.5.5.7.3.8"))
         });
         if !trusted {
-            return Err(Error::Signature);
+            return Err(Error::Timestamp);
         }
         Ok(())
     })();
@@ -289,7 +315,7 @@ pub fn verify_setup(path: &Path, version: &Version, expected: &[u8; 32]) -> Resu
         return Err(Error::Integrity);
     }
     verify_trust(path, &f)?;
-    crate::pe_resource::validate_setup_metadata(&bytes, version)
+    crate::pe_resource::validate_setup_metadata(&bytes, version).map_err(|_| Error::Metadata)
 }
 fn local_appdata() -> Result<PathBuf> {
     let mut ptr = null_mut();
@@ -354,6 +380,54 @@ fn reg(name: &str) -> Result<String> {
         return Err(Error::Install);
     }
     String::from_utf16(b.strip_suffix(&[0]).ok_or(Error::Install)?).map_err(|_| Error::Install)
+}
+/// Every normal installed window holds a shared read handle for its lifetime.
+/// Installer takes an exclusive handle on the same per-user file before staging/swap;
+/// another running browser therefore prevents replacement, without killing it.
+pub fn running_lock() -> Result<Option<File>> {
+    let local = local_appdata()?;
+    let expected = local
+        .join("Programs")
+        .join("Space Browser")
+        .join("space-browser.exe");
+    let current = std::env::current_exe().map_err(|_| Error::Install)?;
+    if current != expected && fs::canonicalize(&current).ok() != fs::canonicalize(&expected).ok() {
+        return Ok(None);
+    }
+    safe_ancestors(&expected)?;
+    let dir = local
+        .join("SpaceCorps")
+        .join("SpaceBrowser")
+        .join("updates");
+    safe_ancestors(&dir)?;
+    fs::create_dir_all(&dir).map_err(|_| Error::Io)?;
+    safe_ancestors(&dir)?;
+    let path = dir.join("running.lock");
+    safe_ancestors(&path)?;
+    // CreateNew only; if another instance already created it, open it read-only below.
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+    {
+        Ok(f) => drop(f),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(Error::Install),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&path)
+        .map_err(|_| Error::Install)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    if unsafe { GetFileInformationByHandle(handle(&file), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(Error::Install);
+    }
+    Ok(Some(file))
 }
 #[derive(Clone, Debug)]
 pub struct Installed {
@@ -457,7 +531,7 @@ impl Installed {
             std::process::id()
         ));
         safe_ancestors(&dir)?;
-        fs::create_dir(&dir).map_err(|_| Error::Io)?;
+        private_dir(&dir)?;
         safe_ancestors(&dir)?;
         let p = dir.join(&release.setup.name);
         let mut f = OpenOptions::new()
@@ -547,7 +621,8 @@ impl Pending {
         }
         f.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
         verify_trust(&self.path, &f)?;
-        crate::pe_resource::validate_setup_metadata(&bytes, &self.release.version)?;
+        crate::pe_resource::validate_setup_metadata(&bytes, &self.release.version)
+            .map_err(|_| Error::Metadata)?;
         // Keep the read-only, deny-write/delete handle across CreateProcess. No shell, user-supplied path, elevation or arbitrary flags.
         let again = locked_file(&self.path)?;
         let mut a: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
@@ -574,5 +649,43 @@ impl Pending {
         drop(again);
         drop(f);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod native_policy_tests {
+    use super::*;
+    #[test]
+    fn protected_stage_directory_is_fresh_and_usable() {
+        let path = std::env::temp_dir().join(format!(
+            "space-browser-updater-stage-fixture-{}",
+            std::process::id()
+        ));
+        assert!(!path.exists());
+        private_dir(&path).unwrap();
+        let file = path.join("fixture");
+        fs::write(&file, b"test").unwrap();
+        assert!(locked_file(&file).is_ok());
+        assert!(private_dir(&path).is_err());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(path).unwrap();
+    }
+    #[test]
+    fn hardlink_and_portable_ownership_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "space-browser-updater-hardlink-fixture-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        let a = path.join("a");
+        let b = path.join("b");
+        fs::write(&a, b"test").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        assert!(locked_file(&a).is_err());
+        fs::remove_file(b).unwrap();
+        fs::remove_file(a).unwrap();
+        fs::remove_dir(path).unwrap();
+        assert!(Installed::detect(&Version::new(0, 1, 1)).is_err());
+        assert!(running_lock().unwrap().is_none());
     }
 }

@@ -654,7 +654,7 @@ impl ApplicationHandler<FetchResult> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(message) = self.updater.tick() {
             if let Some(n) = &mut self.native {
-                n.window.set_title(&format!("Space Browser â€” {message}"));
+                n.window.set_title(&format!("Space Browser - {message}"));
                 n.shell.status = message;
                 n.window.request_redraw();
             }
@@ -684,6 +684,14 @@ impl ApplicationHandler<FetchResult> for App {
     }
 }
 fn run_native(smoke: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    let _running_lock = if smoke {
+        None
+    } else {
+        space_browser_updater::windows::running_lock().map_err(|_| {
+            "The installed browser is being updated; reopen after setup completes.".to_string()
+        })?
+    };
     let event_loop = EventLoop::<FetchResult>::with_user_event()
         .build()
         .map_err(|e| format!("native event loop: {e}"))?;

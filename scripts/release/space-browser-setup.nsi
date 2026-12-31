@@ -15,6 +15,7 @@ Var OldVersion
 Var StageDir
 Var BackupDir
 Var UpdaterPid
+Var RunLock
 !define APPKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\SpaceCorps.SpaceBrowser"
 !define APPDIR "$LOCALAPPDATA\Programs\Space Browser"
 !define SHORTCUT "$SMPROGRAMS\Space Browser.lnk"
@@ -94,14 +95,14 @@ FunctionEnd
 # Verify fixed install ownership and paths, never replace an unknown directory.
 Function CheckFreshApp
   StrCmp $INSTDIR "${APPDIR}" +3
-    MessageBox MB_ICONSTOP "Unsupported installation directory."
+    MessageBox MB_ICONSTOP "Unsupported installation directory." /SD IDOK
     Abort
   !macro SafePath PATH
     Push "${PATH}"
     Call CheckAncestors
     Pop $4
     StrCmp $4 "ok" +3
-      MessageBox MB_ICONSTOP "Unsafe linked application path."
+      MessageBox MB_ICONSTOP "Unsafe linked application path." /SD IDOK
       Abort
   !macroend
   !insertmacro SafePath "${APPDIR}"
@@ -115,11 +116,11 @@ Function CheckFreshApp
     System::Call 'kernel32::GetFileAttributesW(w r0) i .r1 ?e'
     Pop $2
     IntCmp $1 -1 +3
-      MessageBox MB_ICONSTOP "An existing staging or backup path requires recovery. Nothing changed."
+      MessageBox MB_ICONSTOP "An existing staging or backup path requires recovery. Nothing changed." /SD IDOK
       Abort
     IntCmp $2 2 +4
     IntCmp $2 3 +3
-      MessageBox MB_ICONSTOP "Cannot verify staging path is absent."
+      MessageBox MB_ICONSTOP "Cannot verify staging path is absent." /SD IDOK
       Abort
   !macroend
   !insertmacro RequireAbsent "${STAGEDIR}"
@@ -132,12 +133,12 @@ Function CheckFreshApp
 fresh:
   IntCmp $2 2 fresh_registry
   IntCmp $2 3 fresh_registry
-  MessageBox MB_ICONSTOP "Unable to verify installation path."
+  MessageBox MB_ICONSTOP "Unable to verify installation path." /SD IDOK
   Abort
 fresh_registry:
   ReadRegStr $0 HKCU "${APPKEY}" "InstallLocation"
   StrCmp $0 "" +3
-    MessageBox MB_ICONSTOP "Unrelated or stale application registration exists."
+    MessageBox MB_ICONSTOP "Unrelated or stale application registration exists." /SD IDOK
     Abort
   !insertmacro RequireAbsent "${SHORTCUT}"
   Return
@@ -146,27 +147,27 @@ owned:
   ; strictly older numeric version, and exact known files only.
   IntOp $2 $1 & 0x10
   IntCmp $2 0 0 +3 +3
-    MessageBox MB_ICONSTOP "Existing app path is not a directory."
+    MessageBox MB_ICONSTOP "Existing app path is not a directory." /SD IDOK
     Abort
   ReadRegStr $0 HKCU "${APPKEY}" "InstallLocation"
   StrCmp $0 "${APPDIR}" +3
-    MessageBox MB_ICONSTOP "Unowned application directory."
+    MessageBox MB_ICONSTOP "Unowned application directory." /SD IDOK
     Abort
   ReadRegStr $0 HKCU "${APPKEY}" "DisplayName"
   StrCmp $0 "Space Browser Developer Preview" +3
-    MessageBox MB_ICONSTOP "Unknown installed application identity."
+    MessageBox MB_ICONSTOP "Unknown installed application identity." /SD IDOK
     Abort
   ReadRegStr $0 HKCU "${APPKEY}" "Publisher"
   StrCmp $0 "SpaceCorps" +3
-    MessageBox MB_ICONSTOP "Unknown installed publisher."
+    MessageBox MB_ICONSTOP "Unknown installed publisher." /SD IDOK
     Abort
   ReadRegStr $OldVersion HKCU "${APPKEY}" "DisplayVersion"
   StrCmp $OldVersion "" 0 +3
-    MessageBox MB_ICONSTOP "Missing installed version."
+    MessageBox MB_ICONSTOP "Missing installed version." /SD IDOK
     Abort
   ${VersionCompare} "$OldVersion" "${VERSION}" $0
   StrCmp $0 "2" +3
-    MessageBox MB_ICONSTOP "Same-version or downgrade installation refused."
+    MessageBox MB_ICONSTOP "Same-version or downgrade installation refused." /SD IDOK
     Abort
   FindFirst $6 $7 "$INSTDIR\*.*"
   loop:
@@ -184,7 +185,7 @@ owned:
     StrCmp $7 "NSIS-COPYING.txt" known
     StrCmp $7 "uninstall.exe" known
     FindClose $6
-    MessageBox MB_ICONSTOP "Unknown installation file. No application or user data was changed."
+    MessageBox MB_ICONSTOP "Unknown installation file. No application or user data was changed." /SD IDOK
     Abort
   known:
     !insertmacro SafePath "$INSTDIR\$7"
@@ -193,7 +194,7 @@ owned:
     IntOp $2 $1 & 0x410
     IntCmp $2 0 next
     FindClose $6
-    MessageBox MB_ICONSTOP "Unsafe owned installation file."
+    MessageBox MB_ICONSTOP "Unsafe owned installation file." /SD IDOK
     Abort
   next:
     FindNext $6 $7
@@ -201,15 +202,16 @@ owned:
   done:
     FindClose $6
     IfFileExists "$INSTDIR\space-browser.exe" +3
-      MessageBox MB_ICONSTOP "Owned browser executable missing."
+      MessageBox MB_ICONSTOP "Owned browser executable missing." /SD IDOK
       Abort
     IfFileExists "$INSTDIR\uninstall.exe" +3
-      MessageBox MB_ICONSTOP "Owned uninstaller missing."
+      MessageBox MB_ICONSTOP "Owned uninstaller missing." /SD IDOK
       Abort
     StrCpy $Upgrade "1"
 FunctionEnd
 
 Function WaitForUpdater
+  StrCpy $UpdaterPid ""
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/UPDATEPID=" $UpdaterPid
@@ -220,41 +222,88 @@ Function WaitForUpdater
   IntFmt $1 "%u" $0
   StrCmp $1 $UpdaterPid +2
     Goto bad
-  System::Call 'kernel32::OpenProcess(i 0x00100000,i 0,i r0) p .r1 ?e'
+  System::Call 'kernel32::OpenProcess(i 0x00101000,i 0,i r0) p .r1 ?e'
   Pop $2
   StrCmp $1 0 process_missing
+  StrCpy $4 ${NSIS_MAX_STRLEN}
+  System::Call 'kernel32::QueryFullProcessImageNameW(p r1,i 0,w .r3,*i r4) i .r2'
+  IntCmp $2 0 wrong_pid
+  StrCmp $3 "$INSTDIR\space-browser.exe" +2
+    Goto wrong_pid
   System::Call 'kernel32::WaitForSingleObject(p r1,i 60000) i .r2'
   System::Call 'kernel32::CloseHandle(p r1)'
   IntCmp $2 0 done bad bad
+wrong_pid:
+  System::Call 'kernel32::CloseHandle(p r1)'
+  Goto bad
 process_missing:
   IntCmp $2 87 done bad bad
 bad:
-  MessageBox MB_ICONSTOP "Browser did not exit cleanly. The existing installation was not changed."
+  MessageBox MB_ICONSTOP "Browser did not exit cleanly. The existing installation was not changed." /SD IDOK
   Abort
 done:
 FunctionEnd
 
+Function AcquireRunLock
+  ; Exclusive handle prevents replacement while any updater-enabled instance
+  ; holds a shared read handle. Only our per-user update-state directory is used.
+  StrCpy $0 "$LOCALAPPDATA\SpaceCorps\SpaceBrowser\updates"
+  !insertmacro SafePath "$0"
+  CreateDirectory "$LOCALAPPDATA\SpaceCorps\SpaceBrowser\updates"
+  !insertmacro SafePath "$LOCALAPPDATA\SpaceCorps\SpaceBrowser\updates\running.lock"
+  StrCpy $0 "$LOCALAPPDATA\SpaceCorps\SpaceBrowser\updates\running.lock"
+  System::Call 'kernel32::CreateFileW(w r0,i 0x80000000,i 0,p 0,i 4,i 0x80,p 0) p .r1'
+  StrCmp $1 "-1" locked
+  StrCpy $RunLock $1
+  Return
+locked:
+  MessageBox MB_ICONSTOP "Another Space Browser instance may still be running. No installation files changed." /SD IDOK
+  SetErrorLevel 1
+  Abort
+FunctionEnd
+Function ReleaseRunLock
+  StrCmp $RunLock "" done
+  System::Call 'kernel32::CloseHandle(p $RunLock)'
+  StrCpy $RunLock ""
+done:
+FunctionEnd
+Function .onGUIEnd
+  Call ReleaseRunLock
+FunctionEnd
+
 Function .onInit
   ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "This preview requires a 64-bit Windows system."
+    MessageBox MB_ICONSTOP "This preview requires a 64-bit Windows system." /SD IDOK
     Abort
   ${EndIf}
   SetShellVarContext current
   SetRegView 64
+  StrCpy $RunLock ""
   Call WaitForUpdater
   Call CheckFreshApp
+  Call AcquireRunLock
 FunctionEnd
 
 !macro DeleteOwned PATH
+  !insertmacro SafePath "${PATH}\space-browser.exe"
   Delete "${PATH}\space-browser.exe"
+  !insertmacro SafePath "${PATH}\README.md"
   Delete "${PATH}\README.md"
+  !insertmacro SafePath "${PATH}\THIRD_PARTY_NOTICES.md"
   Delete "${PATH}\THIRD_PARTY_NOTICES.md"
+  !insertmacro SafePath "${PATH}\WHATWG-NOTICE.md"
   Delete "${PATH}\WHATWG-NOTICE.md"
+  !insertmacro SafePath "${PATH}\WHATWG-BSD-3-Clause.txt"
   Delete "${PATH}\WHATWG-BSD-3-Clause.txt"
+  !insertmacro SafePath "${PATH}\RUST_STDLIB_COPYRIGHT.html"
   Delete "${PATH}\RUST_STDLIB_COPYRIGHT.html"
+  !insertmacro SafePath "${PATH}\BUILDINFO.json"
   Delete "${PATH}\BUILDINFO.json"
+  !insertmacro SafePath "${PATH}\SIGNING.json"
   Delete "${PATH}\SIGNING.json"
+  !insertmacro SafePath "${PATH}\NSIS-COPYING.txt"
   Delete "${PATH}\NSIS-COPYING.txt"
+  !insertmacro SafePath "${PATH}\uninstall.exe"
   Delete "${PATH}\uninstall.exe"
   RMDir "${PATH}"
 !macroend
@@ -292,9 +341,11 @@ Section "Space Browser (required)"
 !endif
   IfErrors failed_stage
   ; Candidate health is a native no-network/renderer initialization entrypoint.
-  ExecWait '"$StageDir\space-browser.exe" --update-health' $0
+  nsExec::ExecToStack /TIMEOUT=15000 '"$StageDir\space-browser.exe" --update-health'
+  Pop $0
+  Pop $1
   IfErrors failed_stage
-  IntCmp $0 0 +2
+  StrCmp $0 '0' +2
     Goto failed_stage
   SetOutPath "$TEMP"
   ; Re-check all owned fixed paths directly before switching directories.
@@ -310,9 +361,11 @@ swap_new:
   ClearErrors
   Rename "$StageDir" "$INSTDIR"
   IfErrors rollback_missing
-  ExecWait '"$INSTDIR\space-browser.exe" --update-health' $0
+  nsExec::ExecToStack /TIMEOUT=15000 '"$INSTDIR\space-browser.exe" --update-health'
+  Pop $0
+  Pop $1
   IfErrors rollback_new
-  IntCmp $0 0 +2
+  StrCmp $0 '0' +2
     Goto rollback_new
   ClearErrors
   CreateShortCut "${SHORTCUT}" "$INSTDIR\space-browser.exe"
@@ -320,8 +373,14 @@ swap_new:
   IfErrors rollback_new
   StrCmp $Upgrade "1" 0 success
   !insertmacro SafePath "${BACKUPDIR}"
+  ClearErrors
   !insertmacro DeleteOwned "$BackupDir"
+  IfErrors failed_cleanup
+  StrCpy $0 "$BackupDir"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+  IntCmp $1 -1 success failed_cleanup failed_cleanup
 success:
+  Call ReleaseRunLock
   ; A pending update accepted at clean browser exit restarts the newly installed app.
   StrCmp $UpdaterPid "" +2
     Exec '"$INSTDIR\space-browser.exe"'
@@ -335,8 +394,10 @@ rollback_missing:
   ClearErrors
   Rename "$BackupDir" "$INSTDIR"
   IfErrors failed_recovery
+  ClearErrors
   !insertmacro RegisterVersion "$OldVersion"
   CreateShortCut "${SHORTCUT}" "$INSTDIR\space-browser.exe"
+  IfErrors failed_recovery
   Goto failed_stage
 rollback_fresh:
   Delete "${SHORTCUT}"
@@ -345,12 +406,16 @@ failed_stage:
   SetOutPath "$TEMP"
   !insertmacro SafePath "${STAGEDIR}"
   !insertmacro DeleteOwned "$StageDir"
-  MessageBox MB_ICONSTOP "Installation failed; previous version was preserved or restored."
+  MessageBox MB_ICONSTOP "Installation failed; previous version was preserved or restored." /SD IDOK
   SetErrorLevel 1
+  Abort
+failed_cleanup:
+  MessageBox MB_ICONSTOP "Updated app installed but previous owned backup could not be removed. Recovery data preserved." /SD IDOK
+  SetErrorLevel 2
   Abort
 failed_recovery:
   ; Preserve both known directories for manual recovery; never recursively delete.
-  MessageBox MB_ICONSTOP "Update recovery required. Existing backup and staged files were preserved."
+  MessageBox MB_ICONSTOP "Update recovery required. Existing backup and staged files were preserved." /SD IDOK
   SetErrorLevel 2
   Abort
 done:
@@ -365,52 +430,52 @@ Function un.CheckOwnedApp
   SetShellVarContext current
   SetRegView 64
   StrCmp $INSTDIR "${APPDIR}" +3
-    MessageBox MB_ICONSTOP "Unexpected installation directory."
+    MessageBox MB_ICONSTOP "Unexpected installation directory." /SD IDOK
     Abort
   ReadRegStr $0 HKCU "${APPKEY}" "InstallLocation"
   StrCmp $0 "${APPDIR}" +3
-    MessageBox MB_ICONSTOP "Application registration mismatch."
+    MessageBox MB_ICONSTOP "Application registration mismatch." /SD IDOK
     Abort
   ReadRegStr $0 HKCU "${APPKEY}" "DisplayName"
   StrCmp $0 "Space Browser Developer Preview" +3
-    MessageBox MB_ICONSTOP "Application identity mismatch."
+    MessageBox MB_ICONSTOP "Application identity mismatch." /SD IDOK
     Abort
   ReadRegStr $0 HKCU "${APPKEY}" "Publisher"
   StrCmp $0 "SpaceCorps" +3
-    MessageBox MB_ICONSTOP "Application publisher registration mismatch."
+    MessageBox MB_ICONSTOP "Application publisher registration mismatch." /SD IDOK
     Abort
   ReadRegStr $0 HKCU "${APPKEY}" "DisplayVersion"
   StrCmp $0 "${VERSION}" +3
-    MessageBox MB_ICONSTOP "Application version registration mismatch."
+    MessageBox MB_ICONSTOP "Application version registration mismatch." /SD IDOK
     Abort
   Push "${APPDIR}"
   Call un.CheckAncestors
   Pop $4
   StrCmp $4 "ok" +3
-    MessageBox MB_ICONSTOP "Unsafe linked installation path."
+    MessageBox MB_ICONSTOP "Unsafe linked installation path." /SD IDOK
     Abort
   StrCpy $0 "${APPDIR}"
   System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
   IntCmp $1 -1 0 +3 +3
-    MessageBox MB_ICONSTOP "Application directory missing."
+    MessageBox MB_ICONSTOP "Application directory missing." /SD IDOK
     Abort
   IntOp $2 $1 & 0x10
   IntCmp $2 0 0 +3 +3
-    MessageBox MB_ICONSTOP "Application path is not a directory."
+    MessageBox MB_ICONSTOP "Application path is not a directory." /SD IDOK
     Abort
   !macro CheckOwnedFile PATH
     Push "${PATH}"
     Call un.CheckAncestors
     Pop $4
     StrCmp $4 "ok" +3
-      MessageBox MB_ICONSTOP "Unsafe linked owned file or parent."
+      MessageBox MB_ICONSTOP "Unsafe linked owned file or parent." /SD IDOK
       Abort
     StrCpy $0 "${PATH}"
     System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
     IntCmp $1 -1 +5
     IntOp $2 $1 & 0x410
     IntCmp $2 0 +3
-      MessageBox MB_ICONSTOP "Owned file path is a directory."
+      MessageBox MB_ICONSTOP "Owned file path is a directory." /SD IDOK
       Abort
   !macroend
   !insertmacro CheckOwnedFile "$INSTDIR\space-browser.exe"
