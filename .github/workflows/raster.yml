@@ -1,0 +1,27 @@
+name: Raster core
+on:
+  pull_request:
+    paths:
+      - 'raster/**'
+      - '.github/workflows/raster.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'raster/**'
+      - '.github/workflows/raster.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  raster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - run: cargo fmt --manifest-path raster/Cargo.toml --check
+      - run: cargo test --manifest-path raster/Cargo.toml --locked -j 2
