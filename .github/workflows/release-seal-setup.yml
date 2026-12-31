@@ -7,6 +7,7 @@ on:
       release_tag: { required: true, type: string }
       expected_commit: { required: true, type: string }
       recipe_commit: { required: true, type: string }
+      seal_commit: { required: true, type: string }
       build_run_id: { required: true, type: string }
       unsigned_archive_sha256: { required: true, type: string }
       manifest_sha256: { required: true, type: string }
@@ -26,6 +27,7 @@ jobs:
       TAG: ${{ inputs.release_tag }}
       EXPECTED: ${{ inputs.expected_commit }}
       RECIPE: ${{ inputs.recipe_commit }}
+      SEAL: ${{ inputs.seal_commit }}
       BUILD_RUN: ${{ inputs.build_run_id }}
       UNSIGNED_SHA: ${{ inputs.unsigned_archive_sha256 }}
       MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
@@ -34,34 +36,67 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with: { persist-credentials: false, fetch-depth: 0 }
-      - name: Download exact candidate and offline evidence (API token scoped only here)
+      - name: Generate per-run ephemeral key (private local, public artifact only)
+        shell: pwsh
+        run: |
+          . ./scripts/release/SetupHandoff.ps1
+          Assert-SetupSealIdentity
+          pwsh -NoLogo -NoProfile -File scripts/release/Test-SetupHandoff.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic handoff security regression failed.' }
+          $private=Join-Path $env:RUNNER_TEMP 'setup-handoff-private'
+          $public=Join-Path $env:RUNNER_TEMP 'setup-handoff-public'
+          $null=New-Item -ItemType Directory -Path $private,$public
+          $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl=[Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetAccessRuleProtection($true,$false)
+          $rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit),[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow)
+          $acl.AddAccessRule($rule); Set-Acl -LiteralPath $private -AclObject $acl
+          [SetupHandoff]::Generate((Join-Path $private 'private.der'),(Join-Path $public 'public.der'))
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: key-artifact
+        with:
+          name: setup-handoff-key-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/setup-handoff-public/public.der
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+      - name: Download exact encrypted handoff and original public build evidence
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          KEY_ID: ${{ steps.key-artifact.outputs.artifact-id }}
         run: |
           $ErrorActionPreference='Stop'
-          if ($env:RECIPE -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_SHA -cne $env:RECIPE -or (git rev-parse HEAD).Trim() -cne $env:RECIPE -or $env:TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $env:EXPECTED -cnotmatch '^[0-9a-f]{40}$' -or (git rev-parse "$env:TAG^{commit}").Trim() -cne $env:EXPECTED) { throw 'Exact immutable recipe and release tag required.' }
+          . ./scripts/release/SetupHandoff.ps1
+          Assert-SetupSealIdentity
+          if ($env:KEY_ID -cnotmatch '^[1-9][0-9]*$') { throw 'Exact uploaded key artifact ID required.' }
           $source=Join-Path $env:RUNNER_TEMP 'release-source'
           git worktree add --detach $source $env:EXPECTED
           if ($LASTEXITCODE -ne 0) { throw 'Exact release checkout refused.' }
           . (Join-Path $source 'scripts/release/WindowsReleaseCommon.ps1')
           Assert-ReleaseIdentity $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
-          if ($env:BUILD_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:MANIFEST_SHA -cnotmatch '^[0-9a-f]{64}$' -or $env:UNINSTALL_SHA -cnotmatch '^[0-9a-f]{64}$') { throw 'Exact candidate digests required.' }
+          if ($env:BUILD_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:UNINSTALL_SHA -cnotmatch '^[0-9a-f]{64}$') { throw 'Exact candidate digests required.' }
           $runJson=gh run view $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --json headSha,workflowName,event,conclusion
           if ($LASTEXITCODE -ne 0) { throw 'Official build run not accessible.' }
           $run=$runJson | ConvertFrom-Json
           if ($run.headSha -cne $env:EXPECTED -or $run.workflowName -cne 'Build desktop release candidate' -or $run.event -cne 'workflow_dispatch' -or $run.conclusion -cne 'success') { throw 'Official build run mismatch.' }
-          $draftJson=gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets
-          if ($LASTEXITCODE -ne 0) { throw 'Existing draft required.' }
-          $draft=$draftJson | ConvertFrom-Json
-          $windowsZip="space-browser-$env:TAG-windows-x64.zip"; $setup="space-browser-$env:TAG-windows-x64-setup.exe"
-          if (-not $draft.isDraft -or $draft.tagName -cne $env:TAG -or @($draft.assets).Count -ne 2 -or $windowsZip -cnotin @($draft.assets.name) -or $setup -cnotin @($draft.assets.name)) { throw 'Exactly two signed native assets required.' }
           $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft';$evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
           $null=New-Item -ItemType Directory -Path $buildDir,$assets,$evidence
+          $cipher=Join-Path $env:RUNNER_TEMP 'setup-handoff-cipher'
+          $private=Join-Path $env:RUNNER_TEMP 'setup-handoff-private/private.der'
+          $public=Join-Path $env:RUNNER_TEMP 'setup-handoff-public/public.der'
+          try {
+            $cipherId=Wait-SetupHandoffArtifact 'cipher' $cipher 17000000
+            if ($cipherId -le 0 -or @(Get-ChildItem -LiteralPath $cipher).Count -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $cipher 'cipher.bin') -PathType Leaf)) { throw 'Exact encrypted artifact refused.' }
+            [SetupHandoff]::Decrypt($private,$public,(Join-Path $cipher 'cipher.bin'),(Join-Path $assets "space-browser-$env:TAG-windows-x64.zip"),(Join-Path $assets "space-browser-$env:TAG-windows-x64-setup.exe"),((Get-SetupHandoffContext)+"`nkey_artifact_id="+$env:KEY_ID))
+          } finally {
+            [IO.File]::Delete($private)
+            if(Test-Path -LiteralPath $private){throw 'Private handoff key cleanup failed.'}
+          }
+          python scripts/release/setup_support.py manifest --tag $env:TAG --assets $assets --out (Join-Path $evidence 'candidate-manifest') --expected $env:MANIFEST_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'Decrypted candidate manifest mismatch.' }
           gh run download $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --name space-browser-unsigned-windows-x64 --dir $buildDir
           if ($LASTEXITCODE -ne 0) { throw 'Official unsigned archive missing.' }
-          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern $windowsZip --pattern $setup --dir $assets
-          if ($LASTEXITCODE -ne 0) { throw 'Signed release candidate download failed.' }
           $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
           Assert-UnsignedAttestation $unsigned $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
           Push-Location $evidence
@@ -76,14 +111,68 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
+          if(Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'setup-handoff-private/private.der')){throw 'Private handoff key must not exist during execution.'}
           $source=Join-Path $env:RUNNER_TEMP 'release-source'
           pwsh -NoLogo -NoProfile -File (Join-Path $source 'scripts/release/Test-CandidateEnvironment.ps1')
           if ($LASTEXITCODE -ne 0) { throw 'Candidate environment regression failed.' }
           $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft';$evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
           $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
           ./scripts/release/Verify-SetupRelease.ps1 -ReleaseSourceDirectory $source -Tag $env:TAG -Commit $env:EXPECTED -UnsignedArchive $unsigned -UnsignedSha256 $env:UNSIGNED_SHA -Publisher $env:PUBLISHER -AssetDirectory $assets -ManifestSha256 $env:MANIFEST_SHA -WorkDirectory (Join-Path $env:RUNNER_TEMP 'setup-disposable-smoke') -AttestationBundle (Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl") -TrustedRoot (Join-Path $evidence 'trusted-root.jsonl') -SignedUninstallerSha256 $env:UNINSTALL_SHA
+      - name: Always remove ephemeral private key if an earlier step failed
+        if: always()
+        shell: pwsh
+        run: |
+          $p=Join-Path $env:RUNNER_TEMP 'setup-handoff-private/private.der'
+          if(Test-Path -LiteralPath $p){[IO.File]::Delete($p)}
+  fetch-draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions: { contents: write, actions: read }
+    env:
+      TAG: ${{ inputs.release_tag }}
+      EXPECTED: ${{ inputs.expected_commit }}
+      RECIPE: ${{ inputs.recipe_commit }}
+      SEAL: ${{ inputs.seal_commit }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Nonexecuting draft download and public-key encrypted handoff
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./scripts/release/SetupHandoff.ps1
+          Assert-SetupSealIdentity
+          $public=Join-Path $env:RUNNER_TEMP 'setup-handoff-public'
+          $keyId=Wait-SetupHandoffArtifact 'key' $public 10000
+          if ($keyId -le 0 -or @(Get-ChildItem -LiteralPath $public).Count -ne 1 -or -not (Test-Path -LiteralPath (Join-Path $public 'public.der') -PathType Leaf)) { throw 'Exact public key artifact refused.' }
+          $draftJson=gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets
+          if ($LASTEXITCODE -ne 0) { throw 'Existing draft required.' }
+          $draft=$draftJson | ConvertFrom-Json
+          $zip="space-browser-$env:TAG-windows-x64.zip";$setup="space-browser-$env:TAG-windows-x64-setup.exe"
+          if (-not $draft.isDraft -or $draft.tagName -cne $env:TAG -or @($draft.assets).Count -ne 2 -or $zip -cnotin @($draft.assets.name) -or $setup -cnotin @($draft.assets.name)) { throw 'Exactly two signed native assets required.' }
+          $assets=Join-Path $env:RUNNER_TEMP 'private-draft';$out=Join-Path $env:RUNNER_TEMP 'cipher-output'
+          $null=New-Item -ItemType Directory -Path $assets,$out
+          try {
+            gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern $zip --pattern $setup --dir $assets
+            if ($LASTEXITCODE -ne 0) { throw 'Exact signed draft download failed.' }
+            python3 scripts/release/setup_support.py manifest --tag $env:TAG --assets $assets --out (Join-Path $env:RUNNER_TEMP 'private-manifest') --expected $env:MANIFEST_SHA
+            if ($LASTEXITCODE -ne 0) { throw 'Draft manifest mismatch.' }
+            [SetupHandoff]::Encrypt((Join-Path $public 'public.der'),(Join-Path $assets $zip),(Join-Path $assets $setup),(Join-Path $out 'cipher.bin'),((Get-SetupHandoffContext)+"`nkey_artifact_id="+$keyId))
+          } finally {
+            foreach($n in @($zip,$setup)){[IO.File]::Delete((Join-Path $assets $n))}
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: setup-handoff-cipher-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cipher-output/cipher.bin
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
   seal:
-    needs: verify-windows
+    needs: [verify-windows, fetch-draft]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: { contents: write, id-token: write, attestations: write }
@@ -92,6 +181,7 @@ jobs:
       TAG: ${{ inputs.release_tag }}
       EXPECTED: ${{ inputs.expected_commit }}
       RECIPE: ${{ inputs.recipe_commit }}
+      SEAL: ${{ inputs.seal_commit }}
       MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
       BUILD_RUN: ${{ inputs.build_run_id }}
       UNSIGNED_SHA: ${{ inputs.unsigned_archive_sha256 }}
@@ -104,7 +194,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$EXPECTED" =~ ^[0-9a-f]{40}$ && "$RECIPE" =~ ^[0-9a-f]{40}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ && "$UNSIGNED_SHA" =~ ^[0-9a-f]{64}$ && "$UNINSTALL_SHA" =~ ^[0-9a-f]{64}$ && "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]]
-          test "$GITHUB_SHA" = "$RECIPE"; test "$(git rev-parse HEAD)" = "$RECIPE"; test "$(git rev-parse "$TAG^{commit}")" = "$EXPECTED"
+          test "$GITHUB_SHA" = "$SEAL"; test "$(git rev-parse HEAD)" = "$SEAL"; test "$(git rev-parse "$TAG^{commit}")" = "$EXPECTED"
+          git diff --name-only "$RECIPE" "$SEAL" | while IFS= read -r file; do case "$file" in .github/workflows/release-seal-setup.yml|scripts/release/SetupHandoff.cs|scripts/release/SetupHandoff.ps1|scripts/release/Test-SetupHandoff.ps1) ;; *) exit 1;; esac; done
           zip="space-browser-$TAG-windows-x64.zip"; setup="space-browser-$TAG-windows-x64-setup.exe"
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets | jq -e --arg tag "$TAG" --arg zip "$zip" --arg setup "$setup" '.tagName==$tag and .isDraft and ([.assets[].name]|sort)==([$zip,$setup]|sort)' >/dev/null
           mkdir draft-verified
@@ -112,7 +203,7 @@ jobs:
           python3 scripts/release/setup_support.py manifest --tag "$TAG" --assets draft-verified --out SHA256SUMS --expected "$MANIFEST_SHA"
           mv "draft-verified/$zip" "draft-verified/$setup" .
           sha256sum --check SHA256SUMS
-          jq -n --arg release "$TAG" --arg source "$EXPECTED" --arg recipe "$RECIPE" --arg unsigned "$UNSIGNED_SHA" --arg manifest "$MANIFEST_SHA" --arg uninstaller "$UNINSTALL_SHA" --arg run "$BUILD_RUN" --arg compiler "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8" '{release:$release,release_source_commit:$source,setup_recipe_commit:$recipe,original_build_run_id:$run,unsigned_archive_sha256:$unsigned,signed_uninstaller_sha256:$uninstaller,verified_manifest_sha256:$manifest,nsis_version:"3.13",nsis_archive_sha256:$compiler,verification:"Hosted disposable Windows installation, native launch and uninstallation; installer built and signed externally."}' > RELEASE-PROVENANCE.json
+          jq -n --arg release "$TAG" --arg source "$EXPECTED" --arg recipe "$RECIPE" --arg seal "$SEAL" --arg unsigned "$UNSIGNED_SHA" --arg manifest "$MANIFEST_SHA" --arg uninstaller "$UNINSTALL_SHA" --arg run "$BUILD_RUN" --arg compiler "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8" '{release:$release,release_source_commit:$source,setup_recipe_commit:$recipe,seal_workflow_commit:$seal,original_build_run_id:$run,unsigned_archive_sha256:$unsigned,signed_uninstaller_sha256:$uninstaller,verified_manifest_sha256:$manifest,nsis_version:"3.13",nsis_archive_sha256:$compiler,verification:"Hosted disposable Windows installation, native launch and uninstallation; installer built and signed externally."}' > RELEASE-PROVENANCE.json
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
         with: { cosign-release: v3.1.7 }
       - name: Attest the independently verified final native files
@@ -131,7 +222,7 @@ jobs:
             cosign verify-blob --bundle "$file.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
           done
           while read -r _ file; do
-            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --bundle "$BUNDLE" --cert-identity "$identity" --source-digest "$RECIPE"
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --bundle "$BUNDLE" --cert-identity "$identity" --source-digest "$SEAL"
           done < SHA256SUMS
           test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           gh release upload "$TAG" SHA256SUMS SHA256SUMS.sigstore.json RELEASE-PROVENANCE.json RELEASE-PROVENANCE.json.sigstore.json --repo "$GITHUB_REPOSITORY"
