@@ -35,6 +35,7 @@ The executable also supports the 2025-11-25 `initialize`/`notifications/initiali
 | `browser.scroll` | Only with `--allow-scroll`; clamped actual scroll. |
 | `browser.set_viewport` | Only with `--allow-viewport`; real relayout. |
 | `browser.navigate` | Only with `--allow-navigation`; switches to a preloaded approved page ID, not arbitrary URL/path. |
+| `browser.activate_local_link` | Only with `--allow-navigation`; resolves an actual topmost paint hit to an ancestor anchor with an exact `local:PAGE_ID` target, then checks the approved page list and changes document generation. No generic click dispatch or remote navigation. |
 
 Limits: max 8 approved pages, 2 MiB per file/8 MiB total, read once at startup; 40k DOM/draw nodes, parser/cascade/layout work/arena bounds, 2048×2048 viewport, 128 returned rows, capped text snippets, 256-byte selectors, 64 KiB input lines (oversized input drained/rejected), 512 KiB serialized response, 80 KiB SVG. Duplicate JSON object keys rejected, including nested duplicates. Malformed input does not terminate the process unless I/O fails. Tool errors do not fake a successful action. No requests are issued for notifications, so a tool call without request ID cannot mutate state.
 

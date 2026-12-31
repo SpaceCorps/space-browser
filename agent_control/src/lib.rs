@@ -336,6 +336,7 @@ impl Session {
                 vec![("page", json!({"type":"string","maxLength":48}))],
                 true,
             ));
+            tools.push(tool("browser.activate_local_link", "Activate the actual topmost painted anchor at a viewport point, only if its exact local page ID is approved. No DOM click/event dispatch.", vec![("x",num(0,MAX_VIEW as u64-1)),("y",num(0,MAX_VIEW as u64-1))],true));
         }
         if !self.webmcp_pages.is_empty() {
             tools.push(tool(
@@ -362,6 +363,28 @@ impl Session {
         }
         tools
     }
+    fn navigate_to(&mut self, page: &str) -> Result<Value, &'static str> {
+        if !valid_id(page) {
+            return Err("page not approved");
+        }
+        let bytes = self.pages.get(page).ok_or("page not approved")?;
+        let (doc, style, paint) = build(bytes, self.paint.viewport())?;
+        let generation = self.generation.checked_add(1).ok_or("generation limit")?;
+        let bridge = self
+            .webmcp_pages
+            .get(page)
+            .map(|note| webmcp::Bridge::new(page, note.clone()))
+            .transpose()?;
+        self.webmcp = bridge;
+        self.page = page.into();
+        self.doc = doc;
+        self.style = style;
+        self.paint = paint;
+        self.scroll = Scroll::default();
+        self.generation = generation;
+        self.revision = 1;
+        Ok(self.viewport())
+    }
     fn visible_item(&self, item: VisibleCommand<'_>) -> Value {
         let draw = item.command;
         let kind = match draw.kind {
@@ -382,7 +405,7 @@ impl Session {
         if name == "browser.session" {
             keys(a, &[])?;
             return Ok(
-                json!({"context":self.context(),"approved_pages":self.pages.keys().collect::<Vec<_>>(),"scopes":{"inspect":true,"scroll":self.scopes.scroll,"viewport":self.scopes.viewport,"navigate":self.scopes.navigate,"webmcp_fixture":self.webmcp.is_some()},"limitations":["approved local fixtures only","no network, script, credential storage, click, input or pixel screenshot"]}),
+                json!({"context":self.context(),"approved_pages":self.pages.keys().collect::<Vec<_>>(),"scopes":{"inspect":true,"scroll":self.scopes.scroll,"viewport":self.scopes.viewport,"navigate":self.scopes.navigate,"webmcp_fixture":self.webmcp.is_some()},"limitations":["approved local fixtures only","no network, script, credential storage, general DOM click/input or pixel screenshot"]}),
             );
         }
         self.verify(a)?;
@@ -514,30 +537,18 @@ impl Session {
                 }
                 Ok(self.viewport())
             }
+            "browser.activate_local_link" if self.scopes.navigate => {
+                keys(a, &["context", "x", "y"])?;
+                let x = uint(a, "x", 0, MAX_VIEW as u64 - 1)? as i32;
+                let y = uint(a, "y", 0, MAX_VIEW as u64 - 1)? as i32;
+                let target = layout::local_anchor_at(&self.doc, &self.paint, self.scroll, x, y)
+                    .ok_or("no supported painted local link")?;
+                let page = target.page_id.to_owned();
+                self.navigate_to(&page)
+            }
             "browser.navigate" if self.scopes.navigate => {
                 keys(a, &["context", "page"])?;
-                let page = str_arg(a, "page")?;
-                if !valid_id(page) {
-                    return Err("page not approved");
-                }
-                let bytes = self.pages.get(page).ok_or("page not approved")?;
-                let (doc, style, paint) = build(bytes, self.paint.viewport())?;
-                let generation = self.generation.checked_add(1).ok_or("generation limit")?;
-                // Atomically invalidate old registry/requests before committing document generation.
-                let bridge = self
-                    .webmcp_pages
-                    .get(page)
-                    .map(|note| webmcp::Bridge::new(page, note.clone()))
-                    .transpose()?;
-                self.webmcp = bridge;
-                self.page = page.into();
-                self.doc = doc;
-                self.style = style;
-                self.paint = paint;
-                self.scroll = Scroll::default();
-                self.generation = generation;
-                self.revision = 1;
-                Ok(self.viewport())
+                self.navigate_to(str_arg(a, "page")?)
             }
             _ => Err("unknown or unauthorized tool"),
         }
