@@ -1,0 +1,47 @@
+name: Windows updater verification
+on:
+  pull_request:
+    paths:
+      - updater/**
+      - native_shell/**
+      - scripts/release/space-browser-setup.nsi
+      - .github/workflows/updater.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  updater:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Focused native updater tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cargo test --locked --manifest-path updater/Cargo.toml --all-targets
+          if ($LASTEXITCODE -ne 0) { throw 'Updater tests failed.' }
+      - name: Verify actual signed release, reject tamper and version mismatch without executing it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $sha='d56daf2b4c0d6bec7abcc684f1d90352a6e0bc1a67b5b297ec4077d7e06133ff'
+          $path=Join-Path $env:RUNNER_TEMP 'space-browser-v0.1.0-windows-x64-setup.exe'
+          Invoke-WebRequest 'https://github.com/SpaceCorps/space-browser/releases/download/v0.1.0/space-browser-v0.1.0-windows-x64-setup.exe' -OutFile $path
+          if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Official fixture changed.' }
+          cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $path 0.1.0 $sha
+          if ($LASTEXITCODE -ne 0) { throw 'Actual native Windows publisher/timestamp validation failed.' }
+          cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $path 0.1.1 $sha
+          if ($LASTEXITCODE -eq 0) { throw 'Wrong signed Setup version accepted.' }
+          $tampered=Join-Path $env:RUNNER_TEMP 'tampered-fixture.exe'
+          $data=[IO.File]::ReadAllBytes($path);$data[4096]=$data[4096] -bxor 1;[IO.File]::WriteAllBytes($tampered,$data)
+          $tamperSha=(Get-FileHash -LiteralPath $tampered -Algorithm SHA256).Hash.ToLowerInvariant()
+          cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $tampered 0.1.0 $tamperSha
+          if ($LASTEXITCODE -eq 0) { throw 'Tampered signed Setup accepted.' }
+      - name: Type-check actual native shell integration
+        shell: pwsh
+        run: |
+          cargo check --locked --manifest-path native_shell/Cargo.toml --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
