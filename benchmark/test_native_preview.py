@@ -47,11 +47,37 @@ class BenchmarkTests(unittest.TestCase):
         changed[2]=(changed[2][0], changed[2][1].replace("width=1770","width=1771"))
         self.assertFalse(b.parse_smoke(changed)[1]["viewport_constant"])
 
+    def test_modern_smoke_accepts_exact_zoom_sequence_but_not_changed_state(self):
+        lines = SYNTHETIC_SMOKE.splitlines()[:-1]
+        modern = []
+        for i, line in enumerate(lines):
+            if i in (1, 3):
+                line = line.replace("css_width=1180 css_height=675",
+                                    "css_width=944 css_height=540")
+            tabs, active, zoom = b.EXPECTED_TAB_STATES[i]
+            modern.append(f"{line} tabs={tabs} active_tab={active} zoom={zoom}")
+        modern.append(b.SMOKE_DONE_MODERN)
+        _, proof = b.parse_smoke(list(enumerate(modern,100)))
+        self.assertFalse(proof["viewport_constant"])
+        self.assertEqual(len(proof["viewport_sequence"]),4)
+        self.assertEqual(proof["tab_state_sequence"],[list(x) for x in b.EXPECTED_TAB_STATES])
+        self.assertEqual(proof["receipt_kind"],"tabs_zoom")
+        same = b.comparison_workload("smoke",proof)
+        different = modern[:]
+        different[1] = different[1].replace("css_width=944","css_width=945")
+        self.assertNotEqual(same,b.comparison_workload("smoke",b.parse_smoke(list(enumerate(different)))[1]))
+        wrong = modern[:]
+        wrong[1] = wrong[1].replace("zoom=125","zoom=100")
+        with self.assertRaises(ValueError): b.parse_smoke(list(enumerate(wrong)))
+        wrong = modern[:]
+        wrong[1] = wrong[1].replace(" active_tab=1","")
+        with self.assertRaises(ValueError): b.parse_smoke(list(enumerate(wrong)))
+
     def test_actual_subprocess_smoke_metrics_and_no_raw_stdout_leak(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); env=b.isolated_env(root)
             script="import time\ntime.sleep(.04)\nprint('private-path-placeholder',flush=True)\nprint("+repr(SYNTHETIC_SMOKE)+",flush=True)\ntime.sleep(.05)"
-            result=b.trial([sys.executable,"-c",script],"smoke",root,env,5,10)
+            result=b.trial([sys.executable,"-c",script],"smoke",root,env,15,10)
             self.assertTrue(result["ok"],result)
             self.assertTrue(result["comparable_viewport"])
             self.assertIsNotNone(result["startup_to_verified_first_present_ms"])
@@ -68,8 +94,10 @@ class BenchmarkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); env=b.isolated_env(root); path=root/"frame.ppm"
             script="from pathlib import Path\nimport sys\np=Path(sys.argv[1]); p.write_bytes(b'P6\\n1180 760\\n255\\n'+b'\\x00\\x00\\x00'+b'\\x01\\x02\\x03'*(1180*760-1))\nprint('rendered real display list 1180x760, commands=30, glyphs=681, framebuffer=0011',flush=True)"
-            result=b.trial([sys.executable,"-c",script,str(path)],"ppm",root,env,5,10,path)
+            result=b.trial([sys.executable,"-c",script,str(path)],"ppm",root,env,15,10,path)
             self.assertTrue(result["ok"],result)
+            self.assertIsNone(result["proof"]["viewport"]["css_height"])
+            self.assertFalse(result["proof"]["viewport"]["document_css_viewport_reported"])
             self.assertIsNotNone(result["startup_to_verified_ppm_receipt_ms"])
             self.assertIsNone(result["startup_to_verified_first_present_ms"])
             self.assertEqual(result["proof"]["pixel_bytes"],1180*760*3)

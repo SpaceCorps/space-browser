@@ -22,6 +22,8 @@ MAX_LINE_BYTES = 4096
 MAX_OUTPUT_BYTES = 256 * 1024
 EXPECTED_SMOKE = (("local:home", 0), ("local:guide", 320), ("local:home", 0), ("local:guide", 320))
 SMOKE_DONE = "native-smoke passed: 4 real window presents, local navigation and scroll restoration"
+SMOKE_DONE_MODERN = SMOKE_DONE + "; actual tab and zoom isolation"
+EXPECTED_TAB_STATES = ((1, 0, 100), (2, 1, 125), (2, 0, 100), (2, 1, 125))
 RENDER = re.compile(r"^rendered real display list (\d+)x(\d+), commands=(\d+), glyphs=(\d+), framebuffer=([0-9a-fA-F]+)$")
 VERSION = re.compile(r"^space-browser (\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.\-]+)?) \((local|[0-9a-f]{12})\)$")
 HEX = re.compile(r"^[0-9a-fA-F]{1,128}$")
@@ -169,11 +171,13 @@ def verify_ppm(path: Path, viewport: tuple[int, int] = VIEWPORT) -> dict[str, An
 def parse_smoke(lines: list[tuple[int, str]]) -> tuple[int, dict[str, Any]]:
     presents = []
     done_stamp = None
+    done_kind = None
     for stamp, line in lines:
-        if line == SMOKE_DONE:
+        if line in (SMOKE_DONE, SMOKE_DONE_MODERN):
             if done_stamp is not None:
                 raise ValueError("duplicate smoke completion receipt")
             done_stamp = stamp
+            done_kind = "tabs_zoom" if line == SMOKE_DONE_MODERN else "legacy"
         if not line.startswith("native-present "):
             continue
         fields = dict(re.findall(r"([a-z_]+)=([^\s]+)", line))
@@ -189,7 +193,13 @@ def parse_smoke(lines: list[tuple[int, str]]) -> tuple[int, dict[str, Any]]:
                 if min(width, height, css_width, css_height) <= 0 or not 0 < scale <= 16:
                     raise ValueError("invalid viewport receipt")
                 dims = {"device_width": width, "device_height": height, "css_width": css_width, "css_height": css_height, "scale": scale}
-            presents.append((stamp, frame, page, scroll, commands, digest.lower(), dims))
+            state = None
+            if {"tabs", "active_tab", "zoom"} & fields.keys():
+                tabs, active, zoom = (int(fields[name]) for name in ("tabs", "active_tab", "zoom"))
+                if tabs <= 0 or not 0 <= active < tabs or zoom <= 0:
+                    raise ValueError("invalid native tab/zoom receipt")
+                state = (tabs, active, zoom)
+            presents.append((stamp, frame, page, scroll, commands, digest.lower(), dims, state))
         except (ValueError, KeyError) as exc:
             raise ValueError("malformed native present") from exc
     if done_stamp is None or len(presents) != 4 or done_stamp < presents[-1][0]:
@@ -197,10 +207,18 @@ def parse_smoke(lines: list[tuple[int, str]]) -> tuple[int, dict[str, Any]]:
     if [(p[2], p[3]) for p in presents] != list(EXPECTED_SMOKE) or [p[1] for p in presents] != [1,2,3,4]:
         raise ValueError("native smoke navigation/scroll mismatched")
     viewport = presents[0][6]
-    same_view = all(p[6] == viewport for p in presents)
+    sequence = [p[6] for p in presents]
+    states = [p[7] for p in presents]
+    if done_kind == "tabs_zoom" and states != list(EXPECTED_TAB_STATES):
+        raise ValueError("native tab/zoom sequence mismatched")
+    if any(state is not None for state in states) and any(state is None for state in states):
+        raise ValueError("incomplete tab/zoom sequence")
+    same_view = viewport is not None and all(p[6] == viewport for p in presents)
     return presents[0][0], {"present_count": 4, "framebuffer_hashes": [p[5] for p in presents],
                            "visible_commands": [p[4] for p in presents], "viewport": viewport,
-                           "viewport_constant": same_view}
+                           "viewport_sequence": sequence if all(v is not None for v in sequence) else None,
+                           "tab_state_sequence": [list(x) for x in states] if all(x is not None for x in states) else None,
+                           "receipt_kind": done_kind, "viewport_constant": same_view}
 
 
 def parse_render(lines: list[tuple[int, str]], path: Path) -> tuple[int, dict[str, Any]]:
@@ -213,7 +231,7 @@ def parse_render(lines: list[tuple[int, str]], path: Path) -> tuple[int, dict[st
         raise ValueError("render receipt viewport/commands invalid")
     verified = verify_ppm(path)
     verified.update({"commands": int(m[3]), "glyphs": int(m[4]), "reported_framebuffer_hash": m[5].lower(),
-                     "viewport": {"device_width": VIEWPORT[0], "device_height": VIEWPORT[1], "css_width": VIEWPORT[0], "css_height": VIEWPORT[1], "scale": 1.0}})
+                     "viewport": {"device_width": VIEWPORT[0], "device_height": VIEWPORT[1], "css_width": None, "css_height": None, "scale": 1.0, "document_css_viewport_reported": False}})
     return stamp, verified
 
 
@@ -275,7 +293,7 @@ def trial(command: list[str], mode: str, cwd: Path, env: dict[str, str], timeout
         if mode == "smoke":
             stamp, proof = parse_smoke(capture.lines)
             result["startup_to_verified_first_present_ms"] = ms(start, stamp)
-            result["comparable_viewport"] = proof["viewport_constant"] and proof["viewport"] is not None
+            result["comparable_viewport"] = proof["viewport_sequence"] is not None
         else:
             if ppm_path is None:
                 raise ValueError("missing artifact")
@@ -290,6 +308,8 @@ def trial(command: list[str], mode: str, cwd: Path, env: dict[str, str], timeout
 
 def isolated_env(root: Path) -> dict[str, str]:
     env = os.environ.copy()
+    # Use the release's trusted installed system font selection, not an inherited user override.
+    env.pop("SPACE_BROWSER_FONT", None)
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "TEMP", "TMP", "TMPDIR"):
         path = root / key.lower()
         path.mkdir(parents=True, exist_ok=True)
@@ -314,6 +334,17 @@ def version(binary: Path, cwd: Path, env: dict[str, str]) -> dict[str, str]:
     if completed.returncode != 0 or match is None:
         raise ValueError("not a verified Space Browser version receipt")
     return {"version": match[1], "build": match[2]}
+
+
+def comparison_workload(mode: str, proof: dict[str, Any]) -> Any:
+    # A zoomed guide is expected to differ from home *within* one full
+    # modern smoke. Compare the exact ordered per-frame dimensions, zoom,
+    # and tab state across complete trials; never mix the legacy scenario.
+    if mode == "smoke":
+        return {"viewport_sequence": proof["viewport_sequence"],
+                "tab_state_sequence": proof["tab_state_sequence"],
+                "receipt_kind": proof["receipt_kind"]}
+    return proof["viewport"]
 
 
 def summary(trials: list[dict[str, Any]], mode: str) -> dict[str, Any]:
@@ -354,7 +385,7 @@ def benchmark(binary: Path, modes: list[str], runs: int, timeout: float, sample_
                 result = trial(command, mode, root, env, timeout, sample_ms, ppm)
                 result.update(iteration=index + 1, cache_condition="fresh_isolated_profile_first_process" if index == 0 else "repeat_same_isolated_profile", os_cache="uncontrolled")
                 if result["ok"] and result["comparable_viewport"]:
-                    actual = result["proof"]["viewport"]
+                    actual = comparison_workload(mode, result["proof"])
                     baseline = baselines.setdefault(mode, actual)
                     result["comparable_viewport"] = actual == baseline
                 results.append(result)
@@ -373,8 +404,8 @@ def benchmark(binary: Path, modes: list[str], runs: int, timeout: float, sample_
             path = fixture_dir / name
             if path.is_file() and not path.is_symlink():
                 refs[name] = file_hash(path)
-    return {"schema_version": 1, "benchmark": "native-preview-local-fixtures", "hardware_family": hardware_family(),
-            "binary": build, "viewport_baselines": baselines, "headless_target_viewport": {"device_width": VIEWPORT[0], "device_height": VIEWPORT[1], "css_width": VIEWPORT[0], "css_height": VIEWPORT[1], "scale": 1.0},
+    return {"schema_version": 2, "benchmark": "native-preview-local-fixtures", "hardware_family": hardware_family(),
+            "binary": build, "viewport_baselines": baselines, "headless_target_viewport": {"device_width": VIEWPORT[0], "device_height": VIEWPORT[1], "css_width": None, "css_height": None, "scale": 1.0, "document_css_viewport_reported": False},
             "checkout_fixture_reference_hashes": refs, "trials": results, "summary": {mode: summary(results, mode) for mode in modes},
             "limits": {"timeout_seconds": timeout, "sample_interval_ms": sample_ms, "process_scope": "single_subprocess_not_process_tree", "os_cache_controlled": False}}
 
