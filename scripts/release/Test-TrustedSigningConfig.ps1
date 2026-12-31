@@ -17,7 +17,10 @@ dlib=C:/example/Azure.CodeSigning.Dlib.dll
 timestamp_url=https://timestamp.acs.microsoft.com
 "@
  [IO.File]::WriteAllText($cfg,$valid)
- $p=Read-ApprovedSigningConfig $cfg
+ $fingerprint=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash.ToLowerInvariant()
+ $p=Read-ApprovedSigningConfig $cfg $fingerprint
+ Expect-Failure { Read-ApprovedSigningConfig $cfg ('0'*64) }
+ Expect-Failure { Get-ApprovedSigningConfigPath $cfg }
  if($p['account'] -cne 'fixture-account'){throw 'Expected exact synthetic account.'}
  Assert-ApprovedPublicPublisher $p 'CN=Example Preview Publisher, O=Example'
  Expect-Failure { Assert-ApprovedPublicPublisher $p 'CN=Wrong, O=Wrong' }
@@ -26,7 +29,7 @@ timestamp_url=https://timestamp.acs.microsoft.com
  if($json.Endpoint -cne 'https://example.codesigning.azure.net' -or $json.ExcludeCredentials.Count -ne 9 -or 'AzureCliCredential' -in $json.ExcludeCredentials){throw 'Metadata credential selection drift.'}
  Expect-Failure { New-ApprovedArtifactMetadata $p $dir }
  foreach($bad in @($valid.Replace('mode=normal','mode=test'),$valid.Replace('required=1','required=0'),$valid.Replace('example.codesigning.azure.net','example.invalid'),$valid.Replace('timestamp.acs.microsoft.com','example.invalid'),($valid+"`naccount=duplicate"),($valid+"`nunknown=bad"),$valid.Replace('fixture-profile','"quoted"'))){
-   [IO.File]::WriteAllText($cfg,$bad);Expect-Failure { Read-ApprovedSigningConfig $cfg }
+   [IO.File]::WriteAllText($cfg,$bad);$badFingerprint=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash.ToLowerInvariant();Expect-Failure { Read-ApprovedSigningConfig $cfg $badFingerprint }
  }
  [IO.File]::Delete($cfg)
 } finally {

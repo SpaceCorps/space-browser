@@ -2,19 +2,29 @@
 # Runtime reads only the known prior key=value configuration into memory; never exports or logs it.
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
-function Get-ApprovedSigningConfigPath([string]$Explicit='') {
-    if($Explicit){return $Explicit}
-    if($env:SPACECORPS_CODESIGN_CONF){return $env:SPACECORPS_CODESIGN_CONF}
-    if($env:AUTORELEASE_CONFIG_DIR){return (Join-Path $env:AUTORELEASE_CONFIG_DIR 'codesign.conf')}
-    return (Join-Path $HOME '.config\spacecorps-release\codesign.conf')
+function Get-ApprovedSigningConfigPath([string]$Explicit) {
+    # This operator flow is restricted to the already-existing organization profile location.
+    # An environment override or caller-supplied path must not redirect to another Azure profile.
+    $expected=[IO.Path]::GetFullPath((Join-Path $HOME '.config\spacecorps-release\codesign.conf'))
+    if(-not $Explicit -or [IO.Path]::GetFullPath($Explicit) -ine $expected){throw 'Exact previously approved profile location required.'}
+    if($env:SPACECORPS_CODESIGN_CONF -and [IO.Path]::GetFullPath($env:SPACECORPS_CODESIGN_CONF) -ine $expected){throw 'Unexpected signer configuration override.'}
+    if($env:AUTORELEASE_CONFIG_DIR -and [IO.Path]::GetFullPath((Join-Path $env:AUTORELEASE_CONFIG_DIR 'codesign.conf')) -ine $expected){throw 'Unexpected signer configuration directory override.'}
+    return $expected
 }
-function Read-ApprovedSigningConfig([string]$Path) {
+function Assert-TrustedMicrosoftBinary([string]$Path) {
+    $signature=Get-AuthenticodeSignature -LiteralPath $Path
+    if($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or $signature.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) -cne 'Microsoft Corporation'){throw 'Official Microsoft binary signature not valid.'}
+}
+function Read-ApprovedSigningConfig([string]$Path,[string]$ApprovedSha256) {
     $file=Get-Item -LiteralPath $Path -ErrorAction Stop
-    if($file.PSIsContainer -or $file.Length -le 0 -or $file.Length -gt 65536){throw 'Approved signer configuration invalid.'}
+    if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -le 0 -or $file.Length -gt 65536 -or $ApprovedSha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Approved signer configuration invalid.'}
     $known=@('backend','required','mode','subject','timestamp_url','endpoint','account','profile','tenant','dlib','signtool')
     $values=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     try {
-        foreach($raw in [IO.File]::ReadAllLines($file.FullName,[Text.UTF8Encoding]::new($false,$true))){
+        $bytes=[IO.File]::ReadAllBytes($file.FullName)
+        if($bytes.Length -le 0 -or $bytes.Length -gt 65536 -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant() -cne $ApprovedSha256){throw 'Approved signer configuration fingerprint mismatch.'}
+        $decoded=[Text.UTF8Encoding]::new($false,$true).GetString($bytes).TrimStart([char]0xfeff)
+        foreach($raw in ($decoded -split '\r?\n')){
             $line=$raw.TrimStart();if(-not $line -or $line.StartsWith('#')){continue}
             $at=$line.IndexOf('=');if($at -lt 1){throw 'Invalid signer config line.'}
             $key=$line.Substring(0,$at).TrimEnd();$value=$line.Substring($at+1).Trim()
@@ -57,8 +67,7 @@ function Assert-ApprovedPublicPublisher($Profile,[string]$Publisher) {
 function Get-ApprovedSigningDlib($Profile) {
     $dlib=(Get-Item -LiteralPath $Profile['dlib'] -ErrorAction Stop).FullName
     if([IO.Path]::GetFileName($dlib) -cne 'Azure.CodeSigning.Dlib.dll' -or -not (Test-Path -LiteralPath $dlib -PathType Leaf)){throw 'Configured official signing DLIB unavailable.'}
-    $signature=Get-AuthenticodeSignature -LiteralPath $dlib
-    if($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or $signature.SignerCertificate.Subject -notmatch 'Microsoft'){throw 'Configured Microsoft signing client signature not valid.'}
+    Assert-TrustedMicrosoftBinary $dlib
     $runtime=Join-Path ([IO.Path]::GetDirectoryName($dlib)) (([IO.Path]::GetFileNameWithoutExtension($dlib))+'.runtimeconfig.json')
     $required=8
     if(Test-Path -LiteralPath $runtime -PathType Leaf){try{$r=Get-Content -Raw -LiteralPath $runtime | ConvertFrom-Json;$required=([version]$r.runtimeOptions.framework.version).Major}catch{throw 'Signing client runtime configuration invalid.'}}

@@ -91,7 +91,10 @@ verified, the signed executable and portable archive have been assembled using
 the immutable release tag, and the unsigned MSIX has been produced by MakeAppx.
 The adapter accepts an exact clean official release checkout, version, commit,
 unsigned build archive and digest, signed portable archive, unsigned MSIX,
-previously verified public publisher DN, and a new verification directory. The
+previously verified public publisher DN, and a new verification directory.
+The operator also binds the already-approved profile's exact existing default
+local path and separately captured SHA-256 fingerprint, without exporting or
+logging the configuration or its fingerprint. The
 explicit `-ApprovedExactCandidate` switch records the operator's prior specific
 approval; it is not itself an authorization grant. It will verify all inputs
 before reading the existing signer profile and request exactly one package

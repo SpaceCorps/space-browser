@@ -5,12 +5,13 @@
   [Parameter(Mandatory)][string]$UnsignedArchive,[Parameter(Mandatory)][string]$UnsignedSha256,
   [Parameter(Mandatory)][string]$SignedPortable,[Parameter(Mandatory)][string]$UnsignedMsix,
   [Parameter(Mandatory)][string]$Publisher,[Parameter(Mandatory)][string]$VerificationDirectory,
-  [string]$SigningConfigPath='', [switch]$ApprovedExactCandidate
+  [Parameter(Mandatory)][string]$SigningConfigPath,[Parameter(Mandatory)][string]$ApprovedConfigSha256, [switch]$ApprovedExactCandidate
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 if(-not $ApprovedExactCandidate -or $env:OS -ne 'Windows_NT'){throw 'Explicit approved exact Windows release candidate required.'}
 if($env:SPACECORPS_CODESIGN_TEST -eq '1'){throw 'Test signing is not authorized.'}
+if($ApprovedConfigSha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Exact previously approved profile fingerprint required.'}
 if($Tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $Commit -cnotmatch '^[0-9a-f]{40}$' -or $UnsignedSha256 -cnotmatch '^[0-9a-f]{64}$'){throw 'Exact immutable release identity required.'}
 $source=(Get-Item -LiteralPath $ReleaseSourceDirectory -ErrorAction Stop).FullName
 if((git -C $source rev-parse HEAD).Trim() -cne $Commit -or (git -C $source rev-parse "$Tag^{commit}").Trim() -cne $Commit -or @(git -C $source status --porcelain --untracked-files=no).Count -ne 0){throw 'Reviewed tagged release source must remain clean and exact.'}
@@ -26,6 +27,8 @@ if(Test-Path -LiteralPath $VerificationDirectory){throw 'Fresh isolated verifica
 $VerificationDirectory=(New-Item -ItemType Directory -Path $VerificationDirectory).FullName
 Assert-UnsignedAttestation $UnsignedArchive $Tag $Commit $UnsignedSha256
 $signTool=Get-SdkTool 'signtool.exe' ''; $makeAppx=Get-SdkTool 'makeappx.exe' ''
+Assert-TrustedMicrosoftBinary $signTool
+Assert-TrustedMicrosoftBinary $makeAppx
 # Before touching any signer configuration: verify actual unsigned package inventory, manifest publisher,
 # SHA256 block map, exact signed PE and docs from the attested build. No candidate process is executed.
 & python (Join-Path $PSScriptRoot 'verify_unsigned_msix.py') --package $UnsignedMsix --tag $Tag --publisher $Publisher
@@ -38,12 +41,11 @@ Assert-ExePublisher (Join-Path $portableBefore 'space-browser.exe') $signTool $P
 $packageBefore=(Get-FileHash -LiteralPath $UnsignedMsix -Algorithm SHA256).Hash
 $portableBeforeHash=(Get-FileHash -LiteralPath $SignedPortable -Algorithm SHA256).Hash
 # Use only the previously authorized existing profile, after all exact artifact checks passed.
-$profile=Read-ApprovedSigningConfig (Get-ApprovedSigningConfigPath $SigningConfigPath)
+$profile=Read-ApprovedSigningConfig (Get-ApprovedSigningConfigPath $SigningConfigPath) $ApprovedConfigSha256
 Assert-ApprovedPublicPublisher $profile $Publisher
 $dlib=Get-ApprovedSigningDlib $profile
 if($profile.ContainsKey('signtool')){$signTool=Get-SdkTool 'signtool.exe' $profile['signtool']}
-$toolSignature=Get-AuthenticodeSignature -LiteralPath $signTool
-if($toolSignature.Status -ne 'Valid' -or $null -eq $toolSignature.SignerCertificate -or $toolSignature.SignerCertificate.Subject -notmatch 'Microsoft'){throw 'Configured official SignTool signature invalid.'}
+Assert-TrustedMicrosoftBinary $signTool
 Assert-ExistingAzureCliSession $profile
 $metadataDir=New-PrivateSigningDirectory
 $metadata=$null
