@@ -31,8 +31,12 @@ function Read-ApprovedSigningConfig([string]$Path,[string]$ApprovedSha256) {
             if($key -cnotin $known -or $values.ContainsKey($key) -or -not $value -or $value -match '[\x00-\x1f\x7f]' -or $value.StartsWith('"') -or $value.StartsWith("'")){throw 'Invalid or duplicate approved signer key.'}
             $values.Add($key,$value)
         }
-        foreach($key in @('backend','required','mode','subject','endpoint','account','profile','dlib')){if(-not $values.ContainsKey($key)){throw 'Required approved signer field missing.'}}
-        if($values['backend'] -cne 'azure' -or $values['required'] -cne '1' -or $values['mode'] -cne 'normal'){throw 'Only required normal Azure Artifact Signing is authorized.'}
+        foreach($key in @('backend','subject','endpoint','account','profile','dlib')){if(-not $values.ContainsKey($key)){throw 'Required approved signer field missing.'}}
+        # The inspected existing PE helper defaults C_REQUIRED=0 and C_MODE=normal.
+        # Its optional unsigned fallback is NOT inherited here: this release adapter always
+        # requires successful native signing plus timestamp, publisher and package verification.
+        # An absent mode is the documented normal default; explicit test is always refused.
+        if($values['backend'] -cne 'azure' -or ($values.ContainsKey('required') -and $values['required'] -cnotin @('0','1')) -or ($values.ContainsKey('mode') -and $values['mode'] -cne 'normal')){throw 'Only normal Azure Artifact Signing is authorized.'}
         $endpoint=[Uri]$values['endpoint']
         if(-not $endpoint.IsAbsoluteUri -or $endpoint.Scheme -cne 'https' -or $endpoint.Host -notmatch '^[a-z0-9.-]+\.codesigning\.azure\.net$' -or $endpoint.UserInfo -or $endpoint.Query -or $endpoint.Fragment -or $endpoint.AbsolutePath -ne '/' -or -not $endpoint.IsDefaultPort){throw 'Approved Azure signing endpoint invalid.'}
         foreach($key in @('account','profile')){if($values[$key] -cnotmatch '^[A-Za-z0-9._-]{1,128}$'){throw 'Approved profile identifier invalid.'}}

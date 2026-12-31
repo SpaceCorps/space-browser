@@ -28,7 +28,14 @@ timestamp_url=https://timestamp.acs.microsoft.com
  $json=Get-Content -Raw -LiteralPath $metadata | ConvertFrom-Json
  if($json.Endpoint -cne 'https://example.codesigning.azure.net' -or $json.ExcludeCredentials.Count -ne 9 -or 'AzureCliCredential' -in $json.ExcludeCredentials){throw 'Metadata credential selection drift.'}
  Expect-Failure { New-ApprovedArtifactMetadata $p $dir }
- foreach($bad in @($valid.Replace('mode=normal','mode=test'),$valid.Replace('required=1','required=0'),$valid.Replace('example.codesigning.azure.net','example.invalid'),$valid.Replace('timestamp.acs.microsoft.com','example.invalid'),($valid+"`naccount=duplicate"),($valid+"`nunknown=bad"),$valid.Replace('fixture-profile','"quoted"'))){
+ # Existing general PE profile may default mode=normal and express optional signing.
+ foreach($normal in @($valid.Replace('required=1','required=0').Replace('mode=normal',''),$valid.Replace('required=1','').Replace('mode=normal',''))){
+  [IO.File]::WriteAllText($cfg,$normal)
+  $normalFingerprint=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash.ToLowerInvariant()
+  $normalProfile=Read-ApprovedSigningConfig $cfg $normalFingerprint
+  if($normalProfile['backend'] -cne 'azure'){throw 'Normal default profile parsing refused.'}
+ }
+ foreach($bad in @($valid.Replace('mode=normal','mode=test'),$valid.Replace('required=1','required=2'),$valid.Replace('example.codesigning.azure.net','example.invalid'),$valid.Replace('timestamp.acs.microsoft.com','example.invalid'),($valid+"`naccount=duplicate"),($valid+"`nunknown=bad"),$valid.Replace('fixture-profile','"quoted"'))){
    [IO.File]::WriteAllText($cfg,$bad);$badFingerprint=(Get-FileHash -LiteralPath $cfg -Algorithm SHA256).Hash.ToLowerInvariant();Expect-Failure { Read-ApprovedSigningConfig $cfg $badFingerprint }
  }
  [IO.File]::Delete($cfg)

@@ -110,3 +110,11 @@ After package signing, the existing independent hosted verification, clean
 disposable installation/uninstallation, signed checksum manifest and final
 operator release review remain mandatory; this adapter never uploads or
 publishes a release.
+
+The existing generic PE helper defaults to normal mode when the mode key is
+absent and supports an optional signing policy for other callers. This
+release operation does not inherit that optional fallback: successful native
+signature, trust, timestamp, exact public publisher and package/portable
+continuity are mandatory regardless of that existing generic configuration
+flag. Explicit non-normal mode is refused and the shared profile is never
+edited to enable this release.
