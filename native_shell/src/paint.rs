@@ -3,10 +3,15 @@
 use crate::{BrowserShell, ChromeTarget, Dpi, SurfaceSize, contains};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use space_browser::layout::{Color, DrawKind, Rect};
+use space_browser_text_shaping::{
+    Limits as ShapingLimits,
+    raster_face::{RasterBudget, RasterFace},
+};
 use std::{
     fs,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 const STRIP: Color = Color(231, 235, 240, 255);
 const TOOLBAR: Color = Color(255, 255, 255, 255);
@@ -229,6 +234,7 @@ impl Canvas {
 const MAX_SURFACE_PIXELS_FOR_LINE: usize = 8192;
 pub struct RasterFont {
     font: FontArc,
+    page_face: Rc<RasterFace>,
     source: PathBuf,
 }
 impl RasterFont {
@@ -266,11 +272,18 @@ impl RasterFont {
             .map(PathBuf::from),
         );
         for source in candidates {
-            if fs::metadata(&source).is_ok_and(|m| m.is_file() && m.len() <= 32 * 1024 * 1024)
+            let limits = ShapingLimits::default();
+            if fs::metadata(&source)
+                .is_ok_and(|m| m.is_file() && m.len() <= limits.font_bytes as u64)
                 && let Ok(bytes) = fs::read(&source)
-                && let Ok(font) = FontArc::try_from_vec(bytes)
+                && let Ok(face) = RasterFace::new(bytes, limits)
             {
-                return Ok(Self { font, source });
+                let font = face.outlines().clone();
+                return Ok(Self {
+                    font,
+                    source,
+                    page_face: Rc::new(face),
+                });
             }
         }
         Err(io::Error::other(
@@ -369,6 +382,9 @@ impl Painter {
     pub fn system() -> io::Result<Self> {
         Ok(Self::new(RasterFont::load_system()?))
     }
+    pub fn page_font(&self) -> Rc<RasterFace> {
+        self.font.page_face.clone()
+    }
     pub fn font_source(&self) -> &Path {
         self.font.source()
     }
@@ -381,6 +397,10 @@ impl Painter {
         let full = canvas.rect();
         let content = g.content_rect();
         let mut budget = MAX_GLYPHS;
+        let mut raster_budget = RasterBudget {
+            glyphs: MAX_GLYPHS,
+            coverage_pixels: 64 * 1024 * 1024,
+        };
         let mut commands = 0;
         // Paint exactly the real visible command sequence, preserving ordering,
         // source text and alpha. Geometry uses the same fixed-point DPI transform
@@ -399,18 +419,32 @@ impl Painter {
                     font_px,
                 } => {
                     if let Some(text) = shell.display().text(range) {
-                        let size = font_px as f32 * g.content_dpi.scale();
-                        self.font.draw(
-                            canvas,
-                            text,
-                            rect.x as f32,
-                            rect.y as f32 + size,
-                            size,
-                            Some(rect.width as f32),
-                            color,
-                            clip,
-                            &mut budget,
-                        );
+                        if let Some(face) = shell.page_font() {
+                            face.draw(
+                                text,
+                                font_px,
+                                g.content_dpi.scale(),
+                                (rect.x as f32, rect.y as f32),
+                                clip,
+                                &mut raster_budget,
+                                |x, y, c| canvas.blend(x, y, color, c, clip),
+                            )
+                            .map_err(io::Error::other)?;
+                            budget = raster_budget.glyphs;
+                        } else {
+                            let size = font_px as f32 * g.content_dpi.scale();
+                            self.font.draw(
+                                canvas,
+                                text,
+                                rect.x as f32,
+                                rect.y as f32 + size,
+                                size,
+                                Some(rect.width as f32),
+                                color,
+                                clip,
+                                &mut budget,
+                            );
+                        }
                     }
                 }
                 DrawKind::ImagePlaceholder { alt } => {
@@ -421,18 +455,33 @@ impl Painter {
                     canvas.line((rect.x, rect.y), (x, y), c, clip);
                     canvas.line((x, rect.y), (rect.x, y), c, clip);
                     if let Some(text) = shell.display().text(alt) {
-                        let size = 12. * g.content_dpi.scale();
-                        self.font.draw(
-                            canvas,
-                            text,
-                            rect.x as f32 + 3.,
-                            rect.y as f32 + size + 2.,
-                            size,
-                            None,
-                            Color(30, 40, 55, 255),
-                            clip,
-                            &mut budget,
-                        );
+                        let color = Color(30, 40, 55, 255);
+                        if let Some(face) = shell.page_font() {
+                            face.draw(
+                                text,
+                                12,
+                                g.content_dpi.scale(),
+                                (rect.x as f32 + 3., rect.y as f32 + 2.),
+                                clip,
+                                &mut raster_budget,
+                                |x, y, c| canvas.blend(x, y, color, c, clip),
+                            )
+                            .map_err(io::Error::other)?;
+                            budget = raster_budget.glyphs;
+                        } else {
+                            let size = 12. * g.content_dpi.scale();
+                            self.font.draw(
+                                canvas,
+                                text,
+                                rect.x as f32 + 3.,
+                                rect.y as f32 + size + 2.,
+                                size,
+                                None,
+                                color,
+                                clip,
+                                &mut budget,
+                            );
+                        }
                     }
                 }
             }
@@ -835,5 +884,70 @@ impl Painter {
             height: sr.height,
         };
         self.label(canvas, right_r, &right, ss, MUTED, true, budget);
+    }
+}
+
+#[cfg(test)]
+mod shaped_native_tests {
+    use super::*;
+    use crate::PageId;
+    use space_browser::layout::TextMeasure;
+
+    #[test]
+    fn actual_native_tabs_share_measured_page_font_and_paint_real_masks() {
+        let painter = Painter::system().expect("trusted installed system font");
+        let face = painter.page_font();
+        let size = SurfaceSize {
+            width: 1180,
+            height: 760,
+        };
+        let mut shell = BrowserShell::with_font(size, Dpi::from_scale(1.), face.clone()).unwrap();
+        assert_eq!(shell.geometry().content_top, 56);
+        let mut canvas = Canvas::new(size).unwrap();
+        for page in [PageId::Home, PageId::Guide, PageId::Layout] {
+            if page != PageId::Home {
+                assert!(shell.open_tab(page).unwrap());
+            }
+            assert!(Rc::ptr_eq(shell.page_font().unwrap(), &face));
+            let out = shell.display();
+            let mut text_count = 0;
+            for command in out.commands() {
+                if let DrawKind::Text {
+                    content, font_px, ..
+                } = command.kind
+                {
+                    let text = out.text(content).unwrap();
+                    assert_eq!(command.rect.width, face.width(text, font_px).unwrap());
+                    text_count += 1;
+                }
+            }
+            assert!(text_count > 0);
+            let before = face.cache_stats();
+            let stats = painter.paint(&shell, &mut canvas).unwrap();
+            assert!(stats.commands > 0 && stats.glyphs > 0);
+            assert!(canvas.pixels().iter().any(|&p| p != 0xffffff));
+            let after = face.cache_stats();
+            assert!(after.hits > before.hits || after.misses > before.misses);
+        }
+        assert!(
+            shell
+                .tabs()
+                .iter()
+                .all(|t| Rc::ptr_eq(t.page_font().unwrap(), &face))
+        );
+        let old = shell.display().viewport();
+        shell
+            .resize(
+                SurfaceSize {
+                    width: 900,
+                    height: 700,
+                },
+                Dpi::from_scale(1.),
+            )
+            .unwrap();
+        assert_ne!(shell.display().viewport(), old);
+        assert!(Rc::ptr_eq(shell.page_font().unwrap(), &face));
+        let mut resized = Canvas::new(shell.geometry().size).unwrap();
+        assert!(painter.paint(&shell, &mut resized).unwrap().glyphs > 0);
     }
 }

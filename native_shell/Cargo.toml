@@ -10,6 +10,7 @@ name = "space-browser"
 path = "src/main.rs"
 [dependencies]
 space-browser = { path = ".." }
+space-browser-text-shaping = { path = "../text_shaping" }
 ab_glyph = "=0.2.33"
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "=0.4.8", default-features = false }

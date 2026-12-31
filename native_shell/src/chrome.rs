@@ -2,7 +2,11 @@
 //! No fake tab controls: each tab owns its own document/history/scroll/zoom.
 use crate::{Dpi, Error, Geometry, PageId, Shell, SurfaceSize, TAB_STRIP_HEIGHT, contains};
 use space_browser::layout::{self, Rect};
-use std::ops::{Deref, DerefMut};
+use space_browser_text_shaping::raster_face::RasterFace;
+use std::{
+    ops::{Deref, DerefMut},
+    rc::Rc,
+};
 pub const MAX_TABS: usize = 8;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChromeTarget {
@@ -154,8 +158,15 @@ impl DerefMut for BrowserShell {
 }
 impl BrowserShell {
     pub fn new(size: SurfaceSize, dpi: Dpi) -> Result<Self, Error> {
+        Self::build(size, dpi, None)
+    }
+    /// Real page measurement and painting share one trusted, host-selected face.
+    pub fn with_font(size: SurfaceSize, dpi: Dpi, font: Rc<RasterFace>) -> Result<Self, Error> {
+        Self::build(size, dpi, Some(font))
+    }
+    fn build(size: SurfaceSize, dpi: Dpi, font: Option<Rc<RasterFace>>) -> Result<Self, Error> {
         Ok(Self {
-            tabs: vec![Shell::new(size, dpi)?],
+            tabs: vec![Shell::new_with_font(size, dpi, font)?],
             active: 0,
             hovered: None,
             keyboard_focus: None,
@@ -208,7 +219,7 @@ impl BrowserShell {
             return Ok(false);
         }
         let g = self.geometry();
-        let tab = Shell::new(g.size, g.dpi)?;
+        let tab = Shell::new_with_font(g.size, g.dpi, self.page_font().cloned())?;
         self.blur_address();
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -222,7 +233,7 @@ impl BrowserShell {
             return Ok(false);
         }
         let g = self.geometry();
-        let mut tab = Shell::new(g.size, g.dpi)?;
+        let mut tab = Shell::new_with_font(g.size, g.dpi, self.page_font().cloned())?;
         if page != PageId::Home {
             tab.navigate(page)?;
         }
@@ -261,7 +272,7 @@ impl BrowserShell {
         }
         if self.tabs.len() == 1 {
             let g = self.geometry();
-            let replacement = Shell::new(g.size, g.dpi)?;
+            let replacement = Shell::new_with_font(g.size, g.dpi, self.page_font().cloned())?;
             self.tabs[0] = replacement;
             self.active = 0;
             self.hovered = None;
