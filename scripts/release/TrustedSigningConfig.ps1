@@ -143,9 +143,9 @@ public static class SpaceBrowserSignerDiagnostics {
     }
     public static string Summarize(string raw) {
         var result=new SortedSet<string>(StringComparer.Ordinal);
-        foreach(Match m in Regex.Matches(raw,@"(?i)\b0x[0-9a-f]{8}\b")) {
+        foreach(Match m in Regex.Matches(raw,@"(?i)\b(?:HRESULT|error(?:\s+(?:code|information))?|SignerSign\(\) failed)\b[^\r\n]{0,80}?\b(0x[8c][0-9a-f]{7})\b")) {
             if(result.Count>=12)break;
-            result.Add(m.Value.ToUpperInvariant());
+            result.Add(m.Groups[1].Value.ToUpperInvariant());
         }
         string[] labels={"SignerSign","certificate","timestamp","publisher","block map","authentication","dlib","metadata","network","access denied","invalid argument"};
         var groups=new List<string>();
