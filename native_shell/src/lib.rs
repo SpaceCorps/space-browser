@@ -1393,7 +1393,7 @@ mod remote_link_tests {
         for v in b.display().visible(b.scroll()) {
             if let Some(image) = b.image(v.command.node) {
                 let rect = b.geometry().content_pixels(v.viewport_rect);
-                for (i, pixel) in image.rgba().chunks_exact(4).enumerate() {
+                for (i, pixel) in image.rgba().as_chunks::<4>().0.iter().enumerate() {
                     if pixel[3] != 255 {
                         continue;
                     }
