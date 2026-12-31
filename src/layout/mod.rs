@@ -11,6 +11,12 @@ use std::{
 pub trait StyleSource {
     fn value(&self, node: NodeId, property: &'static str) -> Option<&str>;
 }
+/// Real adapter for the independently computed author cascade. Text nodes inherit their element style in flow.
+impl StyleSource for crate::css::StyleTable {
+    fn value(&self, node: NodeId, property: &'static str) -> Option<&str> {
+        self.get(node, crate::css::Property::from_name(property)?)
+    }
+}
 #[derive(Default)]
 pub struct Unstyled;
 impl StyleSource for Unstyled {
@@ -179,7 +185,7 @@ impl DisplayList {
                 .min(self.page.height.saturating_sub(self.viewport.height)),
         }
     }
-    pub fn visible(&self, scroll: Scroll) -> impl Iterator<Item = VisibleCommand<'_>> {
+    pub fn visible(&self, scroll: Scroll) -> impl DoubleEndedIterator<Item = VisibleCommand<'_>> {
         let scroll = self.clamp_scroll(scroll);
         let vp = Rect {
             x: 0,
@@ -198,6 +204,16 @@ impl DisplayList {
                 viewport_rect,
                 clip: viewport_rect.intersect(vp)?,
             })
+        })
+    }
+    /// Hit the topmost visible paint command in viewport CSS pixels. This is display geometry,
+    /// not a browser event target: transparent boxes and pointer-events are not modeled.
+    pub fn hit_test(&self, scroll: Scroll, x: i32, y: i32) -> Option<VisibleCommand<'_>> {
+        if x < 0 || y < 0 || x >= self.viewport.width as i32 || y >= self.viewport.height as i32 {
+            return None;
+        }
+        self.visible(scroll).rev().find(|item| {
+            x >= item.clip.x && x < item.clip.right() && y >= item.clip.y && y < item.clip.bottom()
         })
     }
     /// Silent local geometry preview: no URLs, script, font or image loading.

@@ -466,3 +466,81 @@ fn short_malformed_byte_fixtures_are_deterministic_or_refused() {
         }
     }
 }
+
+#[test]
+fn actual_author_css_cascade_drives_layout_color_box_and_hidden_content() {
+    let doc = parse(
+        "<style>body{margin:0}.box{margin:5px;padding:4px;width:40px;border:2px solid #123;background:#abc}span{color:red;font-size:10px}.hide{display:none}</style><div class='box'><span>ab</span><p class='hide'>never</p></div>",
+    );
+    let styles =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout(&doc, &styles, vp(100, 20), Limits::default()).unwrap();
+    assert_eq!(out.page_size(), vp(100, 42));
+    assert_eq!(
+        out.commands()[0].kind,
+        DrawKind::Fill(Color(170, 187, 204, 255))
+    );
+    assert_eq!(
+        out.commands()[0].rect,
+        Rect {
+            x: 5,
+            y: 5,
+            width: 52,
+            height: 32
+        }
+    );
+    assert_eq!(
+        out.commands()[1].kind,
+        DrawKind::Fill(Color(17, 34, 51, 255))
+    );
+    assert_eq!(
+        out.commands()[1].rect,
+        Rect {
+            x: 5,
+            y: 5,
+            width: 52,
+            height: 2
+        }
+    );
+    let runs = text_runs(&out);
+    assert_eq!(
+        runs,
+        vec![(
+            "ab",
+            Rect {
+                x: 11,
+                y: 11,
+                width: 12,
+                height: 13
+            }
+        )]
+    );
+    let text = out
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::Text { .. }))
+        .unwrap();
+    let DrawKind::Text { color, font_px, .. } = text.kind else {
+        unreachable!()
+    };
+    assert_eq!((color, font_px), (Color(255, 0, 0, 255), 10));
+}
+
+#[test]
+fn paint_hit_test_respects_topmost_commands_and_scroll_clip() {
+    let doc = parse("<p>ab cd ef</p>");
+    let out = layout::layout(&doc, &Unstyled, vp(66, 25), Limits::default()).unwrap();
+    let top = out.hit_test(Scroll::default(), 9, 9).unwrap();
+    let DrawKind::Text { content, .. } = top.command.kind else {
+        unreachable!()
+    };
+    assert_eq!(out.text(content), Some("ab cd"));
+    let bottom = out.hit_test(Scroll { x: 0, y: 31 }, 9, 2).unwrap();
+    let DrawKind::Text { content, .. } = bottom.command.kind else {
+        unreachable!()
+    };
+    assert_eq!(out.text(content), Some("ef"));
+    assert!(out.hit_test(Scroll::default(), -1, 0).is_none());
+    assert!(out.hit_test(Scroll::default(), 0, 25).is_none());
+    assert!(out.hit_test(Scroll::default(), 0, 0).is_none());
+}

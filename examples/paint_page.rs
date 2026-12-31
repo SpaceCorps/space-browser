@@ -1,7 +1,7 @@
 //! Local, deterministic SVG preview. No network, script or image loading.
 use space_browser::{
-    html,
-    layout::{self, Scroll, Unstyled, Viewport},
+    css, html,
+    layout::{self, Scroll, Viewport},
 };
 use std::{
     fs::File,
@@ -45,10 +45,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let doc = parser.finish()?;
     let parse_time = parse_start.elapsed();
+    let style_start = Instant::now();
+    let styles = css::compute(&doc, &[], css::Limits::default())?;
+    let style_time = style_start.elapsed();
     let layout_start = Instant::now();
     let painting = layout::layout(
         &doc,
-        &Unstyled,
+        &styles,
         Viewport { width, height },
         layout::Limits::default(),
     )?;
@@ -57,11 +60,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let page = painting.page_size();
     let scroll = painting.clamp_scroll(Scroll { x: 0, y: scroll });
     eprintln!(
-        "dom_nodes={} dom_payload_bytes={} parse_us={} layout_us={} page={}x{} scroll_y={} visited={} blocks={} lines={} draw_items={} text_bytes={} retained_bytes={}",
+        "dom_nodes={} dom_payload_bytes={} parse_us={} style_us={} layout_us={} style_records_bytes={} style_index_bytes={} style_value_payload_bytes={} page={}x{} scroll_y={} visited={} blocks={} lines={} draw_items={} text_bytes={} retained_bytes={}",
         doc.nodes().len(),
         doc.payload_bytes(),
         parse_time.as_micros(),
+        style_time.as_micros(),
         layout_time.as_micros(),
+        styles.style_record_bytes(),
+        styles.node_style_index_bytes(),
+        styles.value_payload_bytes(),
         page.width,
         page.height,
         scroll.y,
