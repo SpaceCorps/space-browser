@@ -231,6 +231,7 @@ fn run() -> Result<(), &'static str> {
     let mut pages = BTreeMap::new();
     let mut start = None;
     let mut scopes = Scopes::default();
+    let mut fixtures = Vec::new();
     let mut view = Viewport {
         width: 800,
         height: 600,
@@ -287,9 +288,15 @@ fn run() -> Result<(), &'static str> {
             "--allow-scroll" => scopes.scroll = true,
             "--allow-viewport" => scopes.viewport = true,
             "--allow-navigation" => scopes.navigate = true,
+            "--webmcp-fixture" => {
+                if fixtures.len() >= 8 {
+                    return Err("fixture limit");
+                }
+                fixtures.push(args.next().ok_or("fixture page ID required")?);
+            }
             _ => {
                 return Err(
-                    "usage: space-browser-agent-control --page ID=FILE --start ID [--viewport WIDTHxHEIGHT] [--allow-scroll] [--allow-viewport] [--allow-navigation]",
+                    "usage: space-browser-agent-control --page ID=FILE --start ID [--viewport WIDTHxHEIGHT] [--allow-scroll] [--allow-viewport] [--allow-navigation] [--webmcp-fixture PAGE]",
                 );
             }
         }
@@ -300,6 +307,9 @@ fn run() -> Result<(), &'static str> {
         view,
         scopes,
     )?;
+    for page in fixtures {
+        session.enable_webmcp_fixture(&page, "Local fixture note".into())?;
+    }
     let mut protocol = Protocol {
         legacy: false,
         initialized: false,
