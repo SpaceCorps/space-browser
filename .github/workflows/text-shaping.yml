@@ -3,11 +3,15 @@ on:
   pull_request:
     paths:
       - 'text_shaping/**'
+      - 'src/layout/**'
+      - 'tests/layout.rs'
       - '.github/workflows/text-shaping.yml'
   push:
     branches: [main]
     paths:
       - 'text_shaping/**'
+      - 'src/layout/**'
+      - 'tests/layout.rs'
       - '.github/workflows/text-shaping.yml'
   workflow_dispatch:
 
@@ -38,4 +42,5 @@ jobs:
           sha256sum "$FONT"
           echo "SHAPING_TEST_FONT=$FONT" >> "$GITHUB_ENV"
       - run: cargo fmt --manifest-path text_shaping/Cargo.toml --check
+      - run: cargo test --locked -j 2
       - run: cargo test --manifest-path text_shaping/Cargo.toml --locked -j 2

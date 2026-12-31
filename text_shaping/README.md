@@ -23,3 +23,24 @@ SHAPING_TEST_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf cargo test --m
 ```
 
 Missing font is a test failure, not a silent skip. The actual test fixture verifies Latin ligature/combining placement, Arabic/Hebrew bidi, mixed-script clusters, actual glyph/advance scaling, missing glyph, cache hits/eviction and strict font/text/run/glyph/byte limits. This proves selected cases with the exact tested open font, not coverage of every script or a performance comparison.
+
+## Layout and raster integration
+
+The root dependency-free layout engine exposes opt-in `layout_with_measurer`.
+`raster_face::RasterFace` implements its text measure and paints real HarfRust
+glyph IDs with ab_glyph 0.2.33 from the exact same host-supplied font bytes
+(face zero). Layout measures whole line fragments rather than approximating
+a codepoint width; the native host can paint with the same bounded LRU. The
+additional font-data copy is bounded. Positions are actual 1/64 CSS px,
+scaled once to device pixels; vertical offsets use the y-up to y-down
+conversion. Coverage work is bounded by caller budgets and a per-glyph cap.
+
+This opt-in path preserves existing font-independent layout. A fragment
+covers one text node on one line; full paragraph bidi across different DOM
+nodes, font fallback, CSS font selection, contextual line breaking and exact
+tab stops are not yet implemented. Long unbreakable tokens overflow normally
+rather than splitting a grapheme; very large fragments or total measure
+work fail with explicit layout limits. No untrusted web font loading.
+ab_glyph and its transitive dependencies are locked; see their upstream
+license declarations (Apache-2.0/MIT for ab_glyph). Future release graph
+integration requires its own normal third-party notice audit.

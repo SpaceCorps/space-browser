@@ -336,3 +336,190 @@ fn byte_font_run_glyph_and_output_limits_fail_closed() {
         Error::InvalidLanguage
     );
 }
+
+#[test]
+fn actual_page_display_list_uses_same_shape_as_raster_coverage() {
+    use space_browser::{
+        html,
+        layout::{self, DrawKind, Rect, TextMeasure, Unstyled, Viewport},
+    };
+    use space_browser_text_shaping::raster_face::{RasterBudget, RasterError, RasterFace};
+    let face = RasterFace::new(font(), Limits::default()).unwrap();
+    let text = "office x́ שלום سلام";
+    let doc = html::parse(
+        format!("<p>{text}</p>").as_bytes(),
+        html::Limits::default(),
+        html::ScanMode::Scalar,
+    )
+    .unwrap();
+    let out = layout::layout_with_measurer(
+        &doc,
+        &Unstyled,
+        Viewport {
+            width: 500,
+            height: 120,
+        },
+        layout::Limits::default(),
+        &face,
+    )
+    .unwrap();
+    let mut runs = out.commands().iter().filter_map(|c| match c.kind {
+        DrawKind::Text {
+            content, font_px, ..
+        } => Some((out.text(content).unwrap(), font_px, c.rect)),
+        _ => None,
+    });
+    let (render_text, font_px, rect) = runs.next().unwrap();
+    assert_eq!(render_text, text);
+    assert!(runs.next().is_none());
+    assert_eq!(rect.width, face.width(text, font_px).unwrap());
+    let shaped = face.shape(text, font_px).unwrap();
+    assert!(shaped.runs.iter().any(|r| r.direction == Direction::Rtl));
+    assert!(shaped.glyphs.len() < text.chars().count());
+    assert!(shaped.glyphs.iter().any(|g| g.px_64.x_advance == 0));
+    let before = face.cache_stats().hits;
+    let clip = Rect {
+        x: 0,
+        y: 0,
+        width: 500,
+        height: 120,
+    };
+    let mut b = RasterBudget {
+        glyphs: 4096,
+        coverage_pixels: 1_000_000,
+    };
+    let mut pixels = std::collections::BTreeMap::new();
+    let count = face
+        .draw(
+            text,
+            font_px,
+            1.,
+            (rect.x as f32, rect.y as f32),
+            clip,
+            &mut b,
+            |x, y, c| {
+                assert!(x >= 0 && x < 500 && y >= 0 && y < 120);
+                let c = (c.clamp(0., 1.) * 255.).round() as u16;
+                *pixels.entry((x, y)).or_insert(0u16) += c;
+            },
+        )
+        .unwrap();
+    assert_eq!(count, shaped.glyphs.len());
+    assert!(pixels.len() > 100);
+    assert!(face.cache_stats().hits > before);
+    assert_eq!(b.glyphs, 4096 - count);
+    let mut again = std::collections::BTreeMap::new();
+    face.draw(
+        text,
+        font_px,
+        1.,
+        (rect.x as f32, rect.y as f32),
+        clip,
+        &mut RasterBudget {
+            glyphs: 4096,
+            coverage_pixels: 1_000_000,
+        },
+        |x, y, c| {
+            *again.entry((x, y)).or_insert(0u16) += (c.clamp(0., 1.) * 255.).round() as u16;
+        },
+    )
+    .unwrap();
+    assert_eq!(pixels, again);
+    assert_eq!(
+        face.draw(
+            text,
+            font_px,
+            1.,
+            (0., 0.),
+            clip,
+            &mut RasterBudget {
+                glyphs: 1,
+                coverage_pixels: 1_000_000
+            },
+            |_, _, _| panic!("over budget")
+        ),
+        Err(RasterError::Budget)
+    );
+    assert_eq!(
+        face.draw(
+            "office",
+            font_px,
+            1.,
+            (0., 0.),
+            clip,
+            &mut RasterBudget {
+                glyphs: 10,
+                coverage_pixels: 0
+            },
+            |_, _, _| panic!("over budget")
+        ),
+        Err(RasterError::Budget)
+    );
+}
+
+#[test]
+fn actual_font_wrapping_does_not_split_combining_clusters_or_guess_width() {
+    use space_browser::{
+        html,
+        layout::{self, DrawKind, TextMeasure, Unstyled, Viewport},
+    };
+    use space_browser_text_shaping::raster_face::RasterFace;
+    let face = RasterFace::new(font(), Limits::default()).unwrap();
+    let word = "office";
+    let width = face.width(word, 16).unwrap();
+    let markup = format!("<p>{word} {word} x́</p>");
+    let doc = html::parse(
+        markup.as_bytes(),
+        html::Limits::default(),
+        html::ScanMode::Scalar,
+    )
+    .unwrap();
+    let display = layout::layout_with_measurer(
+        &doc,
+        &Unstyled,
+        Viewport {
+            width: width + 16,
+            height: 150,
+        },
+        layout::Limits::default(),
+        &face,
+    )
+    .unwrap();
+    let runs = display
+        .commands()
+        .iter()
+        .filter_map(|c| match c.kind {
+            DrawKind::Text {
+                content, font_px, ..
+            } => Some((display.text(content).unwrap(), font_px, c.rect)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        runs.iter().map(|r| r.0).collect::<Vec<_>>(),
+        [word, word, "x́"]
+    );
+    assert!(runs.windows(2).all(|pair| pair[0].2.y < pair[1].2.y));
+    for (text, size, rect) in runs {
+        assert_eq!(rect.width, face.width(text, size).unwrap());
+    }
+    let long = html::parse(
+        format!("<p>{}</p>", "a".repeat(4097)).as_bytes(),
+        html::Limits::default(),
+        html::ScanMode::Scalar,
+    )
+    .unwrap();
+    assert!(
+        layout::layout_with_measurer(
+            &long,
+            &Unstyled,
+            Viewport {
+                width: 500,
+                height: 150
+            },
+            layout::Limits::default(),
+            &face
+        )
+        .is_err()
+    );
+}
