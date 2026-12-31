@@ -3,7 +3,7 @@
     [Parameter(Mandatory)][string]$UnsignedArchive,[Parameter(Mandatory)][string]$UnsignedSha256,
     [Parameter(Mandatory)][string]$Publisher,[Parameter(Mandatory)][string]$AssetDirectory,
     [Parameter(Mandatory)][string]$ManifestSha256,[Parameter(Mandatory)][string]$WorkDirectory,
-    [string]$SignTool='', [string]$MakeAppx='', [switch]$InstallSmoke
+    [string]$SignTool='', [string]$MakeAppx='', [string]$AttestationBundle='', [string]$TrustedRoot='', [switch]$InstallSmoke
 )
 . (Join-Path $PSScriptRoot 'WindowsReleaseCommon.ps1')
 Assert-ReleaseIdentity $Tag $Commit $UnsignedSha256
@@ -15,7 +15,8 @@ $AssetDirectory=(Get-Item -LiteralPath $AssetDirectory).FullName
 $UnsignedArchive=(Get-Item -LiteralPath $UnsignedArchive).FullName
 $SignTool=Get-SdkTool 'signtool.exe' $SignTool
 $MakeAppx=Get-SdkTool 'makeappx.exe' $MakeAppx
-Assert-UnsignedAttestation $UnsignedArchive $Tag $Commit $UnsignedSha256
+if ($InstallSmoke -and (-not $AttestationBundle -or -not $TrustedRoot -or $env:GH_TOKEN -or $env:GITHUB_TOKEN)) { throw 'Hosted candidate verification requires offline public attestation evidence and no GitHub API token.' }
+Assert-UnsignedAttestation $UnsignedArchive $Tag $Commit $UnsignedSha256 $AttestationBundle $TrustedRoot
 $portable=Join-Path $AssetDirectory "space-browser-$Tag-windows-x64.zip"
 $msix=Join-Path $AssetDirectory "space-browser-$Tag-windows-x64.msix"
 Invoke-Support @('manifest','--tag',$Tag,'--directory',$AssetDirectory,'--out',(Join-Path $WorkDirectory 'SHA256SUMS'),'--expected-sha256',$ManifestSha256)

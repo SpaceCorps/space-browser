@@ -68,6 +68,27 @@ class Verification(unittest.TestCase):
             self.assertNotIn('gh release edit',text)
             self.assertNotIn('${{ secrets.',text)
             self.assertIn('runs-on: windows-latest',text)
+    def test_candidate_workflow_and_signing_host_do_not_inherit_credentials(self):
+        root=pathlib.Path(__file__).resolve().parents[2]
+        build=(root/'.github/workflows/release-build.yml').read_text(encoding='utf-8')
+        native=build.split('  attest-build:',1)[0]
+        self.assertNotIn('id-token: write',native)
+        self.assertNotIn('attestations: write',native)
+        self.assertIn('Test-CandidateEnvironment.ps1',native)
+        seal=(root/'.github/workflows/release-seal.yml').read_text(encoding='utf-8')
+        self.assertIn('Offline reverify and execute signed candidate',seal)
+        candidate=seal.split('Offline reverify and execute signed candidate',1)[1].split('  seal:',1)[0]
+        self.assertNotIn('GH_TOKEN: ',candidate)
+        self.assertIn('-AttestationBundle',candidate)
+        self.assertIn('-TrustedRoot',candidate)
+        signing=(root/'scripts/release/Sign-WindowsRelease.ps1').read_text(encoding='utf-8-sig')
+        self.assertNotIn('Assert-ExeVersion',signing)
+        self.assertNotIn('Assert-Render',signing)
+        self.assertNotIn('Invoke-CleanCandidate',signing)
+        clean=(root/'scripts/release/CandidateProcess.cs').read_text(encoding='utf-8-sig')
+        self.assertIn('start.Environment.Clear()',clean)
+        self.assertIn('UseShellExecute=false',clean)
+        self.assertIn('CaptureLimit=32768',clean)
     def test_duplicate_json_rejected(self):
         with self.assertRaises(ValueError):r.unique_json(b'{"key":1,"key":2}')
 if __name__=="__main__":unittest.main()

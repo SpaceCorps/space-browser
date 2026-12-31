@@ -29,14 +29,12 @@ $final=Join-Path $OutputDirectory 'final';$null=New-Item -ItemType Directory -Pa
 $unsigned=Join-Path $stage 'unsigned'
 Invoke-Support @('extract-unsigned','--tag',$Tag,'--commit',$Commit,'--archive',$UnsignedArchive,'--sha256',$UnsignedSha256,'--out',$unsigned)
 $exe=Join-Path $unsigned 'space-browser.exe'
-Assert-ExeVersion $exe $Tag $Commit
 function Sign-Exact([string]$Path) {
     # Existing Azure Artifact Signing Public Trust profile; RFC3161 timestamp, no self-signed fallback.
     Invoke-Checked $SignTool @('sign','/fd','SHA256','/tr','https://timestamp.acs.microsoft.com','/td','SHA256','/dlib',$SigningDlib,'/dmdf',$SigningMetadata,$Path) 'Artifact Signing failed. Do not distribute unsigned files.'
 }
 Sign-Exact $exe
 Assert-ExePublisher $exe $SignTool $Publisher
-Assert-ExeVersion $exe $Tag $Commit
 $portable=Join-Path $final "space-browser-$Tag-windows-x64.zip"
 $msix=Join-Path $final "space-browser-$Tag-windows-x64.msix"
 $package=Join-Path $stage 'package'
@@ -50,7 +48,6 @@ Invoke-Checked $MakeAppx @('unpack','/p',$msix,'/d',$unpacked) 'Native MSIX veri
 $extracted=Join-Path $stage 'portable-verified'
 Invoke-Support @('verify-final','--tag',$Tag,'--commit',$Commit,'--unsigned',$UnsignedArchive,'--unsigned-sha256',$UnsignedSha256,'--portable',$portable,'--publisher',$Publisher,'--msix-dir',$unpacked,'--extract',$extracted)
 Assert-ExePublisher (Join-Path $extracted 'space-browser.exe') $SignTool $Publisher
-Assert-Render (Join-Path $extracted 'space-browser.exe') (Join-Path $stage 'render.ppm')
 Invoke-Support @('manifest','--tag',$Tag,'--directory',$final,'--out',(Join-Path $final 'SHA256SUMS'))
-Write-Output 'Signed EXE and package passed native verification; final/ contains two candidate assets and local SHA256SUMS. No release uploaded or published.'
+Write-Output 'Signed EXE and package passed native signature/structure verification without executing candidate code on the signing host; final/ contains two candidate assets and local SHA256SUMS. No release uploaded or published.'
 Write-Output ('Manifest SHA-256: ' + (Get-FileHash -LiteralPath (Join-Path $final 'SHA256SUMS') -Algorithm SHA256).Hash.ToLowerInvariant())

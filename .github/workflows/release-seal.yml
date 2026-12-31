@@ -35,8 +35,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+      attestations: read
     env:
-      GH_TOKEN: ${{ github.token }}
       TAG: ${{ github.ref_name }}
       EXPECTED: ${{ inputs.expected_commit }}
       BUILD_RUN: ${{ inputs.build_run_id }}
@@ -47,8 +47,10 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Verify draft, exact official build run, signed packages and install/uninstall
+      - name: Download exact candidate inputs and verify official build attestation (API token scoped here)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference='Stop'
           . ./scripts/release/WindowsReleaseCommon.ps1
@@ -70,7 +72,30 @@ jobs:
           gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern $windowsZip --pattern $msix --dir $assets
           if ($LASTEXITCODE -ne 0) { throw 'Signed release candidate download failed.' }
           $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
-          ./scripts/release/Verify-WindowsRelease.ps1 -Tag $env:TAG -Commit $env:EXPECTED -UnsignedArchive $unsigned -UnsignedSha256 $env:UNSIGNED_SHA -Publisher $env:PUBLISHER -AssetDirectory $assets -ManifestSha256 $env:MANIFEST_SHA -WorkDirectory (Join-Path $env:RUNNER_TEMP 'release-disposable-smoke') -InstallSmoke
+          Assert-UnsignedAttestation $unsigned $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
+          $evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
+          $null=New-Item -ItemType Directory -Path $evidence
+          Push-Location $evidence
+          try {
+            gh attestation download $unsigned --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw 'Public build attestation bundle unavailable.' }
+            $bundle=Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl"
+            if (-not (Test-Path -LiteralPath $bundle -PathType Leaf)) { throw 'Exact public attestation bundle missing.' }
+            $roots=@(gh attestation trusted-root)
+            if ($LASTEXITCODE -ne 0 -or $roots.Count -eq 0) { throw 'Trusted attestation roots unavailable.' }
+            [IO.File]::WriteAllText((Join-Path $evidence 'trusted-root.jsonl'),($roots -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+          } finally { Pop-Location }
+      - name: Offline reverify and execute signed candidate on disposable Windows without API token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:GH_TOKEN -or $env:GITHUB_TOKEN) { throw 'Candidate step must not receive API token.' }
+          pwsh -NoLogo -NoProfile -File scripts/release/Test-CandidateEnvironment.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate environment regression failed.' }
+          $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft'
+          $evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
+          $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
+          ./scripts/release/Verify-WindowsRelease.ps1 -Tag $env:TAG -Commit $env:EXPECTED -UnsignedArchive $unsigned -UnsignedSha256 $env:UNSIGNED_SHA -Publisher $env:PUBLISHER -AssetDirectory $assets -ManifestSha256 $env:MANIFEST_SHA -WorkDirectory (Join-Path $env:RUNNER_TEMP 'release-disposable-smoke') -AttestationBundle (Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl") -TrustedRoot (Join-Path $evidence 'trusted-root.jsonl') -InstallSmoke
   seal:
     needs: verify-windows
     runs-on: ubuntu-latest
