@@ -415,7 +415,7 @@ impl GenerationGate {
             return Err(Error::InvalidGeneration);
         }
         let gate = NEXT_GATE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| Error::InvalidGeneration)?;
         Ok(Self {
             frame,
@@ -709,7 +709,12 @@ pub async fn fetch_plan(plan: Plan, mut lease: Lease) -> Result<Batch, Error> {
         tokio::select! {biased;
             _=lease.rx.changed()=>{tasks.abort_all();return Err(Error::Cancelled)},
             _=tokio::time::sleep_until(deadline)=>{tasks.abort_all();return Err(Error::Deadline)},
-            completed=tasks.join_next()=>{let (id,reserve,actual,result)=completed.ok_or(Error::WorkerFailed)?.map_err(|_|Error::WorkerFailed)?;if actual>reserve{return Err(Error::WorkerFailed)}remaining+=reserve-actual;stats.charged_body_bytes+=actual;if !matches!(result,Err(AssetError::Network(_))){stats.received_body_bytes+=actual}if result.is_ok(){stats.succeeded+=1}slots[id.index()as usize]=Some(Outcome{id,result});}
+            completed=tasks.join_next()=>{let (id,reserve,actual,result)=completed.ok_or(Error::WorkerFailed)?.map_err(|_|Error::WorkerFailed)?;if actual > reserve { return Err(Error::WorkerFailed); }
+                remaining += reserve - actual;
+                stats.charged_body_bytes += actual;
+                if !matches!(&result, Err(AssetError::Network(_))) { stats.received_body_bytes += actual; }
+                if result.is_ok() { stats.succeeded += 1; }
+                slots[id.index() as usize] = Some(Outcome { id, result });}
         }
     }
     if *lease.rx.borrow() || lease.rx.has_changed().is_err() {
