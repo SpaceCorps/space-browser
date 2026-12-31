@@ -3,7 +3,7 @@
 //! never executes downloaded extension scripts or opens arbitrary resources.
 #![forbid(unsafe_code)]
 use serde_json::{Map, Value, json};
-use space_browser_extensions::{ExtensionId, ExtensionKey, Permission, Registry};
+use space_browser_extensions::{ExtensionId, ExtensionKey, Permission, Registry, RegistryIdentity};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
     OnceLock,
@@ -49,6 +49,7 @@ fn process_scope() -> Result<&'static str> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApiError {
     StaleContext,
+    ForeignRegistry,
     PermissionDenied,
     InvalidRequest,
     Quota,
@@ -62,6 +63,7 @@ impl ApiError {
     pub fn code(self) -> &'static str {
         match self {
             Self::StaleContext => "stale_context",
+            Self::ForeignRegistry => "foreign_registry",
             Self::PermissionDenied => "permission_denied",
             Self::InvalidRequest => "invalid_request",
             Self::Quota => "quota_exceeded",
@@ -383,6 +385,7 @@ struct Prepared {
 /// no API here installs packages, grants permissions, accesses browser profile
 /// secrets, native messaging, downloads, cookies or external extension targets.
 pub struct Runtime {
+    registry_identity: RegistryIdentity,
     instance: u64,
     next_context: u64,
     next_request: u64,
@@ -396,11 +399,12 @@ pub struct Runtime {
     total_storage_charge: usize,
 }
 impl Runtime {
-    pub fn new() -> Result<Self> {
+    pub fn new(registry: &Registry) -> Result<Self> {
         let instance = NEXT_HOST
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| ApiError::Quota)?;
         Ok(Self {
+            registry_identity: registry.identity(),
             instance,
             next_context: 1,
             next_request: 1,
@@ -420,7 +424,7 @@ impl Runtime {
         key: &ExtensionKey,
         identity: DocumentIdentity,
     ) -> Result<ContextToken> {
-        self.prune(registry);
+        self.prune(registry)?;
         let epoch = registry
             .installation_epoch(key)
             .filter(|_| registry.is_current(key))
@@ -469,7 +473,14 @@ impl Runtime {
         );
         Ok(token)
     }
+    fn verify_registry(&self, registry: &Registry) -> Result<()> {
+        if self.registry_identity != registry.identity() {
+            return Err(ApiError::ForeignRegistry);
+        }
+        Ok(())
+    }
     fn current(&self, registry: &Registry, token: ContextToken) -> Result<&Context> {
+        self.verify_registry(registry)?;
         let c = self.contexts.get(&token).ok_or(ApiError::StaleContext)?;
         if !registry.is_current(&c.key) || registry.installation_epoch(&c.key) != Some(c.epoch) {
             return Err(ApiError::StaleContext);
@@ -508,7 +519,7 @@ impl Runtime {
         token: ContextToken,
         op: Operation,
     ) -> Result<RequestId> {
-        self.prune(registry);
+        self.prune(registry)?;
         let c = self.current(registry, token)?;
         if op.storage() && !registry.has_permission(&c.key, Permission::Storage) {
             return Err(ApiError::PermissionDenied);
@@ -540,7 +551,7 @@ impl Runtime {
         Ok(id)
     }
     pub fn poll(&mut self, registry: &Registry, token: ContextToken) -> Result<Option<Event>> {
-        self.prune(registry);
+        self.prune(registry)?;
         self.current(registry, token)?;
         let c = self
             .contexts
@@ -588,7 +599,8 @@ impl Runtime {
             }
         }
     }
-    fn prune(&mut self, registry: &Registry) {
+    fn prune(&mut self, registry: &Registry) -> Result<()> {
+        self.verify_registry(registry)?;
         let stale = self
             .contexts
             .iter()
@@ -611,6 +623,7 @@ impl Runtime {
             }
             alive
         });
+        Ok(())
     }
     fn push_events(&mut self, events: Vec<(ContextToken, Event)>) -> Result<()> {
         let mut counts = BTreeMap::new();
@@ -891,11 +904,12 @@ impl Runtime {
     }
     /// Host monotonic time only; at most 128 work items in a turn.
     pub fn pump(&mut self, registry: &Registry, now_ms: u64, max_requests: usize) -> Result<usize> {
+        self.verify_registry(registry)?;
         if now_ms < self.clock {
             return Err(ApiError::InvalidClock);
         }
         self.clock = now_ms;
-        self.prune(registry);
+        self.prune(registry)?;
         let expired = self
             .pending
             .iter()
@@ -952,7 +966,7 @@ impl Runtime {
         id: RequestId,
         value: Value,
     ) -> Result<bool> {
-        self.prune(registry);
+        self.prune(registry)?;
         self.current(registry, token)?;
         charge_json(&value, MAX_REQUEST_BYTES)?;
         let Some(p) = self.pending.get(&id) else {
@@ -972,7 +986,7 @@ impl Runtime {
         token: ContextToken,
         id: RequestId,
     ) -> Result<bool> {
-        self.prune(registry);
+        self.prune(registry)?;
         self.current(registry, token)?;
         let Some(p) = self.pending.get_mut(&id) else {
             return Ok(false);
@@ -983,7 +997,7 @@ impl Runtime {
         Ok(true)
     }
     pub fn storage_usage(&mut self, registry: &Registry, token: ContextToken) -> Result<usize> {
-        self.prune(registry);
+        self.prune(registry)?;
         let c = self.current(registry, token)?;
         if !registry.has_permission(&c.key, Permission::Storage) {
             return Err(ApiError::PermissionDenied);
@@ -999,7 +1013,7 @@ impl Runtime {
     /// Trusted host persistence only. Byte snapshot carries exact installed
     /// incarnation, never an arbitrary filesystem path accessible to script.
     pub fn snapshot(&mut self, registry: &Registry) -> Result<Vec<u8>> {
-        self.prune(registry);
+        self.prune(registry)?;
         let rows=self.storage.iter().map(|(p,s)|json!({"id":p.id.as_str(),"epoch":p.epoch,"entries":s.values.iter().map(|(k,v)|json!([k,v.value])).collect::<Vec<_>>() })).collect::<Vec<_>>();
         let bytes = serde_json::to_vec(
             &json!({"version":1,"process_scope":process_scope()?,"partitions":rows}),
@@ -1011,6 +1025,7 @@ impl Runtime {
         Ok(bytes)
     }
     pub fn restore(&mut self, registry: &Registry, bytes: &[u8]) -> Result<()> {
+        self.verify_registry(registry)?;
         if !self.contexts.is_empty()
             || !self.queue.is_empty()
             || !self.pending.is_empty()

@@ -56,7 +56,7 @@ fn actual_storage_isolated_transactional_permission_and_event_dispatch() {
     let b = install(&mut reg, "beta", false);
     let denied = install(&mut reg, "optional", false);
     assert_ne!(a.id(), b.id());
-    let mut r = Runtime::new().unwrap();
+    let mut r = Runtime::new(&reg).unwrap();
     assert_eq!(
         r.attach(&reg, &a, context(100, ContextKind::ContentScript)),
         Err(ApiError::PermissionDenied)
@@ -123,7 +123,7 @@ fn actual_messages_first_response_timeout_receiver_and_namespace_boundaries() {
     let mut reg = Registry::new();
     let a = install(&mut reg, "alpha", false);
     let b = install(&mut reg, "beta", false);
-    let mut r = Runtime::new().unwrap();
+    let mut r = Runtime::new(&reg).unwrap();
     let sender = r
         .attach(&reg, &a, context(1, ContextKind::ExtensionPage))
         .unwrap();
@@ -186,7 +186,7 @@ fn actual_messages_first_response_timeout_receiver_and_namespace_boundaries() {
 fn actual_snapshot_install_epoch_and_generation_invalidation() {
     let mut reg = Registry::new();
     let key = install(&mut reg, "optional", true);
-    let mut r = Runtime::new().unwrap();
+    let mut r = Runtime::new(&reg).unwrap();
     let token = r
         .attach(&reg, &key, context(1, ContextKind::Worker))
         .unwrap();
@@ -208,7 +208,7 @@ fn actual_snapshot_install_epoch_and_generation_invalidation() {
             .restore(&reg, &serde_json::to_vec(&wrong_process).unwrap()),
         Err(ApiError::InvalidSnapshot)
     );
-    let mut replacement = Runtime::new().unwrap();
+    let mut replacement = Runtime::new(&reg).unwrap();
     replacement.restore(&reg, &bytes).unwrap();
     let live = replacement
         .attach(&reg, &key, context(2, ContextKind::Worker))
@@ -255,7 +255,7 @@ fn actual_snapshot_install_epoch_and_generation_invalidation() {
     );
     reg.uninstall(&regranted).unwrap();
     let again = install(&mut reg, "optional", true);
-    let mut fresh = Runtime::new().unwrap();
+    let mut fresh = Runtime::new(&reg).unwrap();
     assert_eq!(fresh.restore(&reg, &bytes), Err(ApiError::InvalidSnapshot));
     assert!(replacement.snapshot(&reg).unwrap().len() < bytes.len());
     let t = replacement
@@ -267,7 +267,7 @@ fn actual_snapshot_install_epoch_and_generation_invalidation() {
 fn actual_quota_atomicity_graph_and_queue_limits() {
     let mut reg = Registry::new();
     let a = install(&mut reg, "alpha", false);
-    let mut r = Runtime::new().unwrap();
+    let mut r = Runtime::new(&reg).unwrap();
     let t = r.attach(&reg, &a, context(1, ContextKind::Worker)).unwrap();
     for _ in 0..16 {
         r.submit(&reg, t, Operation::StorageClear).unwrap();
@@ -315,7 +315,7 @@ fn actual_quota_atomicity_graph_and_queue_limits() {
 fn actual_backpressure_no_partial_storage_mutation_and_sender_retirement() {
     let mut reg = Registry::new();
     let a = install(&mut reg, "alpha", false);
-    let mut r = Runtime::new().unwrap();
+    let mut r = Runtime::new(&reg).unwrap();
     let sender = r
         .attach(&reg, &a, context(1, ContextKind::ExtensionPage))
         .unwrap();
@@ -367,6 +367,48 @@ fn actual_backpressure_no_partial_storage_mutation_and_sender_retirement() {
     assert_eq!(
         r.submit(&reg, listener, Operation::SendMessage(deep)),
         Err(ApiError::Quota)
+    );
+}
+
+#[test]
+fn actual_foreign_registry_cannot_prune_storage_or_advance_clock() {
+    let mut reg = Registry::new();
+    let a = install(&mut reg, "alpha", false);
+    let mut foreign = Registry::new();
+    let f = install(&mut foreign, "alpha", false);
+    assert_eq!(a.id(), f.id());
+    assert_ne!(reg.identity(), foreign.identity());
+    let mut r = Runtime::new(&reg).unwrap();
+    let t = r.attach(&reg, &a, context(1, ContextKind::Worker)).unwrap();
+    let req = r
+        .submit(&reg, t, op(json!({"op":"set","items":{"keep":7}})))
+        .unwrap();
+    r.pump(&reg, 1, 1).unwrap();
+    complete(&mut r, &reg, t, req).unwrap();
+    assert_eq!(
+        r.attach(&foreign, &f, context(2, ContextKind::Worker)),
+        Err(ApiError::ForeignRegistry)
+    );
+    assert_eq!(r.poll(&foreign, t), Err(ApiError::ForeignRegistry));
+    assert_eq!(r.snapshot(&foreign), Err(ApiError::ForeignRegistry));
+    assert_eq!(
+        r.pump(&foreign, 1_000_000, 1),
+        Err(ApiError::ForeignRegistry)
+    );
+    let req = r
+        .submit(&reg, t, op(json!({"op":"get","keys":"keep"})))
+        .unwrap();
+    r.pump(&reg, 2, 1).unwrap();
+    assert_eq!(complete(&mut r, &reg, t, req), Ok(json!({"keep":7})));
+    let snapshot = r.snapshot(&reg).unwrap();
+    let mut other = Runtime::new(&foreign).unwrap();
+    assert_eq!(
+        other.restore(&reg, &snapshot),
+        Err(ApiError::ForeignRegistry)
+    );
+    assert_eq!(
+        other.restore(&foreign, &snapshot),
+        Err(ApiError::InvalidSnapshot)
     );
 }
 
@@ -616,7 +658,7 @@ mod fixture_js {
         let b = install(&mut reg, "beta", false);
         let id = a.id().as_str().to_owned();
         let authority = Rc::new(RefCell::new(reg));
-        let host = Rc::new(RefCell::new(Runtime::new().unwrap()));
+        let host = Rc::new(RefCell::new(Runtime::new(&authority.borrow()).unwrap()));
         let mut worker = Fixture::new(
             host.clone(),
             authority.clone(),

@@ -20,7 +20,7 @@ Store compatibility claim.
   so this uses an OS-random process scope to reject snapshots from another process, even if numerical epochs repeat, and does **not** claim durable restored browser-profile storage across
   reconstruction of the installed registry. A future host persists both.
 - Extension ID comes only from the actual current approved registry key.
-  Context tokens bind one runtime and trusted document generation, are not
+  A runtime is tied to the exact opaque installed Registry identity; foreign registry calls are rejected before pruning or advancing time. Context tokens bind one runtime and trusted document generation, are not
   serialized to JS, and stale/foreign contexts cannot access storage or
   settle another namespace's request. Content-script realm attachment remains disabled until the separate authenticated origin binding is reviewed; service worker contexts require the manifest declaration. No external messages, native messaging,
   cookies, browser credentials, host files, page network, tabs API or broad
