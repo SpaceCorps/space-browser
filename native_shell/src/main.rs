@@ -684,7 +684,7 @@ fn run() -> Result<(), String> {
         [x, path] if x == "--render-tabs-ppm" => headless(Path::new(path), true),
         [x] if x == "--help" => {
             println!(
-                "Space Browser static developer preview (no remote script execution)\n  space-browser [--version | --smoke | --render-ppm PATH | --render-tabs-ppm PATH]\n  Ctrl+L address, Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+plus/minus/0 zoom, Alt+Left/Right history, wheel/page scroll.\n  Addresses: approved local fixtures or explicitly typed HTTP(S) public URLs. No personal logins, scripts, external resources or download handling."
+                "Space Browser static developer preview (no remote script execution)\n  space-browser [--version | --smoke | --render-ppm PATH | --render-tabs-ppm PATH]\n  Ctrl+L address, Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+plus/minus/0 zoom, Alt+Left/Right history, wheel/page scroll.\n  Addresses: approved local fixtures or explicitly typed HTTP(S) public URLs. Limited same-origin CSS and raster images; no personal logins, scripts, external embeds or download handling."
             );
             Ok(())
         }

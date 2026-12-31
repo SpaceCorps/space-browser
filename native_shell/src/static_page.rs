@@ -1,4 +1,4 @@
-//! Bounded immutable static snapshots; never a script, storage or subresource host.
+//! Bounded immutable static snapshots with verified same-origin static assets.
 use crate::PageId;
 use space_browser::{css, html, layout};
 use space_browser_network::{Limits, MAX_URL_BYTES, Origin, Resource, ResourceKind};
@@ -23,6 +23,7 @@ pub struct RemoteSnapshot {
     origin: String,
     status: u16,
     html: Vec<u8>,
+    assets: crate::static_assets::Assets,
 }
 impl std::fmt::Debug for RemoteSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -86,7 +87,22 @@ impl RemoteSnapshot {
             origin: r.origin.as_str().to_owned(),
             status: r.status,
             html,
+            assets: crate::static_assets::Assets::default(),
         })
+    }
+    pub(crate) fn attach_assets(
+        &mut self,
+        assets: crate::static_assets::Assets,
+        final_url: &str,
+        origin: &str,
+    ) {
+        if final_url == self.address
+            && origin == self.origin
+            && self.html.len() + self.address.len() + self.origin.len() + assets.bytes()
+                <= MAX_SNAPSHOT_BYTES
+        {
+            self.assets = assets;
+        }
     }
     pub fn origin(&self) -> &str {
         &self.origin
@@ -125,15 +141,28 @@ impl Source {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Local(_) => 0,
-            Self::Remote(p) => p.html.len() + p.address.len() + p.origin.len(),
+            Self::Remote(p) => p.html.len() + p.address.len() + p.origin.len() + p.assets.bytes(),
         }
+    }
+    pub(crate) fn assets(&self) -> Option<&crate::static_assets::Assets> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(p) => Some(&p.assets),
+        }
+    }
+    pub(crate) fn cache_scope(&self) -> Option<css::CacheScope> {
+        let (origin, policy) = match self {
+            Self::Local(_) => ("local:fixture", "trusted-local-v1".to_owned()),
+            Self::Remote(p) => (p.origin.as_str(), p.assets.policy()),
+        };
+        css::CacheScope::new(origin, self.address(), &policy).ok()
     }
     pub fn status(&self) -> String {
         match self {
             Self::Local(_) => "Local document loaded".into(),
             Self::Remote(p) => format!(
-                "HTTP {} / static preview / scripts and subresources disabled",
-                p.status
+                "HTTP {} / static preview / scripts disabled / {} assets, {} failed",
+                p.status, p.assets.planned, p.assets.failed
             ),
         }
     }

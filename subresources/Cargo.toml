@@ -7,6 +7,9 @@ publish = false
 [workspace]
 resolver = "3"
 
+[features]
+trusted-loopback-fixture = []
+
 [dependencies]
 space-browser = { path = ".." }
 space-browser-network = { path = "../network" }

@@ -896,7 +896,7 @@ impl StyleTable {
 /// Parse embedded style elements in DOM order, then explicitly supplied local author sheets
 /// in caller order. Inline attributes attach directly; no external resource fetching occurs.
 pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTable, Error> {
-    compute_internal(doc, extra, limits, None)
+    compute_internal(doc, &[], extra, limits, None)
 }
 pub fn compute_cancellable(
     doc: &Document,
@@ -904,20 +904,73 @@ pub fn compute_cancellable(
     limits: Limits,
     cancel: &CancelToken,
 ) -> Result<StyleTable, Error> {
-    compute_internal(doc, extra, limits, Some(cancel))
+    compute_internal(doc, &[], extra, limits, Some(cancel))
+}
+/// Host-validated, already fetched same-document stylesheet bytes, anchored
+/// to an actual <link rel=stylesheet> arena node. Does not fetch or authorize.
+#[derive(Clone, Copy)]
+pub struct LinkedStylesheet<'a> {
+    pub node: NodeId,
+    pub text: &'a str,
+}
+fn validate_linked(doc: &Document, linked: &[LinkedStylesheet<'_>]) -> Result<(), Error> {
+    if linked.len() > 256 {
+        return Err(Error::Limit("linked stylesheets"));
+    }
+    let mut previous = None;
+    for item in linked {
+        if previous.is_some_and(|p| p >= item.node) {
+            return Err(Error::InvalidLinkedSheet);
+        }
+        previous = Some(item.node);
+        let Some(NodeKind::Element { name, attributes }) = doc.node(item.node).map(|n| &n.kind)
+        else {
+            return Err(Error::InvalidLinkedSheet);
+        };
+        let attr = |key: &str| {
+            attributes
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(key))
+                .map(|a| a.value.as_str())
+        };
+        if name != "link"
+            || !attr("rel").is_some_and(|r| r.trim().eq_ignore_ascii_case("stylesheet"))
+            || attr("href").is_none()
+            || attr("disabled").is_some()
+            || attr("integrity").is_some()
+            || attr("crossorigin").is_some()
+            || attr("media").is_some_and(|m| {
+                !m.is_empty() && !m.eq_ignore_ascii_case("all") && !m.eq_ignore_ascii_case("screen")
+            })
+            || attr("type").is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css"))
+        {
+            return Err(Error::InvalidLinkedSheet);
+        }
+    }
+    Ok(())
+}
+pub fn compute_linked(
+    doc: &Document,
+    linked: &[LinkedStylesheet<'_>],
+    limits: Limits,
+) -> Result<StyleTable, Error> {
+    compute_internal(doc, linked, &[], limits, None)
 }
 fn compute_internal(
     doc: &Document,
+    linked: &[LinkedStylesheet<'_>],
     extra: &[&str],
     limits: Limits,
     cancel: Option<&CancelToken>,
 ) -> Result<StyleTable, Error> {
-    let (sheet, pool, b) = prepare(doc, extra, limits, cancel)?;
+    validate_linked(doc, linked)?;
+    let (sheet, pool, b) = prepare(doc, linked, extra, limits, cancel)?;
     finish(doc, &sheet, pool, b)
 }
 // Original scan/parse order remains the uncached reference and miss path.
 fn prepare(
     doc: &Document,
+    linked: &[LinkedStylesheet<'_>],
     extra: &[&str],
     limits: Limits,
     cancel: Option<&CancelToken>,
@@ -925,8 +978,20 @@ fn prepare(
     let mut b = Budget::with_cancel(limits, cancel)?;
     let mut sheet = Sheet::default();
     let mut pool = Pool::default();
+    let mut linked = linked.iter().peekable();
     for (i, node) in doc.nodes().iter().enumerate() {
         b.work(1)?;
+        if linked
+            .peek()
+            .is_some_and(|item| item.node.index() as usize == i)
+        {
+            stylesheet(
+                linked.next().expect("validated ordered link").text,
+                &mut sheet,
+                &mut pool,
+                &mut b,
+            )?;
+        }
         if let NodeKind::Element { name, attributes } = &node.kind
             && name == "style"
         {
@@ -1214,6 +1279,7 @@ pub struct CacheStats {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SourceKind {
     Embedded,
+    Linked,
     External,
 }
 struct SourceRef<'a> {
@@ -1234,6 +1300,7 @@ struct Scan<'a> {
 /// If cache admission caps are exceeded, use the reference path directly.
 fn scan_sources<'a>(
     doc: &'a Document,
+    linked: &'a [LinkedStylesheet<'a>],
     extra: &'a [&'a str],
     limits: Limits,
     cache: CacheLimits,
@@ -1242,8 +1309,26 @@ fn scan_sources<'a>(
     let mut budget = Budget::with_cancel(limits, cancel)?;
     let mut sources = Vec::new();
     let mut bytes = 0usize;
+    let mut linked = linked.iter().peekable();
     for (i, node) in doc.nodes().iter().enumerate() {
         budget.work(1)?;
+        if linked
+            .peek()
+            .is_some_and(|item| item.node.index() as usize == i)
+        {
+            let text = linked.next().expect("validated ordered link").text;
+            if sources.len() >= cache.max_sources
+                || text.len() > cache.max_source_bytes.saturating_sub(bytes)
+                || text.len() > limits.max_source_bytes.saturating_sub(bytes)
+            {
+                return Ok(None);
+            }
+            bytes += text.len();
+            sources.push(SourceRef {
+                kind: SourceKind::Linked,
+                text: Cow::Borrowed(text),
+            });
+        }
         if let NodeKind::Element { name, attributes } = &node.kind
             && name == "style"
         {
@@ -1467,11 +1552,23 @@ impl AuthorSheetCache {
         limits: Limits,
         cancel: Option<&CancelToken>,
     ) -> Result<StyleTable, Error> {
-        let scan = match scan_sources(doc, extra, limits, self.limits, cancel) {
+        self.compute_linked(scope, doc, &[], extra, limits, cancel)
+    }
+    pub fn compute_linked(
+        &mut self,
+        scope: &CacheScope,
+        doc: &Document,
+        linked: &[LinkedStylesheet<'_>],
+        extra: &[&str],
+        limits: Limits,
+        cancel: Option<&CancelToken>,
+    ) -> Result<StyleTable, Error> {
+        validate_linked(doc, linked)?;
+        let scan = match scan_sources(doc, linked, extra, limits, self.limits, cancel) {
             Ok(Some(scan)) => scan,
             Ok(None) | Err(Error::Limit(_)) => {
                 self.stats.bypasses = self.stats.bypasses.saturating_add(1);
-                return compute_internal(doc, extra, limits, cancel);
+                return compute_internal(doc, linked, extra, limits, cancel);
             }
             Err(e) => return Err(e),
         };
@@ -1505,7 +1602,7 @@ impl AuthorSheetCache {
             return result;
         }
         self.stats.misses = self.stats.misses.saturating_add(1);
-        let (sheet, pool, budget) = prepare(doc, extra, limits, cancel)?;
+        let (sheet, pool, budget) = prepare(doc, linked, extra, limits, cancel)?;
         self.stats.parsed_source_bytes = self
             .stats
             .parsed_source_bytes

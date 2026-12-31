@@ -171,3 +171,76 @@ fn lru_storage_caps_bypass_cancel_and_hit_logical_work_budget() {
     );
     assert_eq!(tiny.stats().entries, 0);
 }
+
+#[test]
+fn exact_document_order_linked_sources_and_cache_reuse() {
+    use css::LinkedStylesheet as L;
+    use space_browser::html::NodeKind;
+    let d = doc(
+        "<style>p{color:red}</style><link rel=stylesheet href='/one.css'><style>p{color:blue}</style><link rel=stylesheet href='/two.css'><p>Target</p>",
+    );
+    let ids: Vec<_> = d
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| matches!(&n.kind, NodeKind::Element{name,..} if name == "link"))
+        .map(|(i, _)| NodeId::from_index(i as u32).unwrap())
+        .collect();
+    let p = d
+        .nodes()
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| {
+            matches!(&n.kind, NodeKind::Element{name,..} if name == "p")
+                .then(|| NodeId::from_index(i as u32).unwrap())
+        })
+        .unwrap();
+    let linked = [
+        L {
+            node: ids[0],
+            text: "p{color:green}",
+        },
+        L {
+            node: ids[1],
+            text: "p{padding:9px}",
+        },
+    ];
+    let limits = css::Limits::default();
+    let base = css::compute_linked(&d, &linked, limits).unwrap();
+    let expected = css::compute(&doc("<style>p{color:blue;padding:9px}</style><link rel=stylesheet href='/one.css'><style>p{color:blue}</style><link rel=stylesheet href='/two.css'><p>Target</p>"), &[], limits).unwrap();
+    for &prop in Property::ALL {
+        assert_eq!(base.get(p, prop), expected.get(p, prop));
+    }
+    let scope = scope(
+        "https://example.test",
+        "https://example.test/index",
+        "linked-v1",
+    );
+    let mut cache = AuthorSheetCache::default();
+    for _ in 0..2 {
+        same(
+            &d,
+            &base,
+            &cache
+                .compute_linked(&scope, &d, &linked, &[], limits, None)
+                .unwrap(),
+        );
+    }
+    assert_eq!(cache.stats().hits, 1);
+    assert_eq!(
+        css::compute_linked(&d, &[linked[1], linked[0]], limits).unwrap_err(),
+        css::Error::InvalidLinkedSheet
+    );
+    assert_eq!(
+        css::compute_linked(
+            &d,
+            &[L {
+                node: p,
+                text: "p{}"
+            }],
+            limits
+        )
+        .unwrap_err(),
+        css::Error::InvalidLinkedSheet
+    );
+}
