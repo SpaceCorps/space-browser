@@ -1,6 +1,6 @@
 # Space Browser
 
-**Status: private research prototype, not yet a usable web browser.**
+**Status: public experimental developer preview / pre-alpha. Not a general-purpose secure web browser.**
 
 A Rust-first web browser project focused on low latency, memory efficiency, and modern CPUs while retaining web compatibility and security. No speed or memory advantage is claimed until it has been measured.
 
@@ -45,9 +45,21 @@ cargo run --locked --example paint_page -- fixtures/layout-pilot.html 640 360 0 
 cargo run --locked --example paint_page -- fixtures/layout-pilot.html 640 360 220 > scrolled.svg
 ```
 
+## AI-first browser foundations
+
+The project includes separate, testable [local MCP agent-control](agent_control/README.md), [native WebMCP registry](webmcp/README.md), [trusted fixture JavaScript runtime](js_runtime/) and [renderer process foundation](renderer_process/). These are building blocks, not a fully standards-compliant or sandboxed general browser. The agent transport is bounded stdio over explicitly approved local documents, not a live Chrome DevTools endpoint. It can inspect real DOM/style/paint output and perform only implemented, opt-in operations. Native WebMCP requests use a trusted host approval boundary; the agent cannot grant itself access or approve its own action.
+
 ## Project guardrails
 
 - The engine and the UI are separate components; record whether a test is measuring the engine, shell or complete browser.
 - No unsupported performance claims. No disabling security, dropping features, or measuring a selectively faster configuration without disclosing it.
 - Reproducible benchmarks, portable builds, minimized dependencies, and regression tests before tuning.
 
+
+## Developer preview: Windows desktop distribution
+
+The project is public and experimental. The initial native GUI is a local-document pilot, not a general-purpose browser. The independent bounded networking, JavaScript, process and WebMCP foundations are not a security-reviewed browser for hostile content. Do not use this preview for personal logins, passwords, financial accounts or untrusted websites. Code signing and a child process do not establish origin, credential or operating-system sandbox isolation.
+
+The first release target is Windows x64 (Windows 10 version 2004 or newer / Windows 11). The release process is designed to provide a signed MSIX for native installation/uninstallation and a portable ZIP containing the signed executable. **No installer is available until an official release is published.** For an official published release, download its MSIX or ZIP and `SHA256SUMS` plus `SHA256SUMS.sigstore.json` from [GitHub Releases](https://github.com/SpaceCorps/space-browser/releases), verify the signed manifest and matching file, and check Windows recognizes the verified publisher before installation/running. Double-click the MSIX to install, or extract the portable ZIP and run `space-browser.exe`; remove installed MSIX apps through Windows Settings → Apps. Do not bypass an invalid signature or missing checksum.
+
+[Release engineering and verification instructions](docs/RELEASING.md) describe the exact build, signature and draft-only gates. Linux/macOS distribution remains deferred until the actual native app and platform signing/notarization lanes are independently verified. There is no claimed license for the project's first-party source; third-party notices and data attribution remain with distributed artifacts. The agent transport remains explicit local stdio, read-only by default and separate from any network browsing profile. No public HTTP control endpoint is exposed.
