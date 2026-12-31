@@ -203,7 +203,7 @@ fn actual_snapshot_install_epoch_and_generation_invalidation() {
     let mut wrong_process: Value = serde_json::from_slice(&bytes).unwrap();
     wrong_process["process_scope"] = json!("foreign-process");
     assert_eq!(
-        Runtime::new()
+        Runtime::new(&reg)
             .unwrap()
             .restore(&reg, &serde_json::to_vec(&wrong_process).unwrap()),
         Err(ApiError::InvalidSnapshot)
