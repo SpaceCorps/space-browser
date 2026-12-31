@@ -155,3 +155,53 @@ impl Budget {
         )
     }
 }
+
+/// Query the actual cascade selector engine with explicit bounded traversal and no attributes,
+/// pseudos or escapes. Returned IDs follow arena/document construction order.
+pub fn query_basic(
+    doc: &crate::html::Document,
+    selector: &str,
+    max_results: usize,
+) -> Result<Option<Vec<crate::html::NodeId>>, Error> {
+    if selector.is_empty()
+        || selector.len() > 256
+        || max_results == 0
+        || max_results > 256
+        || !selector.bytes().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, b' ' | b'-' | b'_' | b'.' | b'#' | b'*' | b'>' | b',')
+        })
+    {
+        return Ok(None);
+    }
+    let mut budget = Budget::new(Limits {
+        max_source_bytes: 256,
+        max_tokens: 256,
+        max_selectors: 16,
+        max_selector_parts: 8,
+        max_simple_selectors: 32,
+        max_match_work: 4_000_000,
+        ..Limits::default()
+    })?;
+    let tokens = syntax::lex(selector, &mut budget)?;
+    let Some(list) = selectors::parse_list(&tokens, &mut budget)? else {
+        return Ok(None);
+    };
+    let mut result = Vec::new();
+    for (index, node) in doc.nodes().iter().enumerate() {
+        if !matches!(node.kind, crate::html::NodeKind::Element { .. }) {
+            continue;
+        }
+        let id = crate::html::NodeId::from_index(index as u32).expect("bounded DOM index");
+        for selector in &list {
+            if selector.matches(doc, id, &mut budget)? {
+                result.push(id);
+                break;
+            }
+        }
+        if result.len() == max_results {
+            break;
+        }
+    }
+    Ok(Some(result))
+}
