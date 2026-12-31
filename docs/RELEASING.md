@@ -76,3 +76,34 @@ After successful verification, double-click MSIX to install from supported Windo
 Linux and macOS binaries are not release assets in this lane. macOS distribution requires a real tested GUI `.app` bundle, verified Developer ID Application signature with hardened runtime and secure timestamp, successful notarization and stapling where supported, verification on a clean compatible macOS device, and a separately reviewed release manifest. No macOS signing or notarization credentials are requested or copied. See [Apple notarization guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/). Linux requires native functional window/backend tests and reviewed packaging. Do not signal these lanes as supported just because Rust libraries can build on other OSes.
 
 Run `python -m unittest discover -s scripts/release -p 'test_*.py' -v` to exercise the exact release helpers using synthetic fixtures. These tests are not evidence of real code-signing or installation; the actual sealing workflow and user-approved interactive native smoke are required. No paid runners or credential grants are requested by this design.
+
+### Approved Azure Artifact Signing profile (package-aware operator adapter)
+
+The existing organization PE-only signing procedure remains responsible for the
+portable executable. Do not feed an MSIX to that PE helper or rename an
+archive to masquerade as a PE. The separately reviewed package-aware
+`scripts/release/Sign-ApprovedMsix.ps1` operator adapter uses Microsoft's
+documented SignTool MSIX signing with the existing normal production Azure
+Artifact Signing profile. It is not a way to obtain or distribute credentials.
+
+Use only a trusted signing host after the exact unsigned build attestation is
+verified, the signed executable and portable archive have been assembled using
+the immutable release tag, and the unsigned MSIX has been produced by MakeAppx.
+The adapter accepts an exact clean official release checkout, version, commit,
+unsigned build archive and digest, signed portable archive, unsigned MSIX,
+previously verified public publisher DN, and a new verification directory. The
+explicit `-ApprovedExactCandidate` switch records the operator's prior specific
+approval; it is not itself an authorization grant. It will verify all inputs
+before reading the existing signer profile and request exactly one package
+signature. It leaves no permanent signing metadata, never invokes candidate
+code or installs the package, and fails closed on unknown profile policy,
+unsigned/mismatching executable, unexpected contents, native signature,
+timestamp or publisher mismatch. Microsoft SDK and trusted client signatures
+must validate. Provider configuration stays local; the adapter never creates
+credentials or invokes sign-in. Do not retry a refused signature without
+investigation.
+
+After package signing, the existing independent hosted verification, clean
+disposable installation/uninstallation, signed checksum manifest and final
+operator release review remain mandatory; this adapter never uploads or
+publishes a release.

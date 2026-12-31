@@ -1,0 +1,37 @@
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot/TrustedSigningConfig.ps1"
+function Expect-Failure([scriptblock]$Body) { $failed=$false; try { & $Body | Out-Null } catch { $failed=$true }; if(-not $failed){throw 'Expected synthetic rejection.'} }
+$dir=New-PrivateSigningDirectory
+$cfg=Join-Path $dir 'fixture.conf'
+$metadata=$null
+try {
+ $valid=@"
+backend=azure
+required=1
+mode=normal
+subject=Example Preview Publisher
+endpoint=https://example.codesigning.azure.net/
+account=fixture-account
+profile=fixture-profile
+dlib=C:/example/Azure.CodeSigning.Dlib.dll
+timestamp_url=https://timestamp.acs.microsoft.com
+"@
+ [IO.File]::WriteAllText($cfg,$valid)
+ $p=Read-ApprovedSigningConfig $cfg
+ if($p['account'] -cne 'fixture-account'){throw 'Expected exact synthetic account.'}
+ Assert-ApprovedPublicPublisher $p 'CN=Example Preview Publisher, O=Example'
+ Expect-Failure { Assert-ApprovedPublicPublisher $p 'CN=Wrong, O=Wrong' }
+ $metadata=New-ApprovedArtifactMetadata $p $dir
+ $json=Get-Content -Raw -LiteralPath $metadata | ConvertFrom-Json
+ if($json.Endpoint -cne 'https://example.codesigning.azure.net' -or $json.ExcludeCredentials.Count -ne 9 -or 'AzureCliCredential' -in $json.ExcludeCredentials){throw 'Metadata credential selection drift.'}
+ Expect-Failure { New-ApprovedArtifactMetadata $p $dir }
+ foreach($bad in @($valid.Replace('mode=normal','mode=test'),$valid.Replace('required=1','required=0'),$valid.Replace('example.codesigning.azure.net','example.invalid'),$valid.Replace('timestamp.acs.microsoft.com','example.invalid'),($valid+"`naccount=duplicate"),($valid+"`nunknown=bad"),$valid.Replace('fixture-profile','"quoted"'))){
+   [IO.File]::WriteAllText($cfg,$bad);Expect-Failure { Read-ApprovedSigningConfig $cfg }
+ }
+ [IO.File]::Delete($cfg)
+} finally {
+ if(Test-Path -LiteralPath $cfg){[IO.File]::Delete($cfg)}
+ Remove-PrivateSigningDirectory $dir $metadata
+}
+if(Test-Path -LiteralPath $dir){throw 'Temporary fixture cleanup failed.'}
+'All synthetic profile, metadata, publisher and cleanup tests passed (no real configuration, Azure CLI or SignTool invoked).'
