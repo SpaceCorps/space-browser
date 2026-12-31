@@ -99,6 +99,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Official unsigned archive missing.' }
           $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
           Assert-UnsignedAttestation $unsigned $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
+          if($env:TAG -ceq 'v0.1.1'){
+            $previous=Join-Path $evidence 'previous-v0.1.0-setup.exe'
+            Invoke-WebRequest 'https://github.com/SpaceCorps/space-browser/releases/download/v0.1.0/space-browser-v0.1.0-windows-x64-setup.exe' -OutFile $previous
+            if((Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'd56daf2b4c0d6bec7abcc684f1d90352a6e0bc1a67b5b297ec4077d7e06133ff'){throw 'Exact previous release fixture changed.'}
+          }
           Push-Location $evidence
           try {
             gh attestation download $unsigned --repo $env:GITHUB_REPOSITORY
@@ -117,7 +122,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Candidate environment regression failed.' }
           $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft';$evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
           $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
-          ./scripts/release/Verify-SetupRelease.ps1 -ReleaseSourceDirectory $source -Tag $env:TAG -Commit $env:EXPECTED -UnsignedArchive $unsigned -UnsignedSha256 $env:UNSIGNED_SHA -Publisher $env:PUBLISHER -AssetDirectory $assets -ManifestSha256 $env:MANIFEST_SHA -WorkDirectory (Join-Path $env:RUNNER_TEMP 'setup-disposable-smoke') -AttestationBundle (Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl") -TrustedRoot (Join-Path $evidence 'trusted-root.jsonl') -SignedUninstallerSha256 $env:UNINSTALL_SHA
+          ./scripts/release/Verify-SetupRelease.ps1 -ReleaseSourceDirectory $source -Tag $env:TAG -Commit $env:EXPECTED -UnsignedArchive $unsigned -UnsignedSha256 $env:UNSIGNED_SHA -Publisher $env:PUBLISHER -AssetDirectory $assets -ManifestSha256 $env:MANIFEST_SHA -WorkDirectory (Join-Path $env:RUNNER_TEMP 'setup-disposable-smoke') -AttestationBundle (Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl") -TrustedRoot (Join-Path $evidence 'trusted-root.jsonl') -SignedUninstallerSha256 $env:UNINSTALL_SHA -PreviousSetup (Join-Path $evidence 'previous-v0.1.0-setup.exe')
       - name: Always remove ephemeral private key if an earlier step failed
         if: always()
         shell: pwsh

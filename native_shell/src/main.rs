@@ -1,5 +1,6 @@
 //! Native winit + softbuffer window for the static developer preview.
 mod static_fetch;
+mod update;
 use softbuffer::{Context, Surface};
 use space_browser_native_shell::{
     BrowserShell, CursorHint, Dpi, Error as ShellError, PageId, SurfaceSize,
@@ -389,6 +390,8 @@ struct App {
     started: Instant,
     smoke_scroll: u32,
     proxy: EventLoopProxy<FetchResult>,
+    updater: update::UpdateController,
+    clean_close: bool,
 }
 impl App {
     fn new(smoke: bool, proxy: EventLoopProxy<FetchResult>) -> Self {
@@ -400,6 +403,8 @@ impl App {
             started: Instant::now(),
             smoke_scroll: 0,
             proxy,
+            updater: update::UpdateController::start(smoke),
+            clean_close: false,
         }
     }
     fn fail(&mut self, event_loop: &ActiveEventLoop, e: String) {
@@ -446,7 +451,11 @@ impl ApplicationHandler<FetchResult> for App {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.updater.close();
+                self.clean_close = true;
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 n.remote_pressed = None;
                 if let Err(e) = n.resize(size) {
@@ -535,7 +544,17 @@ impl ApplicationHandler<FetchResult> for App {
                 n.window.request_redraw()
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                n.key(&event.logical_key, event.text.as_deref());
+                if n.modifiers.control_key()
+                    && n.modifiers.shift_key()
+                    && matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("u"))
+                {
+                    if let Some(message) = self.updater.settings() {
+                        n.shell.status = message;
+                        n.window.set_title(TITLE);
+                    }
+                } else {
+                    n.key(&event.logical_key, event.text.as_deref());
+                }
                 n.window.request_redraw()
             }
             WindowEvent::RedrawRequested => {
@@ -633,6 +652,20 @@ impl ApplicationHandler<FetchResult> for App {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(message) = self.updater.tick()
+            && let Some(n) = &mut self.native
+        {
+            n.window.set_title(&format!("Space Browser - {message}"));
+            n.shell.status = message;
+            n.window.request_redraw();
+        }
+        if !self.smoke {
+            event_loop.set_control_flow(if self.updater.active() {
+                ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1))
+            } else {
+                ControlFlow::Wait
+            });
+        }
         if self.smoke {
             if self.started.elapsed() > Duration::from_secs(30) {
                 self.fail(
@@ -651,6 +684,14 @@ impl ApplicationHandler<FetchResult> for App {
     }
 }
 fn run_native(smoke: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    let _running_lock = if smoke {
+        None
+    } else {
+        space_browser_updater::windows::running_lock().map_err(|_| {
+            "The installed browser is being updated; reopen after setup completes.".to_string()
+        })?
+    };
     let event_loop = EventLoop::<FetchResult>::with_user_event()
         .build()
         .map_err(|e| format!("native event loop: {e}"))?;
@@ -669,12 +710,30 @@ fn run_native(smoke: bool) -> Result<(), String> {
     if smoke && app.frames < 4 {
         return Err("native smoke closed before four real presents".into());
     }
+    if !smoke && app.clean_close {
+        app.updater.finish();
+    }
     Ok(())
 }
 fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
         [] => run_native(false),
+        [x] if x == "--update-channel" => {
+            println!("{}", update::channel_name());
+            Ok(())
+        }
+        [x] if x == "--update-health" => {
+            // Installer probe exercises actual native renderer initialization without network or updater.
+            let painter = Painter::system().map_err(|e| e.to_string())?;
+            let shell = BrowserShell::with_font(INITIAL, Dpi::from_scale(1.), painter.page_font())
+                .map_err(|e| e.to_string())?;
+            let mut canvas = Canvas::new(INITIAL).map_err(|e| e.to_string())?;
+            painter
+                .paint(&shell, &mut canvas)
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        }
         [x] if x == "--version" => {
             println!("{}", version());
             Ok(())
@@ -684,7 +743,7 @@ fn run() -> Result<(), String> {
         [x, path] if x == "--render-tabs-ppm" => headless(Path::new(path), true),
         [x] if x == "--help" => {
             println!(
-                "Space Browser static developer preview (no remote script execution)\n  space-browser [--version | --smoke | --render-ppm PATH | --render-tabs-ppm PATH]\n  Ctrl+L address, Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+plus/minus/0 zoom, Alt+Left/Right history, wheel/page scroll.\n  Addresses: approved local fixtures or explicitly typed HTTP(S) public URLs. Limited same-origin CSS and raster images; no personal logins, scripts, external embeds or download handling."
+                "Space Browser static developer preview (no remote script execution)\n  space-browser [--version | --smoke | --render-ppm PATH | --render-tabs-ppm PATH]\n  Ctrl+Shift+U update settings, Ctrl+L address, Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+plus/minus/0 zoom, Alt+Left/Right history, wheel/page scroll.\n  Addresses: approved local fixtures or explicitly typed HTTP(S) public URLs. Limited same-origin CSS and raster images; no personal logins, scripts, external embeds or download handling."
             );
             Ok(())
         }
@@ -703,11 +762,11 @@ mod version_tests {
     use super::*;
     #[test]
     fn exact_source_version_contract() {
-        assert_eq!(version_for(None), "space-browser 0.1.0 (local)");
+        assert_eq!(version_for(None), "space-browser 0.1.1 (local)");
         assert_eq!(
             version_for(Some("0123456789abcdef0123456789abcdef01234567")),
-            "space-browser 0.1.0 (0123456789ab)"
+            "space-browser 0.1.1 (0123456789ab)"
         );
-        assert_eq!(version_for(Some("bad")), "space-browser 0.1.0 (local)");
+        assert_eq!(version_for(Some("bad")), "space-browser 0.1.1 (local)");
     }
 }

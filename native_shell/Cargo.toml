@@ -1,6 +1,6 @@
 [package]
 name = "space-browser-native-shell"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 [workspace]
@@ -21,6 +21,9 @@ tokio = { version = "1.55", features = ["rt", "sync", "macros", "time"] }
 
 space-browser-subresources = { path = "../subresources" }
 space-browser-raster = { path = "../raster" }
+
+space-browser-updater = { path = "../updater" }
+semver = "=1.0.28"
 
 [dev-dependencies]
 space-browser-subresources = { path = "../subresources", features = ["trusted-loopback-fixture"] }
