@@ -2,13 +2,16 @@
 //! Static developer preview: trusted local fixtures and explicitly typed public HTTP(S).
 pub mod chrome;
 pub mod paint;
+pub mod remote_links;
 pub mod static_page;
 pub use chrome::{BrowserShell, ChromeTarget, CursorHint, MAX_TABS};
+use remote_links::{LinkError, RemoteLink};
 use space_browser::{
     css,
     html::{self, Document, NodeId, NodeKind, ScanMode},
     layout::{self, DisplayList, DrawKind, Rect, Scroll, Viewport},
 };
+use space_browser_network::LinkTarget;
 use static_page::{RemoteSnapshot, Source};
 pub const TAB_STRIP_HEIGHT: u32 = 24;
 pub const CHROME_HEIGHT: u32 = 56;
@@ -237,6 +240,7 @@ impl Page {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HistoryEntry {
     page: Source,
+    address: String,
     scroll: Scroll,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -354,6 +358,7 @@ impl Shell {
             page,
             history: vec![HistoryEntry {
                 page: source.clone(),
+                address: source.address().to_owned(),
                 scroll: Scroll::default(),
             }],
             history_index: 0,
@@ -370,7 +375,7 @@ impl Shell {
         self.source.local()
     }
     pub fn committed_address(&self) -> &str {
-        self.source.address()
+        &self.history[self.history_index].address
     }
     pub fn is_remote(&self) -> bool {
         self.source.local().is_none()
@@ -386,7 +391,10 @@ impl Shell {
         self.navigate_source(Source::Remote(std::sync::Arc::new(snapshot)))
     }
     pub fn history_bytes(&self) -> usize {
-        self.history.iter().map(|h| h.page.bytes()).sum()
+        self.history
+            .iter()
+            .map(|h| h.page.bytes() + h.address.len().saturating_sub(h.page.address().len()))
+            .sum()
     }
     fn loaded_status(&self) -> String {
         self.source.status()
@@ -460,11 +468,12 @@ impl Shell {
         let page = Page::load(&source, self.geometry.viewport)?;
         self.history[self.history_index].scroll = self.scroll;
         self.history.truncate(self.history_index + 1);
-        if source.address() == self.source.address() {
+        if source.address() == self.committed_address() {
             self.history[self.history_index].page = source.clone();
         } else {
             self.history.push(HistoryEntry {
                 page: source.clone(),
+                address: source.address().to_owned(),
                 scroll: Scroll::default(),
             });
         }
@@ -478,9 +487,113 @@ impl Shell {
         self.source = source;
         self.scroll = Scroll::default();
         self.history[self.history_index].scroll = self.scroll;
-        self.address = AddressEdit::new(self.source.address());
+        self.address = AddressEdit::new(self.committed_address());
         self.selected_hit = None;
         self.status = self.loaded_status();
+        Ok(())
+    }
+    /// Read-only candidate from the exact current painted remote document.
+    /// A native user gesture must activate it; this does not trigger a fetch.
+    pub fn remote_link_at(&self, x: i32, y: i32) -> Option<Result<RemoteLink, LinkError>> {
+        self.remote_link_at_with(x, y, space_browser_network::resolve_user_link)
+    }
+    fn remote_link_at_with(
+        &self,
+        x: i32,
+        y: i32,
+        resolve: impl FnOnce(&str, &str) -> Result<LinkTarget, space_browser_network::FetchError>,
+    ) -> Option<Result<RemoteLink, LinkError>> {
+        if !self.is_remote() {
+            return None;
+        }
+        let (x, y) = self.geometry.content_point(x, y)?;
+        let result = remote_links::anchor_at(
+            &self.page.document,
+            &self.page.style,
+            &self.page.display,
+            self.scroll,
+            x,
+            y,
+        )?;
+        Some(result.and_then(|(node, href)| {
+            resolve(self.source.address(), href)
+                .map(|target| RemoteLink { node, target })
+                .map_err(LinkError::Resolve)
+        }))
+    }
+    /// Called only by native human UI after exact pointer activation. Fetch
+    /// targets return to the existing single worker; fragment targets update
+    /// real scroll and history locally without network or script dispatch.
+    pub fn activate_remote_link(&mut self, x: i32, y: i32) -> Result<Option<String>, LinkError> {
+        self.activate_remote_link_with(x, y, space_browser_network::resolve_user_link)
+    }
+    fn activate_remote_link_with(
+        &mut self,
+        x: i32,
+        y: i32,
+        resolve: impl FnOnce(&str, &str) -> Result<LinkTarget, space_browser_network::FetchError>,
+    ) -> Result<Option<String>, LinkError> {
+        let Some(link) = self.remote_link_at_with(x, y, resolve) else {
+            return Ok(None);
+        };
+        match link?.target {
+            LinkTarget::Fetch(address) => Ok(Some(address)),
+            LinkTarget::Fragment { address, id } => {
+                self.follow_fragment(address, &id)?;
+                Ok(None)
+            }
+        }
+    }
+    /// Native typed address may scroll a verified same-document fragment.
+    /// A different-document fragment cannot be silently stripped by fetch.
+    pub fn activate_typed_fragment(&mut self, address: &str) -> Result<(), LinkError> {
+        if !self.is_remote() {
+            return Err(LinkError::Resolve(
+                space_browser_network::FetchError::UnsupportedFragment,
+            ));
+        }
+        match space_browser_network::resolve_user_link(self.source.address(), address)
+            .map_err(LinkError::Resolve)?
+        {
+            LinkTarget::Fragment { address, id } => self.follow_fragment(address, &id),
+            _ => Err(LinkError::Resolve(
+                space_browser_network::FetchError::UnsupportedFragment,
+            )),
+        }
+    }
+    fn follow_fragment(&mut self, address: String, id: &str) -> Result<(), LinkError> {
+        let scroll = remote_links::fragment_scroll(
+            &self.page.document,
+            &self.page.style,
+            &self.page.display,
+            id,
+        )
+        .ok_or(LinkError::MissingFragment)?;
+        if self.source.bytes() + address.len().saturating_sub(self.source.address().len())
+            > MAX_HISTORY_BYTES
+        {
+            return Err(LinkError::HistoryLimit);
+        }
+        self.history[self.history_index].scroll = self.scroll;
+        if address != self.committed_address() {
+            self.history.truncate(self.history_index + 1);
+            self.history.push(HistoryEntry {
+                page: self.source.clone(),
+                address,
+                scroll,
+            });
+            while self.history.len() > 1
+                && (self.history.len() > MAX_HISTORY || self.history_bytes() > MAX_HISTORY_BYTES)
+            {
+                self.history.remove(0);
+            }
+            self.history_index = self.history.len() - 1;
+        }
+        self.scroll = scroll;
+        self.history[self.history_index].scroll = scroll;
+        self.address = AddressEdit::new(self.committed_address());
+        self.selected_hit = None;
+        self.status = "Static document fragment / no network request".into();
         Ok(())
     }
     pub fn submit_address(&mut self) -> Result<(), Error> {
@@ -493,7 +606,7 @@ impl Shell {
         self.navigate(id)
     }
     pub fn escape_address(&mut self) {
-        self.address = AddressEdit::new(self.source.address())
+        self.address = AddressEdit::new(self.committed_address())
     }
     pub fn reload(&mut self) -> Result<(), Error> {
         let page = Page::load(&self.source, self.geometry.viewport)?;
@@ -517,7 +630,7 @@ impl Shell {
         self.history_index = index;
         self.scroll = self.page.display.clamp_scroll(entry.scroll);
         self.history[self.history_index].scroll = self.scroll;
-        self.address = AddressEdit::new(self.source.address());
+        self.address = AddressEdit::new(self.committed_address());
         self.selected_hit = None;
         self.status = self.loaded_status();
         Ok(())
@@ -904,5 +1017,211 @@ mod dpi_edge_tests {
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod remote_link_tests {
+    use super::*;
+    use crate::paint::{Canvas, Painter};
+    use space_browser_network::{
+        Media, Origin, Resource, ResourceKind, Scope, resolve_scoped_link,
+    };
+    fn browser() -> BrowserShell {
+        BrowserShell::new(
+            SurfaceSize {
+                width: 1180,
+                height: 760,
+            },
+            Dpi::from_scale(1.),
+        )
+        .unwrap()
+    }
+    fn document(url: &str, html: &str) -> RemoteSnapshot {
+        let final_url = url.parse().unwrap();
+        let origin = Origin::from_url(&final_url).unwrap();
+        RemoteSnapshot::from_resource(Resource {
+            final_url,
+            origin,
+            status: 200,
+            redirect_count: 0,
+            media: Media {
+                essence: Some("text/html".into()),
+                charset: Some("utf-8".into()),
+                kind: ResourceKind::Html,
+            },
+            body: html.as_bytes().to_vec(),
+        })
+        .unwrap()
+    }
+    fn text_point(b: &BrowserShell, label: &str) -> Option<(i32, i32)> {
+        let visible=b.display().visible(b.scroll()).find(|v|matches!(v.command.kind,DrawKind::Text{content,..} if b.display().text(content).is_some_and(|s|s.contains(label))))?;
+        let r = b.geometry().content_pixels(visible.clip);
+        Some((r.x + (r.width as i32 / 2), r.y + (r.height as i32 / 2)))
+    }
+    #[test]
+    fn public_painted_anchor_only_and_forbidden_actions_are_inert() {
+        let mut b = browser();
+        b.commit_static(document("https://example.com/dir/page",r#"<html><head><base href='https://wrong.example/'></head><body><p><a href='../next?q=1'><span>ActualLink</span></a></p><p><a href='local:guide'>LocalForbidden</a></p><p><a href='javascript:alert(1)'>ScriptForbidden</a></p><p><a href='data:text/plain,x'>DataForbidden</a></p><p><a href='file:///tmp/x'>FileForbidden</a></p><p><a href='https://127.0.0.1/x'>PrivateForbidden</a></p><p><a href='/x' download>DownloadForbidden</a></p><p><a href='/x' target='_blank'>TargetForbidden</a></p><p onclick='never()'><a href='/x'>HandlerForbidden</a></p><p><a href='/x' ping='/track'>PingForbidden</a></p><p><a href='/x' aria-disabled='true'>DisabledForbidden</a></p><p><a href='/x' style='visibility:hidden'>HiddenForbidden</a></p><p>NoLink</p></body></html>"#)).unwrap();
+        let p = text_point(&b, "ActualLink").unwrap();
+        assert_eq!(b.pointer_move(p.0, p.1).1, CursorHint::Pointer);
+        let link = b.remote_link_at(p.0, p.1).unwrap().unwrap();
+        assert_eq!(
+            link.target,
+            LinkTarget::Fetch("https://example.com/next?q=1".into())
+        );
+        assert_eq!(
+            b.activate_remote_link(p.0, p.1).unwrap(),
+            Some("https://example.com/next?q=1".into())
+        );
+        assert_eq!(b.committed_address(), "https://example.com/dir/page"); // no implicit fetch/commit
+        for label in [
+            "LocalForbidden",
+            "ScriptForbidden",
+            "DataForbidden",
+            "FileForbidden",
+            "PrivateForbidden",
+            "DownloadForbidden",
+            "TargetForbidden",
+            "HandlerForbidden",
+            "PingForbidden",
+            "DisabledForbidden",
+            "HiddenForbidden",
+        ] {
+            if let Some(p) = text_point(&b, label) {
+                assert_ne!(b.pointer_move(p.0, p.1).1, CursorHint::Pointer);
+                assert!(
+                    !b.remote_link_at(p.0, p.1).is_some_and(|r| r.is_ok()),
+                    "accepted {label}"
+                );
+            }
+        }
+        let p = text_point(&b, "NoLink").unwrap();
+        assert!(b.remote_link_at(p.0, p.1).is_none());
+        assert!(b.remote_link_at(10, 10).is_none());
+    }
+    #[test]
+    fn fragment_uses_actual_target_geometry_and_history_without_network() {
+        let mut b = browser();
+        b.commit_static(document("https://example.com/page",r#"<html><body><p><a href='#part'>JumpToPart</a></p><div style='height:1200px'>Spacer</div><h2 id='part'>RealDestination</h2><p>After</p><div style='height:800px'>More</div><div hidden id='hidden'>Hidden</div><p id='dupe'>A</p><p id='dupe'>B</p></body></html>"#)).unwrap();
+        let p = text_point(&b, "JumpToPart").unwrap();
+        assert_eq!(b.activate_remote_link(p.0, p.1).unwrap(), None);
+        assert!(b.scroll().y > 900);
+        assert_eq!(b.committed_address(), "https://example.com/page#part");
+        let scroll = b.scroll();
+        assert!(text_point(&b, "RealDestination").is_some());
+        assert!(b.back().unwrap());
+        assert_eq!(b.scroll().y, 0);
+        assert_eq!(b.committed_address(), "https://example.com/page");
+        assert!(b.forward().unwrap());
+        assert_eq!(b.scroll(), scroll);
+        assert_eq!(b.committed_address(), "https://example.com/page#part");
+        b.reload().unwrap();
+        assert_eq!(b.scroll(), scroll);
+        let len = b.history_len();
+        for bad in [
+            "https://example.com/page#missing",
+            "https://example.com/page#hidden",
+            "https://example.com/page#dupe",
+            "https://example.com/other#part",
+        ] {
+            assert!(b.activate_typed_fragment(bad).is_err());
+            assert_eq!(b.history_len(), len);
+            assert_eq!(b.scroll(), scroll);
+        }
+        b.activate_typed_fragment("https://example.com/page#")
+            .unwrap();
+        assert_eq!(b.scroll(), Scroll::default());
+        assert_eq!(b.committed_address(), "https://example.com/page#");
+        assert!(b.history_bytes() <= MAX_HISTORY_BYTES);
+    }
+    #[tokio::test]
+    async fn scoped_real_http_redirect_paint_click_second_page_and_history() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let start = format!("{base}/start");
+        let second = format!("{base}/next?q=1");
+        let server = tokio::spawn(async move {
+            for i in 0..3 {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|s| s == b"\r\n\r\n") && request.len() < 4096 {
+                    let mut buf = [0; 512];
+                    let n = client.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let (path, status, extra, body) = match i {
+                    0 => ("/start", "302 Found", "Location: /dir/index\r\n", ""),
+                    1 => (
+                        "/dir/index",
+                        "200 OK",
+                        "",
+                        "<html><head><title>First actual page</title></head><body><p><a href='../next?q=1'>FollowActualLink</a></p></body></html>",
+                    ),
+                    _ => (
+                        "/next?q=1",
+                        "200 OK",
+                        "",
+                        "<html><head><title>Second actual page</title></head><body><p>Second actual HTTP bytes</p></body></html>",
+                    ),
+                };
+                assert!(
+                    request.starts_with(&format!("GET {path} HTTP/")),
+                    "wrong fixture request path"
+                );
+                let header = format!(
+                    "HTTP/1.1 {status}\r\n{extra}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                client.write_all(header.as_bytes()).await.unwrap();
+                client.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        let mut scope = Scope::new();
+        scope.allow_exact_loopback(&start).unwrap();
+        let resource = space_browser_network::fetch(&scope, &start, static_page::fetch_limits())
+            .await
+            .unwrap();
+        assert_eq!(resource.final_url.as_str(), format!("{base}/dir/index"));
+        let mut b = browser();
+        b.commit_static(RemoteSnapshot::from_resource(resource).unwrap())
+            .unwrap();
+        let painter = Painter::system().unwrap();
+        let mut frame = Canvas::new(b.geometry().size).unwrap();
+        assert!(painter.paint(&b, &mut frame).unwrap().glyphs > 0);
+        let first_hash = frame.digest();
+        let p = text_point(&b, "FollowActualLink").unwrap();
+        assert!(b.remote_link_at(p.0, p.1).unwrap().is_err()); // production public boundary remains strict
+        let requested = b
+            .activate_remote_link_with(p.0, p.1, |base, href| {
+                resolve_scoped_link(&scope, base, href)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(requested, second);
+        let next = space_browser_network::fetch(&scope, &requested, static_page::fetch_limits())
+            .await
+            .unwrap();
+        b.commit_static(RemoteSnapshot::from_resource(next).unwrap())
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(b.title(), "Second actual page");
+        assert_eq!(b.committed_address(), second);
+        assert!(painter.paint(&b, &mut frame).unwrap().glyphs > 0);
+        assert_ne!(first_hash, frame.digest());
+        assert!(b.back().unwrap());
+        assert_eq!(b.title(), "First actual page");
+        assert!(b.forward().unwrap());
+        assert_eq!(b.title(), "Second actual page");
+        assert!(
+            space_browser_network::fetch_user_navigation(&start, static_page::fetch_limits())
+                .await
+                .is_err()
+        );
     }
 }

@@ -125,6 +125,7 @@ impl Limits {
 pub enum FetchError {
     InvalidUrl,
     UnsupportedScheme,
+    UnsupportedFragment,
     CredentialsForbidden,
     PermissionDenied,
     ScopeLimit,
@@ -213,6 +214,91 @@ fn validate(url: &Url) -> Result<(), FetchError> {
         return Err(FetchError::InvalidUrl);
     }
     Ok(())
+}
+/// A pure resolved hyperlink, not a permission grant or network request.
+/// Same-document fragments carry their exact canonical URL and decoded ID;
+/// cross-document fragments are unsupported rather than silently discarded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LinkTarget {
+    Fetch(String),
+    Fragment { address: String, id: String },
+}
+fn decode_fragment(input: &str) -> Result<String, FetchError> {
+    if input.len() > 768 {
+        return Err(FetchError::UnsupportedFragment);
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut b = input.bytes();
+    while let Some(c) = b.next() {
+        if c == b'%' {
+            let hi = b
+                .next()
+                .and_then(|v| (v as char).to_digit(16))
+                .ok_or(FetchError::UnsupportedFragment)?;
+            let lo = b
+                .next()
+                .and_then(|v| (v as char).to_digit(16))
+                .ok_or(FetchError::UnsupportedFragment)?;
+            out.push(((hi << 4) | lo) as u8);
+        } else {
+            out.push(c);
+        }
+        if out.len() > 256 {
+            return Err(FetchError::UnsupportedFragment);
+        }
+    }
+    let id = String::from_utf8(out).map_err(|_| FetchError::UnsupportedFragment)?;
+    if id.chars().any(|c| c.is_control()) {
+        return Err(FetchError::UnsupportedFragment);
+    }
+    Ok(id)
+}
+fn resolve_link(
+    base: &str,
+    href: &str,
+    mut allowed: impl FnMut(&Url) -> Result<(), FetchError>,
+) -> Result<LinkTarget, FetchError> {
+    if href.is_empty()
+        || href.len() > MAX_URL_BYTES
+        || href
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(FetchError::InvalidUrl);
+    }
+    let base = parse_url(base)?;
+    allowed(&base)?;
+    let mut target = base.join(href).map_err(|_| FetchError::InvalidUrl)?;
+    validate(&target)?;
+    allowed(&target)?;
+    if base.scheme() == "https" && target.scheme() == "http" {
+        return Err(FetchError::Downgrade);
+    }
+    if let Some(fragment) = target.fragment() {
+        let address = target.to_string();
+        let id = decode_fragment(fragment)?;
+        target.set_fragment(None);
+        if target != base {
+            return Err(FetchError::UnsupportedFragment);
+        }
+        return Ok(LinkTarget::Fragment { address, id });
+    }
+    Ok(LinkTarget::Fetch(target.to_string()))
+}
+/// Public human-click candidate resolution. No DNS/transport/permission side
+/// effects. The actual fetch must still apply public destination and DNS/peer
+/// checks at every hop. This never grants a domain to an agent.
+pub fn resolve_user_link(base: &str, href: &str) -> Result<LinkTarget, FetchError> {
+    resolve_link(base, href, validate_public_destination)
+}
+/// Same pure resolver under an explicit existing host scope, for trusted
+/// fixtures and authorized callers. Does not extend or mutate that scope.
+pub fn resolve_scoped_link(
+    scope: &Scope,
+    base: &str,
+    href: &str,
+) -> Result<LinkTarget, FetchError> {
+    resolve_link(base, href, |u| scope.grant(u).map(|_| ()))
 }
 fn validate_public_destination(url: &Url) -> Result<(), FetchError> {
     validate(url)?;
@@ -555,5 +641,77 @@ mod policy_tests {
             redirect_url(&from, "//example.com/a#b").unwrap().as_str(),
             "https://example.com/a"
         );
+    }
+}
+
+#[cfg(test)]
+mod link_resolution_tests {
+    use super::*;
+    #[test]
+    fn final_base_relative_and_public_policy() {
+        let base = "https://example.com/a/b/index?old=1";
+        assert_eq!(
+            resolve_user_link(base, "../next?q=2"),
+            Ok(LinkTarget::Fetch("https://example.com/a/next?q=2".into()))
+        );
+        assert_eq!(
+            resolve_user_link(base, "//example.org/page"),
+            Ok(LinkTarget::Fetch("https://example.org/page".into()))
+        );
+        assert_eq!(
+            resolve_user_link(base, "?new=2"),
+            Ok(LinkTarget::Fetch(
+                "https://example.com/a/b/index?new=2".into()
+            ))
+        );
+        for href in [
+            "javascript:alert(1)",
+            "file:///tmp/x",
+            "data:text/plain,x",
+            "local:home",
+            "http://example.com/a",
+            "https://127.0.0.1/x",
+            "https://10.0.0.2/x",
+            "https://[::1]/x",
+            "https://localhost/x",
+            "https://server.internal/x",
+            "https://user:pw@example.com/x",
+            "//127.0.0.1/x",
+            "\\example.com/x",
+            "https://example.com/a b",
+            "https://example.com/a\n",
+            "other#part",
+        ] {
+            assert!(resolve_user_link(base, href).is_err(), "accepted {href}")
+        }
+    }
+    #[test]
+    fn fragment_is_exact_same_document_and_scope_never_expands() {
+        let base = "https://example.com/a";
+        assert_eq!(
+            resolve_user_link(base, "#caf%C3%A9"),
+            Ok(LinkTarget::Fragment {
+                address: "https://example.com/a#caf%C3%A9".into(),
+                id: "caf\u{e9}".into()
+            })
+        );
+        assert_eq!(
+            resolve_user_link(base, "#"),
+            Ok(LinkTarget::Fragment {
+                address: "https://example.com/a#".into(),
+                id: String::new()
+            })
+        );
+        assert!(resolve_user_link(base, "#%FF").is_err());
+        assert!(resolve_user_link(base, "#%00").is_err());
+        let loopback = "http://127.0.0.1:12345/a";
+        let mut s = Scope::new();
+        s.allow_exact_loopback(loopback).unwrap();
+        assert_eq!(
+            resolve_scoped_link(&s, loopback, "/b"),
+            Ok(LinkTarget::Fetch("http://127.0.0.1:12345/b".into()))
+        );
+        assert!(resolve_scoped_link(&s, loopback, "http://127.0.0.1:12346/b").is_err());
+        assert!(resolve_user_link(loopback, "/b").is_err());
     }
 }

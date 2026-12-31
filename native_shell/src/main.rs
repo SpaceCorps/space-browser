@@ -1,11 +1,11 @@
 //! Native winit + softbuffer window for the static developer preview.
 mod static_fetch;
 use softbuffer::{Context, Surface};
-use space_browser_native_shell::static_page::is_typed_web_address;
 use space_browser_native_shell::{
     BrowserShell, CursorHint, Dpi, Error as ShellError, PageId, SurfaceSize,
     paint::{Canvas, Painter},
 };
+use space_browser_native_shell::{remote_links::RemoteLink, static_page::is_typed_web_address};
 use static_fetch::{FetchResult, Worker};
 use std::{
     num::NonZeroU32,
@@ -69,6 +69,7 @@ struct NativeWindow {
     cursor: (i32, i32),
     modifiers: ModifiersState,
     worker: Worker,
+    remote_pressed: Option<RemoteLink>,
 }
 impl NativeWindow {
     fn create(loop_: &ActiveEventLoop, proxy: EventLoopProxy<FetchResult>) -> Result<Self, String> {
@@ -112,6 +113,7 @@ impl NativeWindow {
             cursor: (0, 0),
             modifiers: ModifiersState::empty(),
             worker: Worker::spawn(proxy)?,
+            remote_pressed: None,
         })
     }
     fn resize(&mut self, inner: PhysicalSize<u32>) -> Result<(), String> {
@@ -187,28 +189,73 @@ impl NativeWindow {
             self.shell.status = "Static navigation cancelled".into();
         }
     }
+    fn start_web_navigation(&mut self, address: String) {
+        match self.worker.start(address.clone()) {
+            Ok(()) => {
+                self.shell.clear_keyboard_focus();
+                self.shell.address.draft = address;
+                self.shell.address.cursor = self.shell.address.draft.len();
+                self.shell.status =
+                    "Loading static public page / cancel with any key or click".into();
+            }
+            Err(e) => {
+                self.shell.escape_address();
+                self.shell.status = e;
+            }
+        }
+    }
     fn submit_typed_address(&mut self) {
         let address = self.shell.address.draft.clone();
         if is_typed_web_address(&address) {
-            match self.worker.start(address) {
-                Ok(()) => {
-                    self.shell.clear_keyboard_focus();
-                    self.shell.status =
-                        "Loading static public page / cancel with any key or click".into();
-                }
-                Err(e) => {
+            if address.contains('#') {
+                self.shell.clear_keyboard_focus();
+                if let Err(e) = self.shell.activate_typed_fragment(&address) {
                     self.shell.escape_address();
-                    self.shell.status = e;
+                    self.shell.status = e.to_string();
                 }
+            } else {
+                self.start_web_navigation(address);
             }
         } else if let Err(e) = self.shell.submit_address() {
             self.status_error(e);
+        }
+    }
+    fn pointer_release(&mut self) {
+        let pressed = self.remote_pressed.take();
+        self.cancel_navigation();
+        match self.shell.remote_link_at(self.cursor.0, self.cursor.1) {
+            Some(Ok(link)) if pressed.as_ref() == Some(&link) => {
+                self.shell.clear_keyboard_focus();
+                match self
+                    .shell
+                    .activate_remote_link(self.cursor.0, self.cursor.1)
+                {
+                    Ok(Some(address)) => self.start_web_navigation(address),
+                    Ok(None) => {}
+                    Err(e) => self.shell.status = e.to_string(),
+                }
+            }
+            Some(Ok(_)) => {
+                self.shell.status =
+                    "Static link not activated: press and release the same painted link".into();
+            }
+            Some(Err(e)) => {
+                self.shell.clear_keyboard_focus();
+                self.shell.escape_address();
+                self.shell.status = e.to_string();
+            }
+            None => {
+                if let Err(e) = self.shell.click(self.cursor.0, self.cursor.1) {
+                    self.status_error(e)
+                }
+            }
         }
     }
     fn key(&mut self, key: &Key, text: Option<&str>) {
         // Any actual new interaction supersedes the global pending navigation.
         // This includes tab changes, history, editing and Escape. Scroll/resize
         // do not navigate and can continue while loading.
+        self.remote_pressed = None;
         self.cancel_navigation();
         let shortcut = self.modifiers.control_key() || self.modifiers.super_key();
         if shortcut {
@@ -367,6 +414,7 @@ impl ApplicationHandler<FetchResult> for App {
         if !n.worker.accept(event.id) {
             return;
         }
+        n.remote_pressed = None;
         match event.result {
             Ok(snapshot) => {
                 if let Err(e) = n.shell.commit_static(snapshot) {
@@ -399,11 +447,13 @@ impl ApplicationHandler<FetchResult> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                n.remote_pressed = None;
                 if let Err(e) = n.resize(size) {
                     self.fail(event_loop, e)
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                n.remote_pressed = None;
                 let size = n.window.inner_size();
                 if let Err(e) = n.resize(size) {
                     self.fail(event_loop, e)
@@ -422,25 +472,43 @@ impl ApplicationHandler<FetchResult> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                n.remote_pressed = None;
                 let (changed, _) = n.shell.pointer_move(-1, -1);
                 n.window.set_cursor(CursorIcon::Default);
                 if changed {
                     n.window.request_redraw();
                 }
             }
-            WindowEvent::ModifiersChanged(mods) => n.modifiers = mods.state(),
+            WindowEvent::ModifiersChanged(mods) => {
+                n.remote_pressed = None;
+                n.modifiers = mods.state();
+            }
+            WindowEvent::Focused(false) => {
+                n.remote_pressed = None;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                n.remote_pressed = if n.modifiers.is_empty() {
+                    n.shell
+                        .remote_link_at(n.cursor.0, n.cursor.1)
+                        .and_then(|r| r.ok())
+                } else {
+                    None
+                };
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,
                 ..
             } => {
-                n.cancel_navigation();
-                if let Err(e) = n.shell.click(n.cursor.0, n.cursor.1) {
-                    n.status_error(e)
-                }
+                n.pointer_release();
                 n.window.request_redraw()
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                n.remote_pressed = None;
                 if n.modifiers.control_key() || n.modifiers.super_key() {
                     let dy = match delta {
                         MouseScrollDelta::LineDelta(_, y) => f64::from(y),
