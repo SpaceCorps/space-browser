@@ -1,0 +1,152 @@
+# Verify an already existing draft and sign the checksum manifest. Never publishes the release.
+name: Seal signed Windows desktop draft
+on:
+  workflow_dispatch:
+    inputs:
+      expected_commit:
+        description: Exact audited 40-hex commit referred to by the release tag
+        required: true
+        type: string
+      build_run_id:
+        description: Successful official desktop build Actions run ID
+        required: true
+        type: string
+      unsigned_archive_sha256:
+        description: SHA-256 of verified unsigned artifact archive from that run
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of local SHA256SUMS after native signing and verification
+        required: true
+        type: string
+      publisher:
+        description: Expected public certificate subject (not a credential)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: space-browser-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    env:
+      TAG: ${{ github.ref_name }}
+      EXPECTED: ${{ inputs.expected_commit }}
+      BUILD_RUN: ${{ inputs.build_run_id }}
+      UNSIGNED_SHA: ${{ inputs.unsigned_archive_sha256 }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+      PUBLISHER: ${{ inputs.publisher }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Download exact candidate inputs and verify official build attestation (API token scoped here)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./scripts/release/WindowsReleaseCommon.ps1
+          Assert-ReleaseIdentity $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
+          if ($env:GITHUB_REF_TYPE -cne 'tag' -or $env:GITHUB_SHA -cne $env:EXPECTED -or (git rev-parse HEAD).Trim() -cne $env:EXPECTED -or $env:BUILD_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:MANIFEST_SHA -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid immutable release identity.' }
+          $runJson=gh run view $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --json headSha,workflowName,event,conclusion
+          if ($LASTEXITCODE -ne 0) { throw 'Official native build run not accessible.' }
+          $run=$runJson | ConvertFrom-Json
+          if ($run.headSha -cne $env:EXPECTED -or $run.workflowName -cne 'Build desktop release candidate' -or $run.event -cne 'workflow_dispatch' -or $run.conclusion -cne 'success') { throw 'Official build run identity mismatch.' }
+          $draftJson=gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets
+          if ($LASTEXITCODE -ne 0) { throw 'Existing draft required.' }
+          $draft=$draftJson | ConvertFrom-Json
+          $windowsZip="space-browser-$env:TAG-windows-x64.zip"; $msix="space-browser-$env:TAG-windows-x64.msix"
+          if (-not $draft.isDraft -or $draft.tagName -cne $env:TAG -or @($draft.assets).Count -ne 2 -or $windowsZip -cnotin @($draft.assets.name) -or $msix -cnotin @($draft.assets.name)) { throw 'Draft must contain exactly the signed portable ZIP and MSIX, nothing else.' }
+          $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft'
+          $null=New-Item -ItemType Directory -Path $buildDir,$assets
+          gh run download $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --name space-browser-unsigned-windows-x64 --dir $buildDir
+          if ($LASTEXITCODE -ne 0) { throw 'Official unsigned build archive missing or expired.' }
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern $windowsZip --pattern $msix --dir $assets
+          if ($LASTEXITCODE -ne 0) { throw 'Signed release candidate download failed.' }
+          $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
+          Assert-UnsignedAttestation $unsigned $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
+          $evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
+          $null=New-Item -ItemType Directory -Path $evidence
+          Push-Location $evidence
+          try {
+            gh attestation download $unsigned --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { throw 'Public build attestation bundle unavailable.' }
+            $bundle=Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl"
+            if (-not (Test-Path -LiteralPath $bundle -PathType Leaf)) { throw 'Exact public attestation bundle missing.' }
+            $roots=@(gh attestation trusted-root)
+            if ($LASTEXITCODE -ne 0 -or $roots.Count -eq 0) { throw 'Trusted attestation roots unavailable.' }
+            [IO.File]::WriteAllText((Join-Path $evidence 'trusted-root.jsonl'),($roots -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+          } finally { Pop-Location }
+      - name: Offline reverify and execute signed candidate on disposable Windows without API token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:GH_TOKEN -or $env:GITHUB_TOKEN) { throw 'Candidate step must not receive API token.' }
+          pwsh -NoLogo -NoProfile -File scripts/release/Test-CandidateEnvironment.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate environment regression failed.' }
+          $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft'
+          $evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
+          $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
+          ./scripts/release/Verify-WindowsRelease.ps1 -Tag $env:TAG -Commit $env:EXPECTED -UnsignedArchive $unsigned -UnsignedSha256 $env:UNSIGNED_SHA -Publisher $env:PUBLISHER -AssetDirectory $assets -ManifestSha256 $env:MANIFEST_SHA -WorkDirectory (Join-Path $env:RUNNER_TEMP 'release-disposable-smoke') -AttestationBundle (Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl") -TrustedRoot (Join-Path $evidence 'trusted-root.jsonl') -InstallSmoke
+  seal:
+    needs: verify-windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      EXPECTED: ${{ inputs.expected_commit }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Re-download exactly the verified draft and recompute immutable manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_TYPE" == tag && "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$EXPECTED" =~ ^[0-9a-f]{40}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$GITHUB_SHA" = "$EXPECTED"; test "$(git rev-parse HEAD)" = "$EXPECTED"
+          zip="space-browser-$TAG-windows-x64.zip"; msix="space-browser-$TAG-windows-x64.msix"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets | jq -e --arg tag "$TAG" --arg zip "$zip" --arg msix "$msix" '.tagName==$tag and .isDraft and ([.assets[].name]|sort)==([$zip,$msix]|sort)' >/dev/null
+          mkdir draft-verified
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$zip" --pattern "$msix" --dir draft-verified
+          python3 scripts/release/release_support.py manifest --tag "$TAG" --directory draft-verified --out SHA256SUMS --expected-sha256 "$MANIFEST_SHA"
+          # Manifest names are relative to the draft directory for checksum/attestation verification.
+          mv "draft-verified/$zip" "draft-verified/$msix" .
+          sha256sum --check SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Attest the independently verified final native files
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: SHA256SUMS
+      - name: Sign and verify manifest and attach only sealing evidence to the existing draft
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release-seal.yml@$GITHUB_REF"
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS
+          while read -r _ file; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --bundle "$BUNDLE" --cert-identity "$identity" --source-digest "$EXPECTED"
+          done < SHA256SUMS
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" SHA256SUMS SHA256SUMS.sigstore.json --repo "$GITHUB_REPOSITORY"
+          # No publication here: an approved operator must independently verify the sealed draft.

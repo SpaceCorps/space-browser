@@ -1300,3 +1300,70 @@ pub fn layout(
     engine.out.stats.retained_bytes = engine.retained();
     Ok(engine.out)
 }
+
+/// The exact anchor reached by a painted viewport hit in an approved local document.
+/// This does not confer permission to navigate; the owning host must check its page allowlist,
+/// current document generation and explicit user/agent authorization before changing documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalAnchor<'a> {
+    pub node: NodeId,
+    pub page_id: &'a str,
+}
+
+/// Resolve a real paint hit to the nearest ancestor anchor with an exact `local:PAGE_ID` target.
+/// The supplied display list must have been created from this same document generation.
+/// No arbitrary click events, script execution, downloads, new tabs, remote URLs, paths or
+/// percent-decoded redirects are supported. Transparent/hidden non-painted nodes cannot hit.
+pub fn local_anchor_at<'a>(
+    doc: &'a Document,
+    paint: &DisplayList,
+    scroll: Scroll,
+    x: i32,
+    y: i32,
+) -> Option<LocalAnchor<'a>> {
+    let mut node = paint.hit_test(scroll, x, y)?.command.node;
+    let mut candidate = None;
+    for _ in 0..doc.nodes().len() {
+        let current = doc.node(node)?;
+        if let NodeKind::Element { name, attributes } = &current.kind {
+            // This synthetic route is not DOM event dispatch. Never bypass
+            // an event handler on the clicked element or its ancestors.
+            if attributes.iter().any(|a| a.name.starts_with("on")) {
+                return None;
+            }
+            if name == "a" {
+                if candidate.is_some() {
+                    return None;
+                }
+                if attributes.iter().any(|a| {
+                    a.name == "download"
+                        || a.name.starts_with("on")
+                        || (a.name == "target"
+                            && !a.value.is_empty()
+                            && !a.value.eq_ignore_ascii_case("_self"))
+                }) {
+                    return None;
+                }
+                let id = attributes
+                    .iter()
+                    .find(|a| a.name == "href")?
+                    .value
+                    .strip_prefix("local:")?;
+                if id.is_empty()
+                    || id.len() > 48
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return None;
+                }
+                candidate = Some(LocalAnchor { node, page_id: id });
+            }
+        }
+        match current.parent {
+            Some(p) => node = p,
+            None => return candidate,
+        }
+    }
+    None
+}

@@ -1,2 +1,7 @@
 /target/
 
+
+# Release/package artifacts, generated test caches
+__pycache__/
+*.pyc
+*.msix

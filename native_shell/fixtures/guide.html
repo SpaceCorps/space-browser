@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Space Browser | Preview guide</title>
+<style>
+body {margin:16px;background-color:#f0f3f5;color:#23364b;font-size:16px;}
+main {max-width:760px;margin-left:auto;margin-right:auto;}
+header {background-color:#183c5b;color:white;padding:22px;margin-bottom:16px;}
+h1 {font-size:30px;line-height:34px;margin-bottom:10px;}
+h2 {font-size:22px;line-height:28px;margin-bottom:12px;}
+p {line-height:25px;margin-bottom:12px;}
+section {background-color:white;border:1px solid #c0d0dc;padding:20px;margin-bottom:15px;}
+a {color:#006c89;}
+</style></head><body><main>
+<header><h1>Local browser guide</h1><p>Scroll the actual document, then go back and forward to test history.</p></header>
+<section><h2>01 / Native shell</h2><p>The top bar accepts only a small, explicit allowlist of bundled local documents. Back, Forward, Home, Layout and Guide are real navigation actions. The address field is editable using the mouse or Ctrl+L.</p></section>
+<section><h2>02 / Document parsing</h2><p>The renderer consumes the same bounded Rust HTML parser, computed CSS cascade and normal-flow layout used by the command-line and agent-control foundations. No second parser mirrors the page.</p></section>
+<section><h2>03 / Viewport painting</h2><p>Paint commands are clipped against the current viewport. Scrolling changes the visible coordinates without reparsing. Resizing recomputes layout, while the top bar and status stay fixed.</p></section>
+<section><h2>04 / Hit testing</h2><p>A click selects the topmost visible paint command in the actual display list. It reports its DOM node and command kind, not a fabricated page screenshot target.</p></section>
+<section><h2>05 / Text</h2><p>The CPU renderer draws anti-aliased glyphs from an installed system font. This is not a full font-shaping engine and does not download CSS font resources.</p></section>
+<section><h2>06 / Security</h2><p>This build deliberately avoids untrusted network pages, remote scripts, file access through addresses, and remote resource loading. It never silently interprets a typed path as a local page.</p></section>
+<section><h2>07 / Development sequence</h2><p>The project has separate experimental networking, trusted JavaScript and WebMCP foundations. Connecting these to a secure full browser requires origin, permissions, lifecycle and process isolation work.</p></section>
+<section><h2>08 / Final scroll marker</h2><p>You reached the end of the actual local document. Try Back then Forward to confirm your page scroll is restored. Resize the window to confirm the final extent is recalculated.</p><p><a href="local:home">Return to local home</a></p></section>
+</main></body></html>
+
