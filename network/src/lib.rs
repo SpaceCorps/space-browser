@@ -1,0 +1,559 @@
+//! Real asynchronous HTTP(S) navigation with a trusted host's explicit origin grants.
+//! No cookies, credentials, proxy, local file loading, page execution or automatic cross-origin permission.
+use reqwest::{
+    Client, StatusCode,
+    header::{
+        ACCEPT, ACCEPT_ENCODING, CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_TYPE, LOCATION,
+    },
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+use url::{Host, Url};
+
+pub const MAX_URL_BYTES: usize = 8192;
+pub const MAX_ORIGINS: usize = 32;
+pub const MAX_DNS_ADDRESSES: usize = 32;
+pub const HARD_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub const HARD_MAX_REDIRECTS: u8 = 8;
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Origin(String);
+impl Origin {
+    pub fn from_url(url: &Url) -> Result<Self, FetchError> {
+        validate(url)?;
+        Ok(Self(url.origin().ascii_serialization()))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Grant {
+    Public,
+    ExactLoopback,
+}
+/// Trusted UI/engine capability. Empty denies all navigation. Never populated by response headers,
+/// JavaScript, page tools or arbitrary redirect URLs.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    grants: BTreeMap<Origin, Grant>,
+}
+impl Scope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// User/host-approved exact HTTP/HTTPS origin. Public addresses only; scheme and port matter.
+    pub fn allow_public(&mut self, url: &str) -> Result<Origin, FetchError> {
+        let parsed = parse_url(url)?;
+        let origin = Origin::from_url(&parsed)?;
+        validate_public_destination(&parsed)?;
+        self.insert(origin, Grant::Public)
+    }
+    /// Explicit local development/fixture grant for one literal loopback origin and port.
+    /// Never automatically granted on a public navigation; no hostname/DNS or private LAN expansion.
+    pub fn allow_exact_loopback(&mut self, url: &str) -> Result<Origin, FetchError> {
+        let parsed = parse_url(url)?;
+        let host = parsed.host().ok_or(FetchError::InvalidUrl)?;
+        let valid = match host {
+            Host::Ipv4(ip) => ip.is_loopback(),
+            Host::Ipv6(ip) => ip.is_loopback(),
+            Host::Domain(_) => false,
+        };
+        if !valid {
+            return Err(FetchError::AddressForbidden);
+        }
+        self.insert(Origin::from_url(&parsed)?, Grant::ExactLoopback)
+    }
+    fn insert(&mut self, origin: Origin, grant: Grant) -> Result<Origin, FetchError> {
+        if !self.grants.contains_key(&origin) && self.grants.len() == MAX_ORIGINS {
+            return Err(FetchError::ScopeLimit);
+        }
+        self.grants.insert(origin.clone(), grant);
+        Ok(origin)
+    }
+    pub fn revoke(&mut self, origin: &Origin) {
+        self.grants.remove(origin);
+    }
+    fn grant(&self, url: &Url) -> Result<Grant, FetchError> {
+        self.grants
+            .get(&Origin::from_url(url)?)
+            .copied()
+            .ok_or(FetchError::PermissionDenied)
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub body_bytes: usize,
+    pub redirects: u8,
+    /// Inclusive across DNS, all hops, headers and body. Dropping the future also cancels it.
+    pub total: Duration,
+    pub connect: Duration,
+    pub read: Duration,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            body_bytes: 8 * 1024 * 1024,
+            redirects: 5,
+            total: Duration::from_secs(30),
+            connect: Duration::from_secs(8),
+            read: Duration::from_secs(10),
+        }
+    }
+}
+impl Limits {
+    fn validate(self) -> Result<(), FetchError> {
+        if self.body_bytes == 0
+            || self.body_bytes > HARD_MAX_BODY_BYTES
+            || self.redirects > HARD_MAX_REDIRECTS
+            || self.total.is_zero()
+            || self.total > Duration::from_secs(120)
+            || self.connect.is_zero()
+            || self.connect > self.total
+            || self.read.is_zero()
+            || self.read > self.total
+        {
+            return Err(FetchError::InvalidLimits);
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FetchError {
+    InvalidUrl,
+    UnsupportedScheme,
+    CredentialsForbidden,
+    PermissionDenied,
+    ScopeLimit,
+    InvalidLimits,
+    AddressForbidden,
+    DnsFailure,
+    TooManyAddresses,
+    Transport,
+    Timeout,
+    RedirectLocation,
+    RedirectLimit,
+    RedirectLoop,
+    Downgrade,
+    CrossTrustRedirect,
+    UnsupportedEncoding,
+    BodyTooLarge,
+    InvalidMime,
+    UnsupportedUpgrade,
+}
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "network fetch: {self:?}")
+    }
+}
+impl std::error::Error for FetchError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResourceKind {
+    Html,
+    Css,
+    JavaScript,
+    RasterImage,
+    PlainText,
+    Json,
+    Download,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Media {
+    /// MIME essence, if explicitly provided. No content sniffing.
+    pub essence: Option<String>,
+    pub charset: Option<String>,
+    pub kind: ResourceKind,
+}
+#[derive(Clone)]
+pub struct Resource {
+    pub final_url: Url,
+    pub origin: Origin,
+    pub status: u16,
+    pub redirect_count: u8,
+    pub media: Media,
+    pub body: Vec<u8>,
+}
+
+impl std::fmt::Debug for Resource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resource")
+            .field("origin", &self.origin)
+            .field("status", &self.status)
+            .field("redirect_count", &self.redirect_count)
+            .field("media", &self.media)
+            .field("body_bytes", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn parse_url(input: &str) -> Result<Url, FetchError> {
+    if input.len() > MAX_URL_BYTES {
+        return Err(FetchError::InvalidUrl);
+    }
+    let mut url = Url::parse(input).map_err(|_| FetchError::InvalidUrl)?;
+    validate(&url)?;
+    url.set_fragment(None);
+    Ok(url)
+}
+fn validate(url: &Url) -> Result<(), FetchError> {
+    if url.as_str().len() > MAX_URL_BYTES {
+        return Err(FetchError::InvalidUrl);
+    }
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(FetchError::UnsupportedScheme);
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(FetchError::CredentialsForbidden);
+    }
+    if url.host().is_none() || url.port_or_known_default().is_none() || url.port() == Some(0) {
+        return Err(FetchError::InvalidUrl);
+    }
+    Ok(())
+}
+fn validate_public_destination(url: &Url) -> Result<(), FetchError> {
+    validate(url)?;
+    match url.host().ok_or(FetchError::InvalidUrl)? {
+        Host::Ipv4(ip) if !is_public_ip(IpAddr::V4(ip)) => Err(FetchError::AddressForbidden),
+        Host::Ipv6(ip) if !is_public_ip(IpAddr::V6(ip)) => Err(FetchError::AddressForbidden),
+        Host::Domain(domain) if local_name(domain) => Err(FetchError::AddressForbidden),
+        _ => Ok(()),
+    }
+}
+fn local_name(domain: &str) -> bool {
+    let name = domain.trim_end_matches('.');
+    !name.contains('.')
+        || name == "localhost"
+        || name.ends_with(".localhost")
+        || name.ends_with(".local")
+        || name.ends_with(".internal")
+        || name.ends_with(".home.arpa")
+}
+/// Conservative public-unicast policy. Private, link-local, carrier NAT, benchmark/documentation,
+/// IPv6 transition/special-use and mapped private ranges must never become public grant destinations.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => public_v6(ip),
+    }
+}
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && a != 0
+        && a < 224
+        && !(a == 100 && (64..=127).contains(&b))
+        && !(a == 192 && b == 0 && c == 0)
+        && !(a == 192 && b == 88 && c == 99)
+        && !(a == 198 && (b == 18 || b == 19))
+}
+fn public_v6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return public_v4(mapped);
+    }
+    let s = ip.segments();
+    (s[0] & 0xe000) == 0x2000
+        && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+        && s[0] != 0x2002
+        && s[0] != 0x3fff
+}
+fn check_address(grant: Grant, ip: IpAddr) -> bool {
+    match grant {
+        Grant::Public => is_public_ip(ip),
+        Grant::ExactLoopback => ip.is_loopback(),
+    }
+}
+async fn pinned_addresses(url: &Url, grant: Grant) -> Result<Vec<SocketAddr>, FetchError> {
+    let port = url.port_or_known_default().ok_or(FetchError::InvalidUrl)?;
+    let mut addresses = match url.host().ok_or(FetchError::InvalidUrl)? {
+        Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
+        Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
+        Host::Domain(host) => {
+            if grant != Grant::Public || local_name(host) {
+                return Err(FetchError::AddressForbidden);
+            }
+            tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|_| FetchError::DnsFailure)?
+                .take(MAX_DNS_ADDRESSES + 1)
+                .collect()
+        }
+    };
+    if addresses.len() > MAX_DNS_ADDRESSES {
+        return Err(FetchError::TooManyAddresses);
+    }
+    if addresses.is_empty() {
+        return Err(FetchError::DnsFailure);
+    }
+    // Fail on mixed public/private answers; do not silently prefer public and later fallback to private.
+    if addresses.iter().any(|a| !check_address(grant, a.ip())) {
+        return Err(FetchError::AddressForbidden);
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+fn transport(error: reqwest::Error) -> FetchError {
+    if error.is_timeout() {
+        FetchError::Timeout
+    } else {
+        FetchError::Transport
+    }
+}
+fn client(url: &Url, addresses: &[SocketAddr], limits: Limits) -> Result<Client, FetchError> {
+    let mut builder = Client::builder()
+        .tls_backend_rustls()
+        .no_proxy()
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(limits.connect)
+        .read_timeout(limits.read)
+        .timeout(limits.total)
+        .pool_max_idle_per_host(0);
+    // Pin the exact validated DNS answer to the original hostname: TLS verifies that hostname,
+    // not the IP. IP literals connect directly. No second OS-resolution fallback or system proxy.
+    if let Some(Host::Domain(domain)) = url.host() {
+        builder = builder.resolve_to_addrs(domain, addresses);
+    }
+    builder.build().map_err(transport)
+}
+fn media(headers: &reqwest::header::HeaderMap) -> Result<Media, FetchError> {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(value) = values.next() else {
+        return Ok(Media {
+            essence: None,
+            charset: None,
+            kind: ResourceKind::Download,
+        });
+    };
+    if values.next().is_some() || value.as_bytes().len() > 512 {
+        return Err(FetchError::InvalidMime);
+    }
+    let mime: mime::Mime = value
+        .to_str()
+        .map_err(|_| FetchError::InvalidMime)?
+        .parse()
+        .map_err(|_| FetchError::InvalidMime)?;
+    let essence = mime.essence_str().to_ascii_lowercase();
+    let mut kind = match essence.as_str() {
+        "text/html" => ResourceKind::Html,
+        "text/css" => ResourceKind::Css,
+        "text/javascript" | "application/javascript" => ResourceKind::JavaScript,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" => {
+            ResourceKind::RasterImage
+        }
+        "text/plain" => ResourceKind::PlainText,
+        "application/json" => ResourceKind::Json,
+        _ => ResourceKind::Download,
+    };
+    if headers.get_all(CONTENT_DISPOSITION).iter().any(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(';')
+                .next()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+        })
+    }) {
+        kind = ResourceKind::Download;
+    }
+    let charset = mime
+        .get_param(mime::CHARSET)
+        .map(|p| p.as_str().to_ascii_lowercase());
+    Ok(Media {
+        essence: Some(essence),
+        charset,
+        kind,
+    })
+}
+fn redirect(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+fn redirect_url(from: &Url, location: &str) -> Result<Url, FetchError> {
+    if location.is_empty() || location.len() > MAX_URL_BYTES {
+        return Err(FetchError::RedirectLocation);
+    }
+    let mut next = from
+        .join(location)
+        .map_err(|_| FetchError::RedirectLocation)?;
+    validate(&next)?;
+    if from.scheme() == "https" && next.scheme() == "http" {
+        return Err(FetchError::Downgrade);
+    }
+    next.set_fragment(None);
+    Ok(next)
+}
+/// Trusted browser navigation request. No arbitrary request headers or credentials in this API.
+/// Cross-origin redirects need their own explicit scope grant; HTTPS downgrade is always denied.
+pub async fn fetch(scope: &Scope, input: &str, limits: Limits) -> Result<Resource, FetchError> {
+    limits.validate()?;
+    let url = parse_url(input)?;
+    tokio::time::timeout(
+        limits.total,
+        fetch_inner(Access::Scoped(scope), url, limits),
+    )
+    .await
+    .map_err(|_| FetchError::Timeout)?
+}
+/// Trusted human-initiated top-level navigation, not an agent/tool permission.
+/// A normal public redirect (e.g. identity provider to public app) needs no second click.
+/// It still cannot enter local/private addresses, carry credentials or downgrade HTTPS.
+/// Keep this API on the trusted UI side; automation must use `fetch` with explicit `Scope`.
+pub async fn fetch_user_navigation(input: &str, limits: Limits) -> Result<Resource, FetchError> {
+    limits.validate()?;
+    let url = parse_url(input)?;
+    validate_public_destination(&url)?;
+    tokio::time::timeout(limits.total, fetch_inner(Access::UserPublic, url, limits))
+        .await
+        .map_err(|_| FetchError::Timeout)?
+}
+#[derive(Clone, Copy)]
+enum Access<'a> {
+    Scoped(&'a Scope),
+    UserPublic,
+}
+impl Access<'_> {
+    fn grant(self, url: &Url) -> Result<Grant, FetchError> {
+        match self {
+            Self::Scoped(scope) => scope.grant(url),
+            Self::UserPublic => {
+                validate_public_destination(url)?;
+                Ok(Grant::Public)
+            }
+        }
+    }
+}
+async fn fetch_inner(
+    access: Access<'_>,
+    mut url: Url,
+    limits: Limits,
+) -> Result<Resource, FetchError> {
+    let mut seen = BTreeSet::new();
+    let mut redirects = 0;
+    loop {
+        let grant = access.grant(&url)?;
+        if !seen.insert(url.as_str().to_owned()) {
+            return Err(FetchError::RedirectLoop);
+        }
+        let addresses = pinned_addresses(&url, grant).await?;
+        let client = client(&url, &addresses, limits)?;
+        let mut response = client.get(url.clone()).header(ACCEPT, "text/html, text/css, application/javascript, image/*, text/plain, application/json, */*;q=0.1")
+            .header(ACCEPT_ENCODING, "identity").send().await.map_err(transport)?;
+        // Defense in depth: the actual direct peer must be one of the checked/pinned answers.
+        if !response
+            .remote_addr()
+            .is_some_and(|peer| addresses.contains(&peer))
+        {
+            return Err(FetchError::AddressForbidden);
+        }
+        let status = response.status();
+        if redirect(status) {
+            if redirects == limits.redirects {
+                return Err(FetchError::RedirectLimit);
+            }
+            let mut locations = response.headers().get_all(LOCATION).iter();
+            let value = locations.next().ok_or(FetchError::RedirectLocation)?;
+            if locations.next().is_some() {
+                return Err(FetchError::RedirectLocation);
+            }
+            let next = redirect_url(
+                &url,
+                value.to_str().map_err(|_| FetchError::RedirectLocation)?,
+            )?;
+            // Validate destination before any DNS or new connection. No header/cookie forwarding.
+            if access.grant(&next)? != grant {
+                return Err(FetchError::CrossTrustRedirect);
+            }
+            url = next;
+            redirects += 1;
+            continue;
+        }
+        if status.is_informational() {
+            return Err(FetchError::UnsupportedUpgrade);
+        }
+        for value in response.headers().get_all(CONTENT_ENCODING) {
+            if !value
+                .to_str()
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
+            {
+                return Err(FetchError::UnsupportedEncoding);
+            }
+        }
+        let media = media(response.headers())?;
+        let declared = response.content_length();
+        if declared.is_some_and(|n| n > limits.body_bytes as u64) {
+            return Err(FetchError::BodyTooLarge);
+        }
+        // Bounded streaming accumulation. Do not preallocate based on untrusted Content-Length.
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport)? {
+            if chunk.len() > limits.body_bytes - body.len() {
+                return Err(FetchError::BodyTooLarge);
+            }
+            let needed = body.len() + chunk.len();
+            if needed > body.capacity() {
+                // Grow geometrically, but never allocate toward an untrusted size beyond the cap.
+                let capacity = body
+                    .capacity()
+                    .max(4096)
+                    .saturating_mul(2)
+                    .max(needed)
+                    .min(limits.body_bytes);
+                body.try_reserve_exact(capacity - body.len())
+                    .map_err(|_| FetchError::BodyTooLarge)?;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(Resource {
+            origin: Origin::from_url(&url)?,
+            final_url: url,
+            status: status.as_u16(),
+            redirect_count: redirects,
+            media,
+            body,
+        });
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn human_navigation_can_follow_public_origins_without_extending_agent_scope() {
+        let a = Url::parse("https://example.com/").unwrap();
+        let b = Url::parse("https://example.org/").unwrap();
+        let private = Url::parse("http://127.0.0.1:8123/").unwrap();
+        let mut scope = Scope::new();
+        scope.allow_public(a.as_str()).unwrap();
+        assert_eq!(Access::Scoped(&scope).grant(&a), Ok(Grant::Public));
+        assert_eq!(
+            Access::Scoped(&scope).grant(&b),
+            Err(FetchError::PermissionDenied)
+        );
+        assert_eq!(Access::UserPublic.grant(&b), Ok(Grant::Public));
+        assert_eq!(
+            Access::UserPublic.grant(&private),
+            Err(FetchError::AddressForbidden)
+        );
+    }
+    #[test]
+    fn scheme_downgrade_and_redirect_credentials_are_never_permitted() {
+        let from = Url::parse("https://example.com/").unwrap();
+        assert_eq!(
+            redirect_url(&from, "http://example.com/"),
+            Err(FetchError::Downgrade)
+        );
+        assert_eq!(
+            redirect_url(&from, "https://user:pw@example.com/"),
+            Err(FetchError::CredentialsForbidden)
+        );
+        assert_eq!(
+            redirect_url(&from, "//example.com/a#b").unwrap().as_str(),
+            "https://example.com/a"
+        );
+    }
+}

@@ -1,0 +1,28 @@
+name: Network core
+on:
+  pull_request:
+    paths:
+      - 'network/**'
+      - '.github/workflows/network.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'network/**'
+      - '.github/workflows/network.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - run: cargo fmt --manifest-path network/Cargo.toml --check
+      # Official locked crates.io dependencies; all runtime network fixtures bind loopback only.
+      - run: cargo test --manifest-path network/Cargo.toml --locked -j 2
