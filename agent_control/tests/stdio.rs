@@ -236,3 +236,59 @@ fn standalone_stdio_discovers_and_prepares_but_cannot_approve_native_tools() {
         true
     );
 }
+
+#[test]
+fn actual_painted_local_anchor_activates_only_under_navigation_scope() {
+    let mut p = Pipe::new(true);
+    let c = p.info()["context"].clone();
+    let d = p.call(
+        "browser.visible_text",
+        json!({"context":c,"offset":0,"limit":100}),
+    );
+    let row = d["structuredContent"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["paint"]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Next link"))
+        })
+        .expect("actual painted anchor");
+    let clip = &row["clip"];
+    let x = clip["x"].as_i64().unwrap() + clip["width"].as_i64().unwrap() / 2;
+    let y = clip["y"].as_i64().unwrap() + clip["height"].as_i64().unwrap() / 2;
+    assert_eq!(
+        p.call(
+            "browser.activate_local_link",
+            json!({"context":c,"x":159,"y":89})
+        )["isError"],
+        true
+    );
+    let mut readonly = Pipe::new(false);
+    let ro = readonly.info()["context"].clone();
+    assert_eq!(
+        readonly.call(
+            "browser.activate_local_link",
+            json!({"context":ro,"x":x,"y":y})
+        )["isError"],
+        true
+    );
+    let nav = p.call(
+        "browser.activate_local_link",
+        json!({"context":c,"x":x,"y":y}),
+    );
+    assert_eq!(nav["isError"], false);
+    assert_eq!(
+        nav["structuredContent"]["context"]["origin"],
+        "local:second"
+    );
+    assert_eq!(nav["structuredContent"]["context"]["generation"], 2);
+    assert_eq!(
+        p.call(
+            "browser.activate_local_link",
+            json!({"context":c,"x":x,"y":y})
+        )["isError"],
+        true
+    );
+}
