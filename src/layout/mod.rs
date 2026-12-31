@@ -1,5 +1,5 @@
 //! Bounded, deterministic normal-flow layout and display-list foundation.
-//! This deliberately is not a full CSS layout engine or a font shaper.
+//! This deliberately is not a full CSS layout engine. Hosts may supply a bounded font measurer.
 use crate::html::{Document, NodeId, NodeKind};
 use std::{
     fmt,
@@ -24,6 +24,16 @@ impl StyleSource for Unstyled {
         None
     }
 }
+
+/// Explicit host-owned measurement. The default `layout` remains font-independent.
+/// Return the actual nonnegative horizontal advance rounded up to CSS pixels.
+/// Text is one line fragment in logical order; the same font and shaping policy
+/// must be used by a host's display-list rasterizer.
+pub trait TextMeasure {
+    fn width(&self, text: &str, font_px: u32) -> Result<u32, Error>;
+}
+const MEASURE_FRAGMENT_BYTES: usize = 4096;
+const MAX_MEASURED_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
@@ -506,6 +516,8 @@ fn color(s: &str) -> Option<Color> {
 struct Engine<'a> {
     doc: &'a Document,
     styles: &'a dyn StyleSource,
+    measure: Option<&'a dyn TextMeasure>,
+    measured_bytes: usize,
     limits: Limits,
     out: DisplayList,
 }
@@ -802,7 +814,8 @@ impl Engine<'_> {
             return Ok(());
         }
         let content = self.text_range(txt)?;
-        if let Some(last) = self.out.commands.last_mut()
+        if self.measure.is_none()
+            && let Some(last) = self.out.commands.last_mut()
             && last.node == id
             && last.rect.y == r.y
             && last.rect.right() == r.x
@@ -877,9 +890,175 @@ impl Engine<'_> {
         }
         Ok(())
     }
+    fn measured_width(&mut self, text: &str, font: u32) -> Result<u32, Error> {
+        if text.len() > MEASURE_FRAGMENT_BYTES {
+            return Err(Error::Limit("shaped line fragment bytes"));
+        }
+        self.measured_bytes = self
+            .measured_bytes
+            .checked_add(text.len())
+            .filter(|n| *n <= MAX_MEASURED_BYTES)
+            .ok_or(Error::Limit("text measurement work"))?;
+        let width = self
+            .measure
+            .ok_or(Error::Limit("text measurer"))?
+            .width(text, font)?;
+        if width > self.limits.max_extent {
+            return Err(Error::Limit("text advance"));
+        }
+        Ok(width)
+    }
+    // A paint command is a complete measured line fragment from one text node.
+    // Measuring the accumulated fragment (not independent scalars/words) keeps
+    // kerning, contextual forms, ligatures and bidi consistent with the painter.
+    // Fragments do not cross DOM nodes; full CSS paragraph bidi is future work.
+    #[allow(clippy::too_many_arguments)]
+    fn measured_piece(
+        &mut self,
+        id: NodeId,
+        text: &str,
+        leading_space: bool,
+        wrap: bool,
+        s: TextStyle,
+        f: &mut Flow,
+        line: &mut String,
+        width: &mut u32,
+    ) -> Result<(), Error> {
+        let old_len = line.len();
+        let sep = usize::from(leading_space);
+        if old_len
+            .checked_add(sep)
+            .and_then(|n| n.checked_add(text.len()))
+            .is_none_or(|n| n > MEASURE_FRAGMENT_BYTES)
+        {
+            if !wrap || line.is_empty() {
+                return Err(Error::Limit("shaped line fragment bytes"));
+            }
+            self.emit_text(id, line, *width, s, f)?;
+            self.flush(f, false)?;
+            line.clear();
+            *width = 0;
+            return self.measured_piece(id, text, false, false, s, f, line, width);
+        }
+        if leading_space {
+            line.push(' ');
+        }
+        line.push_str(text);
+        let candidate = self.measured_width(line, s.font)?;
+        if wrap
+            && (old_len > 0 || f.used > 0)
+            && (u64::from(candidate) + u64::from(f.used) > u64::from(f.width))
+        {
+            line.truncate(old_len);
+            if !line.is_empty() {
+                self.emit_text(id, line, *width, s, f)?;
+            }
+            self.flush(f, false)?;
+            line.clear();
+            line.push_str(text);
+            *width = self.measured_width(line, s.font)?;
+        } else {
+            *width = candidate;
+        }
+        Ok(())
+    }
+    fn measured_text(
+        &mut self,
+        id: NodeId,
+        t: &str,
+        s: TextStyle,
+        f: &mut Flow,
+    ) -> Result<(), Error> {
+        let mut line = String::new();
+        let mut width = 0;
+        match s.whitespace {
+            WhiteSpace::Normal | WhiteSpace::NoWrap => {
+                let wrap = s.whitespace == WhiteSpace::Normal;
+                let mut start = None;
+                for (i, c) in t.char_indices() {
+                    if css_space(c) {
+                        if let Some(a) = start.take() {
+                            let leading = f.pending_space && (f.used > 0 || !line.is_empty());
+                            self.measured_piece(
+                                id,
+                                &t[a..i],
+                                leading,
+                                wrap,
+                                s,
+                                f,
+                                &mut line,
+                                &mut width,
+                            )?;
+                        }
+                        f.pending_space = true;
+                    } else if start.is_none() {
+                        start = Some(i);
+                    }
+                }
+                if let Some(a) = start {
+                    let leading = f.pending_space && (f.used > 0 || !line.is_empty());
+                    self.measured_piece(id, &t[a..], leading, wrap, s, f, &mut line, &mut width)?;
+                    f.pending_space = false;
+                }
+            }
+            WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                let wrap = s.whitespace == WhiteSpace::PreWrap;
+                f.pending_space = false;
+                let mut from = 0;
+                let mut cr = false;
+                for (i, c) in t.char_indices() {
+                    if !matches!(c, '\r' | '\n' | '\t' | ' ') {
+                        cr = false;
+                        continue;
+                    }
+                    if from < i {
+                        self.measured_piece(
+                            id,
+                            &t[from..i],
+                            false,
+                            wrap,
+                            s,
+                            f,
+                            &mut line,
+                            &mut width,
+                        )?;
+                    }
+                    from = i + c.len_utf8();
+                    if c == '\n' && cr {
+                        cr = false;
+                        continue;
+                    }
+                    cr = c == '\r';
+                    if matches!(c, '\n' | '\r') {
+                        if !line.is_empty() {
+                            self.emit_text(id, &line, width, s, f)?;
+                        }
+                        self.flush(f, true)?;
+                        line.clear();
+                        width = 0;
+                    } else {
+                        // Explicit simplified tab policy (four spaces); no glyph
+                        // or grapheme splitting to manufacture a fitting width.
+                        let piece = if c == '\t' { "    " } else { " " };
+                        self.measured_piece(id, piece, false, wrap, s, f, &mut line, &mut width)?;
+                    }
+                }
+                if from < t.len() {
+                    self.measured_piece(id, &t[from..], false, wrap, s, f, &mut line, &mut width)?;
+                }
+            }
+        }
+        if !line.is_empty() {
+            self.emit_text(id, &line, width, s, f)?;
+        }
+        Ok(())
+    }
     fn text(&mut self, id: NodeId, t: &str, s: TextStyle, f: &mut Flow) -> Result<(), Error> {
         if s.font == 0 {
             return Ok(());
+        }
+        if self.measure.is_some() {
+            return self.measured_text(id, t, s, f);
         }
         let advance = (s.font * 3).div_ceil(5).max(1);
         match s.whitespace {
@@ -957,7 +1136,11 @@ impl Engine<'_> {
         let w = dimension("width", 96);
         let h = dimension("height", 64);
         if f.pending_space && f.used > 0 {
-            let a = (s.font * 3).div_ceil(5).max(1);
+            let a = if self.measure.is_some() {
+                self.measured_width(" ", s.font)?
+            } else {
+                (s.font * 3).div_ceil(5).max(1)
+            };
             if f.used + a + w > f.width {
                 self.flush(f, false)?;
             } else {
@@ -1253,6 +1436,27 @@ pub fn layout(
     viewport: Viewport,
     limits: Limits,
 ) -> Result<DisplayList, Error> {
+    layout_impl(doc, styles, viewport, limits, None)
+}
+
+/// Font-aware normal-flow layout using explicit host font measurement.
+/// Long unbreakable words overflow instead of splitting a combining sequence.
+pub fn layout_with_measurer(
+    doc: &Document,
+    styles: &dyn StyleSource,
+    viewport: Viewport,
+    limits: Limits,
+    measure: &dyn TextMeasure,
+) -> Result<DisplayList, Error> {
+    layout_impl(doc, styles, viewport, limits, Some(measure))
+}
+fn layout_impl(
+    doc: &Document,
+    styles: &dyn StyleSource,
+    viewport: Viewport,
+    limits: Limits,
+    measure: Option<&dyn TextMeasure>,
+) -> Result<DisplayList, Error> {
     if limits.max_nodes == 0
         || limits.max_depth == 0
         || limits.max_depth > 256
@@ -1282,6 +1486,8 @@ pub fn layout(
     let mut engine = Engine {
         doc,
         styles,
+        measure,
+        measured_bytes: 0,
         limits,
         out: DisplayList {
             viewport,
