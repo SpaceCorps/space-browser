@@ -568,7 +568,7 @@ impl Painter {
         let size = 13. * d.scale();
         let hover = shell.hovered();
         let kb = shell.keyboard_focus();
-        let rad = d.px(6);
+        let rad = d.px(5);
         canvas.fill(cr.strip, STRIP, full);
         canvas.fill(cr.toolbar, TOOLBAR, full);
         for (i, t) in cr.tabs.iter().enumerate() {
@@ -592,7 +592,7 @@ impl Painter {
                 canvas.rounded(t.body, rad, HOVER, full);
             } else if i > 0 && i != shell.active_index() + 1 {
                 let x = t.body.x - 2;
-                canvas.line((x, d.px(7)), (x, d.px(22)), DIVIDER, cr.strip);
+                canvas.line((x, d.px(5)), (x, d.px(19)), DIVIDER, cr.strip);
             }
             if kb == Some(ChromeTarget::Tab(i)) {
                 canvas.outline(t.body, FOCUS, cr.strip)

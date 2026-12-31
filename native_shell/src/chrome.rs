@@ -67,18 +67,18 @@ impl BrowserChrome {
         let mut tabs = Vec::with_capacity(count);
         for i in 0..count {
             let x = 8 + i as i32 * (tab_w + 3);
-            let body = rect(x, 2, tab_w, 26);
+            let body = rect(x, 0, tab_w, 24);
             let compact = tab_w < 70;
-            let close = (!compact).then(|| rect(x + tab_w - 28, 3, 24, 24));
+            let close = (!compact).then(|| rect(x + tab_w - 28, 0, 24, 24));
             let icon = if compact {
-                rect(x + (tab_w - 16) / 2, 7, 16, 16)
+                rect(x + (tab_w - 16) / 2, 4, 16, 16)
             } else {
-                rect(x + 10, 7, 16, 16)
+                rect(x + 10, 4, 16, 16)
             };
             let label = if compact {
-                rect(x, 2, 0, 26)
+                rect(x, 0, 0, 24)
             } else {
-                rect(x + 32, 2, tab_w - 32 - 30, 26)
+                rect(x + 32, 0, tab_w - 32 - 30, 24)
             };
             tabs.push(TabChrome {
                 body,
@@ -88,11 +88,11 @@ impl BrowserChrome {
             });
         }
         let end = 8 + count as i32 * (tab_w + 3);
-        let new_tab = rect(end + 2, 1, 26, 26);
-        let button = |x: i32| rect(x, 29, 30, 30);
+        let new_tab = rect(end + 2, 0, 26, 24);
+        let button = |x: i32| rect(x, 25, 30, 30);
         let badge_w = if w >= 675 { 124 } else { 0 };
-        let address = rect(144, 30, (w - 144 - 10 - badge_w).max(85), 28);
-        let badge = (badge_w > 0).then(|| rect(w - badge_w, 32, badge_w - 10, 24));
+        let address = rect(144, 26, (w - 144 - 10 - badge_w).max(85), 28);
+        let badge = (badge_w > 0).then(|| rect(w - badge_w, 28, badge_w - 10, 24));
         Self {
             strip,
             toolbar,
@@ -445,10 +445,10 @@ mod tests {
         (r.x + r.width as i32 / 2, r.y + r.height as i32 / 2)
     }
     #[test]
-    fn compact_chrome_uses_exactly_sixty_logical_pixels_at_fractional_dpi() {
+    fn compact_chrome_uses_exactly_fifty_six_logical_pixels_at_fractional_dpi() {
         let mut b = browser();
-        assert_eq!(b.geometry().content_top, 60);
-        assert_eq!(b.geometry().viewport.height, 682);
+        assert_eq!(b.geometry().content_top, 56);
+        assert_eq!(b.geometry().viewport.height, 686);
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let dpi = Dpi::from_scale(scale);
             b.resize(
@@ -461,8 +461,8 @@ mod tests {
             .unwrap();
             let g = b.geometry();
             let c = b.chrome();
-            assert_eq!(g.content_top, dpi.px(60));
-            assert_eq!(c.strip.height, dpi.px(28) as u32);
+            assert_eq!(g.content_top, dpi.px(56));
+            assert_eq!(c.strip.height, dpi.px(24) as u32);
             for (r, target) in [
                 (c.tabs[0].close.unwrap(), ChromeTarget::CloseTab(0)),
                 (c.new_tab, ChromeTarget::NewTab),

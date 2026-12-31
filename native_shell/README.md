@@ -20,7 +20,7 @@ The selected lightweight backend is cross-platform, but **the initial release ta
 
 ## Compact modern native browser chrome
 
-The tab strip is 28 logical CSS pixels and the navigation row 32, for **60 total** (plus an 18-pixel status strip). At the 1180×760 reference size, the page gets 682 vertical CSS pixels at 100% zoom, 90% of the client area. All primary pointer targets remain 24–30 logical pixels tall, and their geometry uses the same fixed-point DPI transform as painting and hit testing.
+The tab strip is 24 logical CSS pixels and the navigation row 32, for **56 total** (plus an 18-pixel status strip). At the 1180×760 reference size, the page gets 686 vertical CSS pixels at 100% zoom, 90% of the client area. All primary pointer targets remain 24–30 logical pixels tall, and their geometry uses the same fixed-point DPI transform as painting and hit testing.
 
 - The neutral layered tab strip has **actual independent tabs** (up to eight). Click a tab, its close glyph, or the plus control; Ctrl+T creates a tab and selects its real address field, Ctrl+W closes the active tab (closing the last resets to a local new tab), Ctrl+Tab / Ctrl+Shift+Tab or Ctrl+PageDown / PageUp switches tabs. Compact widths retain reachable tab icons; Ctrl+W still closes a tab if its close glyph is hidden. Each tab independently retains committed page, history, scroll, draft address and zoom. Invisible tabs are not painted; a resized inactive tab relayouts when activated.
 - Actual back, forward, reload and home icon buttons have correct disabled and hover states. Ctrl+L (Cmd+L on macOS code path): focus/select address; ordinary typing/editing, Enter navigates, Escape restores committed address. Ctrl+R/F5 reload the local document; Alt+Left/Right navigate history.

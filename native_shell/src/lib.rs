@@ -8,8 +8,8 @@ use space_browser::{
     html::{self, Document, NodeId, NodeKind, ScanMode},
     layout::{self, DisplayList, DrawKind, Rect, Scroll, Viewport},
 };
-pub const TAB_STRIP_HEIGHT: u32 = 28;
-pub const CHROME_HEIGHT: u32 = 60;
+pub const TAB_STRIP_HEIGHT: u32 = 24;
+pub const CHROME_HEIGHT: u32 = 56;
 pub const STATUS_HEIGHT: u32 = 18;
 pub const ZOOM_STEPS: [u16; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
 pub const MAX_SURFACE_PIXELS: u64 = 8_388_608;
