@@ -1,0 +1,17 @@
+[package]
+name = "space-browser-extension-worlds"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+space-browser = { path = ".." }
+space-browser-js = { path = "../js_runtime" }
+space-browser-extensions = { path = "../extensions" }
+url = "2.5.9"
+
+[dev-dependencies]
+serde_json = "1"
