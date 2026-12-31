@@ -1,6 +1,6 @@
 //! CPU painting of the actual layout display list and native browser chrome.
 //! No screenshots, external image/font URLs, GPU dependency or page execution.
-use crate::{Shell, SurfaceSize, contains};
+use crate::{BrowserShell, ChromeTarget, Dpi, SurfaceSize, contains};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use space_browser::layout::{Color, DrawKind, Rect};
 use std::{
@@ -8,12 +8,17 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
 };
-const BG: Color = Color(17, 30, 47, 255);
-const BAR: Color = Color(24, 43, 65, 255);
-const ACTIVE: Color = Color(48, 76, 105, 255);
-const MUTED: Color = Color(150, 175, 196, 255);
-const WHITE: Color = Color(249, 251, 253, 255);
-const ACCENT: Color = Color(55, 207, 194, 255);
+const STRIP: Color = Color(231, 235, 240, 255);
+const TOOLBAR: Color = Color(255, 255, 255, 255);
+const INK: Color = Color(44, 55, 72, 255);
+const MUTED: Color = Color(96, 110, 129, 255);
+const DISABLED: Color = Color(174, 184, 197, 255);
+const HOVER: Color = Color(222, 229, 238, 255);
+const OMNIBOX: Color = Color(239, 243, 247, 255);
+const ACCENT: Color = Color(37, 111, 135, 255);
+const FOCUS: Color = Color(67, 123, 195, 255);
+const DIVIDER: Color = Color(210, 218, 228, 255);
+const WHITE: Color = Color(255, 255, 255, 255);
 const MAX_GLYPHS: usize = 80_000;
 pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
@@ -367,7 +372,7 @@ impl Painter {
     pub fn font_source(&self) -> &Path {
         self.font.source()
     }
-    pub fn paint(&self, shell: &Shell, canvas: &mut Canvas) -> io::Result<PaintStats> {
+    pub fn paint(&self, shell: &BrowserShell, canvas: &mut Canvas) -> io::Result<PaintStats> {
         let g = shell.geometry();
         if canvas.size() != g.size {
             return Err(io::Error::other("canvas and viewport size mismatch"));
@@ -394,7 +399,7 @@ impl Painter {
                     font_px,
                 } => {
                     if let Some(text) = shell.display().text(range) {
-                        let size = font_px as f32 * g.dpi.scale();
+                        let size = font_px as f32 * g.content_dpi.scale();
                         self.font.draw(
                             canvas,
                             text,
@@ -416,7 +421,7 @@ impl Painter {
                     canvas.line((rect.x, rect.y), (x, y), c, clip);
                     canvas.line((x, rect.y), (rect.x, y), c, clip);
                     if let Some(text) = shell.display().text(alt) {
-                        let size = 12. * g.dpi.scale();
+                        let size = 12. * g.content_dpi.scale();
                         self.font.draw(
                             canvas,
                             text,
@@ -439,17 +444,350 @@ impl Painter {
                 content,
             )
         }
-        // Fixed native chrome, independently drawn after the clipped document.
-        canvas.fill(
-            Rect {
-                x: 0,
-                y: 0,
-                width: g.size.width,
-                height: g.content_top as u32,
+        self.paint_chrome(shell, canvas, full, &mut budget);
+        Ok(PaintStats {
+            commands,
+            glyphs: MAX_GLYPHS - budget,
+        })
+    }
+}
+
+impl Painter {
+    fn ellipsize(&self, text: &str, size: f32, max: f32) -> String {
+        if max <= 0. {
+            return String::new();
+        }
+        if self.font.measure(text, size) <= max {
+            return text.to_owned();
+        }
+        let tail = "…";
+        let mut out = String::new();
+        for ch in text.chars() {
+            out.push(ch);
+            if self.font.measure(&format!("{out}{tail}"), size) > max {
+                out.pop();
+                break;
+            }
+        }
+        if self.font.measure(tail, size) > max {
+            return String::new();
+        }
+        out.push_str(tail);
+        out
+    }
+    // The paint helper takes a geometry rectangle, text and explicit styling.
+    #[allow(clippy::too_many_arguments)]
+    fn label(
+        &self,
+        canvas: &mut Canvas,
+        r: Rect,
+        text: &str,
+        size: f32,
+        color: Color,
+        center: bool,
+        budget: &mut usize,
+    ) {
+        if r.width == 0 || r.height == 0 {
+            return;
+        }
+        let text = self.ellipsize(text, size, r.width as f32);
+        let width = self.font.measure(&text, size);
+        let x = if center {
+            r.x as f32 + (r.width as f32 - width) / 2.
+        } else {
+            r.x as f32
+        };
+        let baseline = r.y as f32 + (r.height as f32 + size) / 2. - 1.5;
+        self.font
+            .draw(canvas, &text, x, baseline, size, None, color, r, budget);
+    }
+    fn icon(canvas: &mut Canvas, r: Rect, d: Dpi, kind: ChromeTarget, color: Color) {
+        let cx = r.x + r.width as i32 / 2;
+        let cy = r.y + r.height as i32 / 2;
+        let p = |x: i32, y: i32| (cx + d.px(x), cy + d.px(y));
+        let mut line = |a: (i32, i32), b: (i32, i32)| {
+            let pa = p(a.0, a.1);
+            let pb = p(b.0, b.1);
+            canvas.line(pa, pb, color, r);
+            if d.scale() > 1.4 {
+                canvas.line((pa.0, pa.1 + 1), (pb.0, pb.1 + 1), color, r);
+            }
+        };
+        match kind {
+            ChromeTarget::Back | ChromeTarget::Forward => {
+                let sign = if kind == ChromeTarget::Forward { 1 } else { -1 };
+                line((-sign * 7, 0), (sign * 7, 0));
+                line((sign * 7, 0), (sign, -6));
+                line((sign * 7, 0), (sign, 6));
+            }
+            ChromeTarget::Reload => {
+                let mut last = None;
+                for i in 0..=17 {
+                    let a = (45. + i as f32 * 17.0).to_radians();
+                    let q = ((a.cos() * 7.).round() as i32, (a.sin() * 7.).round() as i32);
+                    if let Some(v) = last {
+                        line(v, q);
+                    }
+                    last = Some(q);
+                }
+                line((7, -3), (7, -8));
+                line((7, -3), (2, -3));
+            }
+            ChromeTarget::Home => {
+                line((-8, -1), (0, -8));
+                line((0, -8), (8, -1));
+                line((-6, -3), (-6, 7));
+                line((6, -3), (6, 7));
+                line((-6, 7), (-2, 7));
+                line((2, 7), (6, 7));
+                line((-2, 7), (-2, 2));
+                line((2, 7), (2, 2));
+                line((-2, 2), (2, 2));
+            }
+            ChromeTarget::NewTab => {
+                line((-6, 0), (6, 0));
+                line((0, -6), (0, 6));
+            }
+            ChromeTarget::CloseTab(_) => {
+                line((-4, -4), (4, 4));
+                line((-4, 4), (4, -4));
+            }
+            _ => {}
+        }
+    }
+    fn paint_chrome(
+        &self,
+        shell: &BrowserShell,
+        canvas: &mut Canvas,
+        full: Rect,
+        budget: &mut usize,
+    ) {
+        let g = shell.geometry();
+        let cr = shell.chrome();
+        let d = g.dpi;
+        let size = 13. * d.scale();
+        let hover = shell.hovered();
+        let kb = shell.keyboard_focus();
+        let rad = d.px(6);
+        canvas.fill(cr.strip, STRIP, full);
+        canvas.fill(cr.toolbar, TOOLBAR, full);
+        for (i, t) in cr.tabs.iter().enumerate() {
+            let active = i == shell.active_index();
+            let tab_hover =
+                matches!(hover,Some(ChromeTarget::Tab(n)|ChromeTarget::CloseTab(n)) if n==i);
+            if active {
+                canvas.rounded(t.body, rad + 2, TOOLBAR, full);
+                // Square the lower corners so the active tab joins the toolbar.
+                canvas.fill(
+                    Rect {
+                        x: t.body.x,
+                        y: t.body.y + rad,
+                        width: t.body.width,
+                        height: t.body.height.saturating_sub(rad as u32),
+                    },
+                    TOOLBAR,
+                    full,
+                );
+            } else if tab_hover {
+                canvas.rounded(t.body, rad, HOVER, full);
+            } else if i > 0 && i != shell.active_index() + 1 {
+                let x = t.body.x - 2;
+                canvas.line((x, d.px(7)), (x, d.px(22)), DIVIDER, cr.strip);
+            }
+            if kb == Some(ChromeTarget::Tab(i)) {
+                canvas.outline(t.body, FOCUS, cr.strip)
+            }
+            // Original small orbit/favicon mark, not a copied browser logo.
+            canvas.rounded(t.icon, d.px(5), ACCENT, full);
+            let cx = t.icon.x + t.icon.width as i32 / 2;
+            let cy = t.icon.y + t.icon.height as i32 / 2;
+            canvas.line(
+                (cx - d.px(4), cy + d.px(3)),
+                (cx + d.px(4), cy - d.px(3)),
+                WHITE,
+                t.icon,
+            );
+            let dot = Rect {
+                x: cx - d.px(1),
+                y: cy - d.px(1),
+                width: d.px(3).max(1) as u32,
+                height: d.px(3).max(1) as u32,
+            };
+            canvas.rounded(dot, d.px(2), WHITE, t.icon);
+            if let Some(title) = shell.tab_title(i) {
+                self.label(
+                    canvas,
+                    t.label,
+                    title,
+                    size,
+                    if active { INK } else { MUTED },
+                    false,
+                    budget,
+                );
+            }
+            if let Some(close) = t.close {
+                let target = ChromeTarget::CloseTab(i);
+                if hover == Some(target) {
+                    canvas.rounded(close, d.px(10), HOVER, full)
+                }
+                Self::icon(
+                    canvas,
+                    close,
+                    d,
+                    target,
+                    if active || tab_hover { INK } else { MUTED },
+                );
+                if kb == Some(target) {
+                    canvas.outline(close, FOCUS, cr.strip)
+                }
+            }
+        }
+        let plus = ChromeTarget::NewTab;
+        if hover == Some(plus) && shell.target_enabled(plus) {
+            canvas.rounded(cr.new_tab, d.px(14), HOVER, full)
+        }
+        Self::icon(
+            canvas,
+            cr.new_tab,
+            d,
+            plus,
+            if shell.target_enabled(plus) {
+                INK
+            } else {
+                DISABLED
             },
-            BAR,
-            full,
         );
+        if kb == Some(plus) {
+            canvas.outline(cr.new_tab, FOCUS, cr.strip)
+        }
+        for (r, target) in [
+            (cr.back, ChromeTarget::Back),
+            (cr.forward, ChromeTarget::Forward),
+            (cr.reload, ChromeTarget::Reload),
+            (cr.home, ChromeTarget::Home),
+        ] {
+            let enabled = shell.target_enabled(target);
+            if enabled && hover == Some(target) {
+                canvas.rounded(r, d.px(16), OMNIBOX, full)
+            }
+            Self::icon(canvas, r, d, target, if enabled { INK } else { DISABLED });
+            if enabled && kb == Some(target) {
+                canvas.outline(r, FOCUS, cr.toolbar)
+            }
+        }
+        // Real editable rounded omnibox; local fixture marker, never a TLS lock.
+        let ar = cr.address;
+        let focused = shell.address.focused;
+        if focused {
+            canvas.rounded(ar, d.px(14), FOCUS, full);
+            let border = d.px(2).max(1);
+            canvas.rounded(
+                Rect {
+                    x: ar.x + border,
+                    y: ar.y + border,
+                    width: ar.width.saturating_sub((2 * border) as u32),
+                    height: ar.height.saturating_sub((2 * border) as u32),
+                },
+                d.px(12),
+                WHITE,
+                full,
+            );
+        } else {
+            canvas.rounded(ar, d.px(14), OMNIBOX, full);
+        }
+        // Small document outline on the left (not an invented security icon).
+        let ix = ar.x + d.px(16);
+        let iy = ar.y + ar.height as i32 / 2;
+        let ir = Rect {
+            x: ix - d.px(5),
+            y: iy - d.px(7),
+            width: d.px(10) as u32,
+            height: d.px(14) as u32,
+        };
+        canvas.outline(ir, MUTED, ar);
+        canvas.line(
+            (ix - d.px(2), iy - d.px(2)),
+            (ix + d.px(2), iy - d.px(2)),
+            MUTED,
+            ar,
+        );
+        canvas.line(
+            (ix - d.px(2), iy + d.px(2)),
+            (ix + d.px(2), iy + d.px(2)),
+            MUTED,
+            ar,
+        );
+        let pad = d.px(10);
+        let leading = d.px(32);
+        let text_r = Rect {
+            x: ar.x + leading,
+            y: ar.y + 1,
+            width: ar.width.saturating_sub((leading + pad) as u32),
+            height: ar.height.saturating_sub(2),
+        };
+        let address_size = 14. * d.scale();
+        let prefix = self.font.measure(
+            &shell.address.draft[..shell.address.cursor.min(shell.address.draft.len())],
+            address_size,
+        );
+        let offset = (prefix - text_r.width as f32 + 4.).max(0.);
+        let baseline = text_r.y as f32 + (text_r.height as f32 + address_size) / 2. - 1.5;
+        if shell.address.selected_all {
+            let selected_width =
+                self.font.measure(&shell.address.draft, address_size).ceil() as u32;
+            canvas.fill(
+                Rect {
+                    x: text_r.x,
+                    y: text_r.y + d.px(4),
+                    width: selected_width.min(text_r.width),
+                    height: text_r.height.saturating_sub(d.px(8) as u32),
+                },
+                Color(191, 216, 248, 255),
+                text_r,
+            );
+        }
+        let text = if shell.address.draft.is_empty() {
+            "Enter a local address"
+        } else {
+            &shell.address.draft
+        };
+        let color = if shell.address.draft.is_empty() {
+            MUTED
+        } else {
+            INK
+        };
+        self.font.draw(
+            canvas,
+            text,
+            text_r.x as f32 - offset,
+            baseline,
+            address_size,
+            None,
+            color,
+            text_r,
+            budget,
+        );
+        if focused && !shell.address.selected_all {
+            let x = (text_r.x as f32 - offset + prefix).round() as i32;
+            canvas.line(
+                (x, text_r.y + d.px(5)),
+                (x, text_r.y + text_r.height as i32 - d.px(5)),
+                INK,
+                text_r,
+            );
+        }
+        if let Some(b) = cr.badge {
+            canvas.rounded(b, d.px(14), Color(230, 241, 243, 255), full);
+            self.label(
+                canvas,
+                b,
+                "Local preview",
+                12. * d.scale(),
+                ACCENT,
+                true,
+                budget,
+            );
+        }
         canvas.fill(
             Rect {
                 x: 0,
@@ -457,131 +795,18 @@ impl Painter {
                 width: g.size.width,
                 height: 1,
             },
-            Color(57, 85, 109, 255),
+            DIVIDER,
             full,
         );
-        let chrome = g.chrome();
-        let rad = g.dpi.px(8);
-        let button = |canvas: &mut Canvas, r: Rect, enabled: bool| {
-            canvas.rounded(r, rad, if enabled { ACTIVE } else { BG }, full)
-        };
-        button(canvas, chrome.back, shell.can_back());
-        button(canvas, chrome.forward, shell.can_forward());
-        let arrow = |canvas: &mut Canvas, r: Rect, forward: bool, enabled: bool| {
-            let cx = r.x + r.width as i32 / 2;
-            let cy = r.y + r.height as i32 / 2;
-            let d = g.dpi.px(7).max(4);
-            let s = if forward { 1 } else { -1 };
-            let c = if enabled { WHITE } else { MUTED };
-            for dy in [0, 1] {
-                canvas.line((cx - s * d, cy + dy), (cx + s * d, cy + dy), c, r);
-                canvas.line(
-                    (cx + s * d, cy + dy),
-                    (cx + s * (d / 3), cy - d / 2 + dy),
-                    c,
-                    r,
-                );
-                canvas.line(
-                    (cx + s * d, cy + dy),
-                    (cx + s * (d / 3), cy + d / 2 + dy),
-                    c,
-                    r,
-                );
-            }
-        };
-        arrow(canvas, chrome.back, false, shell.can_back());
-        arrow(canvas, chrome.forward, true, shell.can_forward());
-        let size = 13. * g.dpi.scale();
-        let label = |font: &RasterFont,
-                     canvas: &mut Canvas,
-                     r: Rect,
-                     text: &str,
-                     color: Color,
-                     budget: &mut usize| {
-            let w = font.measure(text, size);
-            font.draw(
-                canvas,
-                text,
-                r.x as f32 + (r.width as f32 - w) / 2.,
-                r.y as f32 + (r.height as f32 + size) / 2. - 2.,
-                size,
-                None,
-                color,
-                r,
-                budget,
-            );
-        };
-        for (r, text) in [
-            (Some(chrome.home), "Home"),
-            (chrome.layout, "Layout"),
-            (chrome.guide, "Guide"),
-        ] {
-            if let Some(r) = r {
-                button(canvas, r, true);
-                label(&self.font, canvas, r, text, WHITE, &mut budget);
-            }
-        }
-        canvas.rounded(
-            chrome.address,
-            rad,
-            if shell.address.focused {
-                Color(250, 252, 254, 255)
-            } else {
-                Color(224, 234, 242, 255)
-            },
-            full,
-        );
-        if shell.address.focused {
-            canvas.outline(chrome.address, ACCENT, full)
-        }
-        let pad = g.dpi.px(10);
-        let ar = Rect {
-            x: chrome.address.x + pad,
-            y: chrome.address.y + 1,
-            width: chrome.address.width.saturating_sub((pad * 2) as u32),
-            height: chrome.address.height.saturating_sub(2),
-        };
-        let address_size = 15. * g.dpi.scale();
-        let prefix = self.font.measure(
-            &shell.address.draft[..shell.address.cursor.min(shell.address.draft.len())],
-            address_size,
-        );
-        let offset = (prefix - ar.width as f32 + 4.).max(0.);
-        let base = ar.y as f32 + (ar.height as f32 + address_size) / 2. - 2.;
-        if shell.address.selected_all {
-            canvas.fill(ar, Color(175, 223, 236, 255), ar)
-        }
-        self.font.draw(
-            canvas,
-            &shell.address.draft,
-            ar.x as f32 - offset,
-            base,
-            address_size,
-            None,
-            Color(25, 45, 65, 255),
-            ar,
-            &mut budget,
-        );
-        if shell.address.focused && !shell.address.selected_all {
-            let x = (ar.x as f32 - offset + prefix).round() as i32;
-            canvas.line(
-                (x, ar.y + g.dpi.px(8)),
-                (x, ar.y + ar.height as i32 - g.dpi.px(8)),
-                Color(25, 45, 65, 255),
-                ar,
-            )
-        }
-        if let Some(b) = chrome.badge {
-            label(&self.font, canvas, b, "LOCAL PREVIEW", ACCENT, &mut budget)
-        }
-        // Status uses actual viewport and scroll measurements.
+        // Quiet light status strip; page geometry and debug counters belong in
+        // the smoke log, not the primary visual hierarchy.
         let sr = Rect {
             x: 0,
             y: g.content_bottom,
             width: g.size.width,
             height: g.size.height - g.content_bottom as u32,
         };
-        canvas.fill(sr, BG, full);
+        canvas.fill(sr, Color(247, 249, 251, 255), full);
         canvas.fill(
             Rect {
                 x: 0,
@@ -589,32 +814,26 @@ impl Painter {
                 width: g.size.width,
                 height: 1,
             },
-            Color(54, 80, 104, 255),
+            DIVIDER,
             sr,
         );
-        let sz = 11. * g.dpi.scale();
-        let detail = format!(
-            "{}   |   {} x {} CSS px   y={}   |   {} paint commands",
-            shell.status,
-            g.viewport.width,
-            g.viewport.height,
-            shell.scroll().y,
-            commands
-        );
-        self.font.draw(
-            canvas,
-            &detail,
-            g.dpi.px(9) as f32,
-            sr.y as f32 + (sr.height as f32 + sz) / 2. - 2.,
-            sz,
-            None,
-            MUTED,
-            sr,
-            &mut budget,
-        );
-        Ok(PaintStats {
-            commands,
-            glyphs: MAX_GLYPHS - budget,
-        })
+        let ss = 11. * d.scale();
+        let pad = d.px(10);
+        let right = format!("{}%   ·   Local preview", g.zoom_percent);
+        let right_w = self.font.measure(&right, ss).ceil() as u32 + d.px(20) as u32;
+        let left = Rect {
+            x: pad,
+            y: sr.y,
+            width: sr.width.saturating_sub(right_w + pad as u32),
+            height: sr.height,
+        };
+        self.label(canvas, left, &shell.status, ss, MUTED, false, budget);
+        let right_r = Rect {
+            x: (sr.width - right_w.min(sr.width)) as i32,
+            y: sr.y,
+            width: right_w.min(sr.width),
+            height: sr.height,
+        };
+        self.label(canvas, right_r, &right, ss, MUTED, true, budget);
     }
 }
