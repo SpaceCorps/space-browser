@@ -1,0 +1,435 @@
+//! Local approved-file document session. No network, script, browser credentials or public listener.
+use serde_json::{Map, Value, json};
+use space_browser::{
+    css,
+    html::{self, Document, NodeId, NodeKind},
+    layout::{self, DisplayList, DrawKind, Rect, Scroll, Viewport, VisibleCommand},
+};
+use std::{
+    collections::BTreeMap,
+    io::{self, Write},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const PAGE_CAP: usize = 2 * 1024 * 1024;
+const PAGE_COUNT: usize = 8;
+const TOTAL_CAP: usize = 8 * 1024 * 1024;
+const MAX_ROWS: usize = 128;
+const MAX_VIEW: u32 = 2048;
+const SVG_CAP: usize = 80 * 1024;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Scopes {
+    pub scroll: bool,
+    pub viewport: bool,
+    pub navigate: bool,
+}
+pub struct Session {
+    id: String,
+    pages: BTreeMap<String, Vec<u8>>,
+    page: String,
+    generation: u64,
+    revision: u64,
+    doc: Document,
+    style: css::StyleTable,
+    paint: DisplayList,
+    scroll: Scroll,
+    scopes: Scopes,
+}
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+fn valid_view(v: Viewport) -> bool {
+    (1..=MAX_VIEW).contains(&v.width) && (1..=MAX_VIEW).contains(&v.height)
+}
+fn build(
+    bytes: &[u8],
+    v: Viewport,
+) -> Result<(Document, css::StyleTable, DisplayList), &'static str> {
+    if !valid_view(v) || bytes.len() > PAGE_CAP {
+        return Err("page or viewport limit");
+    }
+    let doc = html::parse(
+        bytes,
+        html::Limits {
+            max_input_bytes: PAGE_CAP,
+            max_nodes: 40_000,
+            max_dom_bytes: 8 * 1024 * 1024,
+            max_depth: 128,
+            ..Default::default()
+        },
+        html::ScanMode::Auto,
+    )
+    .map_err(|_| "document parse refused")?;
+    let style = css::compute(
+        &doc,
+        &[],
+        css::Limits {
+            max_source_bytes: PAGE_CAP,
+            max_match_work: 8_000_000,
+            max_styles: 40_000,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| "cascade refused")?;
+    let paint = paint(&doc, &style, v)?;
+    Ok((doc, style, paint))
+}
+fn paint(doc: &Document, s: &css::StyleTable, v: Viewport) -> Result<DisplayList, &'static str> {
+    if !valid_view(v) {
+        return Err("viewport limit");
+    }
+    layout::layout(
+        doc,
+        s,
+        v,
+        layout::Limits {
+            max_nodes: 40_000,
+            max_draw_items: 40_000,
+            max_text_bytes: 2 * 1024 * 1024,
+            max_retained_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| "layout refused")
+}
+fn rect(r: Rect) -> Value {
+    json!({"x":r.x,"y":r.y,"width":r.width,"height":r.height})
+}
+fn shortened(s: &str, n: usize) -> &str {
+    let mut end = s.len().min(n);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+fn uint(a: &Map<String, Value>, key: &str, min: u64, max: u64) -> Result<u64, &'static str> {
+    a.get(key)
+        .and_then(Value::as_u64)
+        .filter(|n| (min..=max).contains(n))
+        .ok_or("invalid numeric argument")
+}
+fn str_arg<'a>(a: &'a Map<String, Value>, key: &str) -> Result<&'a str, &'static str> {
+    a.get(key)
+        .and_then(Value::as_str)
+        .ok_or("invalid string argument")
+}
+fn keys(a: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'static str> {
+    if a.len() == allowed.len() && allowed.iter().all(|k| a.contains_key(*k)) {
+        Ok(())
+    } else {
+        Err("unexpected or missing arguments")
+    }
+}
+struct Bounded(Vec<u8>);
+impl Write for Bounded {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.0.len().saturating_add(buf.len()) > SVG_CAP {
+            return Err(io::Error::other("SVG output limit"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl Session {
+    pub fn new(
+        pages: BTreeMap<String, Vec<u8>>,
+        start: &str,
+        v: Viewport,
+        scopes: Scopes,
+    ) -> Result<Self, &'static str> {
+        if pages.is_empty()
+            || pages.len() > PAGE_COUNT
+            || pages
+                .iter()
+                .any(|(id, p)| !valid_id(id) || p.len() > PAGE_CAP)
+            || pages.values().map(Vec::len).sum::<usize>() > TOTAL_CAP
+        {
+            return Err("approved page limit");
+        }
+        let (doc, style, paint) = build(pages.get(start).ok_or("start page not approved")?, v)?;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "invalid clock")?
+            .as_nanos();
+        Ok(Self {
+            id: format!("{}-{nonce}", std::process::id()),
+            pages,
+            page: start.into(),
+            generation: 1,
+            revision: 1,
+            doc,
+            style,
+            paint,
+            scroll: Scroll::default(),
+            scopes,
+        })
+    }
+    fn context(&self) -> Value {
+        json!({"session":self.id,"origin":format!("local:{}",self.page),"generation":self.generation,"view_revision":self.revision})
+    }
+    fn verify(&self, a: &Map<String, Value>) -> Result<(), &'static str> {
+        if a.get("context") == Some(&self.context()) {
+            Ok(())
+        } else {
+            Err("stale or foreign context: call browser.session")
+        }
+    }
+    fn viewport(&self) -> Value {
+        let v = self.paint.viewport();
+        let page = self.paint.page_size();
+        json!({"context":self.context(),"viewport":{"width":v.width,"height":v.height},"page":{"width":page.width,"height":page.height},"scroll":{"x":self.scroll.x,"y":self.scroll.y},"dom_nodes":self.doc.nodes().len(),"display_list_bytes":self.paint.stats().retained_bytes})
+    }
+    pub fn tools(&self) -> Vec<Value> {
+        let mut tools = vec![
+            tool(
+                "browser.session",
+                "Inspect the approved local session and current context.",
+                vec![],
+                false,
+            ),
+            tool(
+                "browser.viewport",
+                "Read viewport, page size and scroll.",
+                vec![],
+                true,
+            ),
+            tool(
+                "browser.dom_tree",
+                "Inspect bounded document arena records without source text, attribute names or values.",
+                vec![
+                    ("start", num(0, 40_000)),
+                    ("limit", num(1, MAX_ROWS as u64)),
+                ],
+                true,
+            ),
+            tool(
+                "browser.query_selector",
+                "Match basic type/id/class/child/descendant/group selectors via actual CSS matcher; no attributes or pseudos.",
+                vec![
+                    ("selector", json!({"type":"string","maxLength":256})),
+                    ("limit", num(1, MAX_ROWS as u64)),
+                ],
+                true,
+            ),
+            tool(
+                "browser.visible_text",
+                "Inspect visible painted text only, not hidden DOM source.",
+                vec![
+                    ("offset", num(0, 40_000)),
+                    ("limit", num(1, MAX_ROWS as u64)),
+                ],
+                true,
+            ),
+            tool(
+                "browser.display_list",
+                "Inspect visible clipped paint geometry (not a pixel screenshot).",
+                vec![
+                    ("offset", num(0, 40_000)),
+                    ("limit", num(1, MAX_ROWS as u64)),
+                ],
+                true,
+            ),
+            tool(
+                "browser.hit_test",
+                "Topmost painted item at viewport coordinate, not DOM input dispatch.",
+                vec![
+                    ("x", num(0, MAX_VIEW as u64 - 1)),
+                    ("y", num(0, MAX_VIEW as u64 - 1)),
+                ],
+                true,
+            ),
+            tool(
+                "browser.svg_preview",
+                "Export bounded escaped SVG of viewport; no raster screenshot, no filesystem output.",
+                vec![],
+                true,
+            ),
+        ];
+        if self.scopes.scroll {
+            tools.push(tool(
+                "browser.scroll",
+                "Set and clamp scroll offsets.",
+                vec![("x", num(0, 1_000_000)), ("y", num(0, 1_000_000))],
+                true,
+            ));
+        }
+        if self.scopes.viewport {
+            tools.push(tool(
+                "browser.set_viewport",
+                "Relayout real document at requested viewport size.",
+                vec![
+                    ("width", num(1, MAX_VIEW.into())),
+                    ("height", num(1, MAX_VIEW.into())),
+                ],
+                true,
+            ));
+        }
+        if self.scopes.navigate {
+            tools.push(tool(
+                "browser.navigate",
+                "Switch to an operator-approved preloaded page ID, never a URL/path.",
+                vec![("page", json!({"type":"string","maxLength":48}))],
+                true,
+            ));
+        }
+        tools
+    }
+    fn visible_item(&self, item: VisibleCommand<'_>) -> Value {
+        let draw = item.command;
+        let kind = match draw.kind {
+            DrawKind::Fill(c) => json!({"type":"fill","rgba":[c.0,c.1,c.2,c.3]}),
+            DrawKind::Text {
+                content,
+                color,
+                font_px,
+            } => {
+                json!({"type":"text","text":shortened(self.paint.text(content).unwrap_or(""),384),"rgba":[color.0,color.1,color.2,color.3],"font_px":font_px})
+            }
+            DrawKind::ImagePlaceholder { .. } => json!({"type":"image_placeholder"}),
+        };
+        json!({"node":draw.node.index(),"rect":rect(item.viewport_rect),"clip":rect(item.clip),"paint":kind})
+    }
+    pub fn call(&mut self, name: &str, args: &Value) -> Result<Value, &'static str> {
+        let a = args.as_object().ok_or("arguments must be object")?;
+        if name == "browser.session" {
+            keys(a, &[])?;
+            return Ok(
+                json!({"context":self.context(),"approved_pages":self.pages.keys().collect::<Vec<_>>(),"scopes":{"inspect":true,"scroll":self.scopes.scroll,"viewport":self.scopes.viewport,"navigate":self.scopes.navigate},"limitations":["approved local fixtures only","no network, script, credential storage, click, input or pixel screenshot"]}),
+            );
+        }
+        self.verify(a)?;
+        match name {
+            "browser.viewport" => {
+                keys(a, &["context"])?;
+                Ok(self.viewport())
+            }
+            "browser.dom_tree" => {
+                keys(a, &["context", "start", "limit"])?;
+                let start = uint(a, "start", 0, 40_000)? as usize;
+                let limit = uint(a, "limit", 1, MAX_ROWS as u64)? as usize;
+                let rows=self.doc.nodes().iter().enumerate().skip(start).take(limit).map(|(i,n)|{let k=match &n.kind{NodeKind::Document=>json!({"kind":"document"}),NodeKind::Doctype(_)=>json!({"kind":"doctype"}),NodeKind::Text(_)=>json!({"kind":"text"}),NodeKind::Comment(_)=>json!({"kind":"comment"}),NodeKind::Element{name,..}=>json!({"kind":"element","tag":shortened(name,64)})};json!({"id":i,"parent":n.parent.map(NodeId::index),"first_child":n.first_child.map(NodeId::index),"next_sibling":n.next_sibling.map(NodeId::index),"node":k})}).collect::<Vec<_>>();
+                Ok(
+                    json!({"context":self.context(),"rows":rows,"next":(start+rows.len()<self.doc.nodes().len()).then_some(start+rows.len())}),
+                )
+            }
+            "browser.query_selector" => {
+                keys(a, &["context", "selector", "limit"])?;
+                let selector = str_arg(a, "selector")?;
+                let limit = uint(a, "limit", 1, MAX_ROWS as u64)? as usize;
+                let ids = css::query_basic(&self.doc, selector, limit + 1)
+                    .map_err(|_| "selector work limit")?
+                    .ok_or("unsupported selector")?;
+                Ok(
+                    json!({"context":self.context(),"ids":ids.iter().take(limit).map(|id|id.index()).collect::<Vec<_>>(),"truncated":ids.len()>limit}),
+                )
+            }
+            "browser.visible_text" | "browser.display_list" => {
+                keys(a, &["context", "offset", "limit"])?;
+                let off = uint(a, "offset", 0, 40_000)? as usize;
+                let lim = uint(a, "limit", 1, MAX_ROWS as u64)? as usize;
+                let items = self
+                    .paint
+                    .visible(self.scroll)
+                    .filter(|i| {
+                        name != "browser.visible_text"
+                            || matches!(i.command.kind, DrawKind::Text { .. })
+                    })
+                    .skip(off)
+                    .take(lim + 1)
+                    .collect::<Vec<_>>();
+                let rows = items
+                    .iter()
+                    .take(lim)
+                    .map(|i| self.visible_item(*i))
+                    .collect::<Vec<_>>();
+                Ok(
+                    json!({"context":self.context(),"rows":rows,"next":(items.len()>lim).then_some(off+lim)}),
+                )
+            }
+            "browser.hit_test" => {
+                keys(a, &["context", "x", "y"])?;
+                let x = uint(a, "x", 0, MAX_VIEW as u64 - 1)? as i32;
+                let y = uint(a, "y", 0, MAX_VIEW as u64 - 1)? as i32;
+                Ok(
+                    json!({"context":self.context(),"item":self.paint.hit_test(self.scroll,x,y).map(|item|self.visible_item(item))}),
+                )
+            }
+            "browser.svg_preview" => {
+                keys(a, &["context"])?;
+                let mut result = Bounded(Vec::new());
+                self.paint
+                    .write_svg(&mut result, self.scroll)
+                    .map_err(|_| "SVG output limit")?;
+                Ok(
+                    json!({"context":self.context(),"format":"svg","svg":String::from_utf8(result.0).map_err(|_|"invalid SVG")?}),
+                )
+            }
+            "browser.scroll" if self.scopes.scroll => {
+                keys(a, &["context", "x", "y"])?;
+                let to = self.paint.clamp_scroll(Scroll {
+                    x: uint(a, "x", 0, 1_000_000)? as u32,
+                    y: uint(a, "y", 0, 1_000_000)? as u32,
+                });
+                if to != self.scroll {
+                    self.revision = self.revision.checked_add(1).ok_or("revision limit")?;
+                    self.scroll = to;
+                }
+                Ok(self.viewport())
+            }
+            "browser.set_viewport" if self.scopes.viewport => {
+                keys(a, &["context", "width", "height"])?;
+                let v = Viewport {
+                    width: uint(a, "width", 1, MAX_VIEW.into())? as u32,
+                    height: uint(a, "height", 1, MAX_VIEW.into())? as u32,
+                };
+                if v != self.paint.viewport() {
+                    let p = paint(&self.doc, &self.style, v)?;
+                    self.revision = self.revision.checked_add(1).ok_or("revision limit")?;
+                    self.scroll = p.clamp_scroll(self.scroll);
+                    self.paint = p;
+                }
+                Ok(self.viewport())
+            }
+            "browser.navigate" if self.scopes.navigate => {
+                keys(a, &["context", "page"])?;
+                let page = str_arg(a, "page")?;
+                if !valid_id(page) {
+                    return Err("page not approved");
+                }
+                let bytes = self.pages.get(page).ok_or("page not approved")?;
+                let (doc, style, paint) = build(bytes, self.paint.viewport())?;
+                let generation = self.generation.checked_add(1).ok_or("generation limit")?;
+                self.page = page.into();
+                self.doc = doc;
+                self.style = style;
+                self.paint = paint;
+                self.scroll = Scroll::default();
+                self.generation = generation;
+                self.revision = 1;
+                Ok(self.viewport())
+            }
+            _ => Err("unknown or unauthorized tool"),
+        }
+    }
+}
+fn num(min: u64, max: u64) -> Value {
+    json!({"type":"integer","minimum":min,"maximum":max})
+}
+fn tool(name: &str, description: &str, fields: Vec<(&str, Value)>, context: bool) -> Value {
+    let mut props = Map::new();
+    if context {
+        props.insert("context".into(),json!({"type":"object","properties":{"session":{"type":"string","maxLength":128},"origin":{"type":"string","maxLength":64},"generation":num(1,u64::MAX),"view_revision":num(1,u64::MAX)},"required":["session","origin","generation","view_revision"],"additionalProperties":false}));
+    }
+    for (k, v) in fields {
+        props.insert(k.into(), v);
+    }
+    let required = props.keys().cloned().collect::<Vec<_>>();
+    json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
+}
