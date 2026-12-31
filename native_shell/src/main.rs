@@ -1,0 +1,479 @@
+//! Native winit + softbuffer window for the local-only developer preview.
+use softbuffer::{Context, Surface};
+use space_browser_native_shell::{
+    Dpi, Error as ShellError, PageId, Shell, SurfaceSize,
+    paint::{Canvas, Painter},
+};
+use std::{
+    num::NonZeroU32,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    dpi::{LogicalSize, PhysicalSize},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{Key, ModifiersState, NamedKey},
+    window::{Window, WindowId},
+};
+const INITIAL: SurfaceSize = SurfaceSize {
+    width: 1180,
+    height: 760,
+};
+const TITLE: &str = "Space Browser - Developer Preview (local only)";
+fn version_for(commit: Option<&str>) -> String {
+    let revision = commit
+        .filter(|s| s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| &s[..12])
+        .unwrap_or("local");
+    format!("space-browser {} ({revision})", env!("CARGO_PKG_VERSION"))
+}
+fn version() -> String {
+    version_for(option_env!("SPACE_BROWSER_BUILD_COMMIT"))
+}
+fn headless(path: &Path) -> Result<(), String> {
+    let shell = Shell::new(INITIAL, Dpi::from_scale(1.)).map_err(|e| e.to_string())?;
+    let painter = Painter::system().map_err(|e| e.to_string())?;
+    let mut canvas = Canvas::new(INITIAL).map_err(|e| e.to_string())?;
+    let stats = painter
+        .paint(&shell, &mut canvas)
+        .map_err(|e| e.to_string())?;
+    canvas.write_ppm(path).map_err(|e| e.to_string())?;
+    println!(
+        "rendered real display list {}x{}, commands={}, glyphs={}, framebuffer={:016x}",
+        INITIAL.width,
+        INITIAL.height,
+        stats.commands,
+        stats.glyphs,
+        canvas.digest()
+    );
+    Ok(())
+}
+struct NativeWindow {
+    window: Rc<Window>,
+    _context: Context<Rc<Window>>,
+    surface: Surface<Rc<Window>, Rc<Window>>,
+    shell: Shell,
+    canvas: Canvas,
+    painter: Painter,
+    cursor: (i32, i32),
+    modifiers: ModifiersState,
+}
+impl NativeWindow {
+    fn create(loop_: &ActiveEventLoop) -> Result<Self, String> {
+        let attrs = Window::default_attributes()
+            .with_title(TITLE)
+            .with_inner_size(LogicalSize::new(1180.0, 760.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 320.0));
+        let window = Rc::new(
+            loop_
+                .create_window(attrs)
+                .map_err(|e| format!("native window creation: {e}"))?,
+        );
+        let inner = window.inner_size();
+        let size = SurfaceSize {
+            width: inner.width,
+            height: inner.height,
+        };
+        let dpi = Dpi::from_scale(window.scale_factor());
+        let shell =
+            Shell::new(size, dpi).map_err(|e| format!("initial viewport: {e} ({size:?})"))?;
+        let canvas = Canvas::new(size).map_err(|e| e.to_string())?;
+        let painter = Painter::system().map_err(|e| e.to_string())?;
+        let context =
+            Context::new(window.clone()).map_err(|e| format!("native display context: {e}"))?;
+        let mut surface = Surface::new(&context, window.clone())
+            .map_err(|e| format!("native pixel surface: {e}"))?;
+        surface
+            .resize(
+                NonZeroU32::new(size.width).unwrap(),
+                NonZeroU32::new(size.height).unwrap(),
+            )
+            .map_err(|e| format!("surface size: {e}"))?;
+        window.request_redraw();
+        Ok(Self {
+            window,
+            _context: context,
+            surface,
+            shell,
+            canvas,
+            painter,
+            cursor: (0, 0),
+            modifiers: ModifiersState::empty(),
+        })
+    }
+    fn resize(&mut self, inner: PhysicalSize<u32>) -> Result<(), String> {
+        if inner.width == 0 || inner.height == 0 {
+            return Ok(());
+        }
+        let requested = SurfaceSize {
+            width: inner.width,
+            height: inner.height,
+        };
+        let dpi = Dpi::from_scale(self.window.scale_factor());
+        let min_w = dpi.px(400).max(400) as u32;
+        let min_h = dpi.px(210).max(200) as u32;
+        if !requested.valid() || inner.width < min_w || inner.height < min_h {
+            let corrected = SurfaceSize {
+                width: requested.width.max(min_w),
+                height: requested.height.max(min_h),
+            }
+            .bounded();
+            let _ = self
+                .window
+                .request_inner_size(PhysicalSize::new(corrected.width, corrected.height));
+            return Ok(());
+        }
+        self.shell
+            .resize(requested, dpi)
+            .map_err(|e| format!("layout resize: {e}"))?;
+        if requested != self.canvas.size() {
+            let canvas = Canvas::new(requested).map_err(|e| e.to_string())?;
+            self.surface
+                .resize(
+                    NonZeroU32::new(requested.width).unwrap(),
+                    NonZeroU32::new(requested.height).unwrap(),
+                )
+                .map_err(|e| format!("surface resize: {e}"))?;
+            self.canvas = canvas;
+        }
+        self.window.request_redraw();
+        Ok(())
+    }
+    fn draw(&mut self, hash: bool) -> Result<(usize, u64), String> {
+        let inner = self.window.inner_size();
+        let size = self.canvas.size();
+        // Minimized/temporarily oversized window is never painted with stale geometry.
+        if inner.width != size.width || inner.height != size.height {
+            return Err("native surface size differs from committed viewport".into());
+        }
+        let stats = self
+            .painter
+            .paint(&self.shell, &mut self.canvas)
+            .map_err(|e| e.to_string())?;
+        let mut buffer = self
+            .surface
+            .buffer_mut()
+            .map_err(|e| format!("native frame buffer: {e}"))?;
+        if buffer.len() != self.canvas.pixels().len() {
+            return Err("native buffer length mismatch".into());
+        }
+        buffer.copy_from_slice(self.canvas.pixels());
+        buffer
+            .present()
+            .map_err(|e| format!("native present: {e}"))?;
+        Ok((stats.commands, if hash { self.canvas.digest() } else { 0 }))
+    }
+    fn status_error(&mut self, e: ShellError) {
+        if e != ShellError::UnknownAddress {
+            self.shell.status = format!("Local navigation/layout failed: {e}")
+        }
+    }
+    fn key(&mut self, key: &Key, text: Option<&str>) {
+        let shortcut = self.modifiers.control_key() || self.modifiers.super_key();
+        if shortcut && matches!(key,Key::Character(s) if s.eq_ignore_ascii_case("l")) {
+            self.shell.address.focus(true);
+            return;
+        }
+        if shortcut && matches!(key,Key::Character(s) if s.eq_ignore_ascii_case("r")) {
+            if let Err(e) = self.shell.reload() {
+                self.status_error(e)
+            }
+            return;
+        }
+        if self.modifiers.alt_key() {
+            match key {
+                Key::Named(NamedKey::ArrowLeft) => {
+                    if let Err(e) = self.shell.back() {
+                        self.status_error(e)
+                    }
+                    return;
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    if let Err(e) = self.shell.forward() {
+                        self.status_error(e)
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.shell.address.focused {
+            match key {
+                Key::Named(NamedKey::Enter) => {
+                    if let Err(e) = self.shell.submit_address() {
+                        self.status_error(e)
+                    }
+                }
+                Key::Named(NamedKey::Escape) => self.shell.escape_address(),
+                Key::Named(NamedKey::Backspace) => self.shell.address.backspace(),
+                Key::Named(NamedKey::Delete) => self.shell.address.delete(),
+                Key::Named(NamedKey::ArrowLeft) => self.shell.address.left(),
+                Key::Named(NamedKey::ArrowRight) => self.shell.address.right(),
+                Key::Named(NamedKey::Home) => self.shell.address.home(),
+                Key::Named(NamedKey::End) => self.shell.address.end(),
+                Key::Character(s) if shortcut && s.eq_ignore_ascii_case("a") => {
+                    self.shell.address.focus(true)
+                }
+                _ => {
+                    if !shortcut
+                        && !self.modifiers.alt_key()
+                        && let Some(s) = text
+                    {
+                        self.shell.address.insert(s)
+                    }
+                }
+            }
+            return;
+        }
+        let h = self.shell.geometry().viewport.height as i32;
+        match key {
+            Key::Named(NamedKey::ArrowUp) => self.shell.scroll_by(0, -40),
+            Key::Named(NamedKey::ArrowDown) => self.shell.scroll_by(0, 40),
+            Key::Named(NamedKey::ArrowLeft) => self.shell.scroll_by(-40, 0),
+            Key::Named(NamedKey::ArrowRight) => self.shell.scroll_by(40, 0),
+            Key::Named(NamedKey::PageUp) => self.shell.scroll_by(0, -h.saturating_sub(40)),
+            Key::Named(NamedKey::PageDown) => self.shell.scroll_by(0, h.saturating_sub(40)),
+            Key::Named(NamedKey::Home) => self.shell.scroll_by(0, i32::MIN),
+            Key::Named(NamedKey::End) => self.shell.scroll_by(0, i32::MAX),
+            Key::Named(NamedKey::F5) => {
+                if let Err(e) = self.shell.reload() {
+                    self.status_error(e)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+struct App {
+    native: Option<NativeWindow>,
+    error: Option<String>,
+    smoke: bool,
+    frames: u32,
+    started: Instant,
+    smoke_scroll: u32,
+}
+impl App {
+    fn new(smoke: bool) -> Self {
+        Self {
+            native: None,
+            error: None,
+            smoke,
+            frames: 0,
+            started: Instant::now(),
+            smoke_scroll: 0,
+        }
+    }
+    fn fail(&mut self, event_loop: &ActiveEventLoop, e: String) {
+        self.error = Some(e);
+        event_loop.exit()
+    }
+}
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.native.is_none() {
+            match NativeWindow::create(event_loop) {
+                Ok(n) => self.native = Some(n),
+                Err(e) => self.fail(event_loop, e),
+            }
+        }
+    }
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(n) = self.native.as_mut() else {
+            return;
+        };
+        if n.window.id() != id {
+            return;
+        }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => {
+                if let Err(e) = n.resize(size) {
+                    self.fail(event_loop, e)
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let size = n.window.inner_size();
+                if let Err(e) = n.resize(size) {
+                    self.fail(event_loop, e)
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                n.cursor = (position.x.floor() as i32, position.y.floor() as i32)
+            }
+            WindowEvent::ModifiersChanged(mods) => n.modifiers = mods.state(),
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if let Err(e) = n.shell.click(n.cursor.0, n.cursor.1) {
+                    n.status_error(e)
+                }
+                n.window.request_redraw()
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        ((-x * 48.).round() as i32, (-y * 48.).round() as i32)
+                    }
+                    MouseScrollDelta::PixelDelta(p) => (
+                        n.shell.geometry().dpi.css(-p.x.round() as i32),
+                        n.shell.geometry().dpi.css(-p.y.round() as i32),
+                    ),
+                };
+                n.shell.scroll_by(dx, dy);
+                n.window.request_redraw()
+            }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                n.key(&event.logical_key, event.text.as_deref());
+                n.window.request_redraw()
+            }
+            WindowEvent::RedrawRequested => {
+                let inner = n.window.inner_size();
+                if inner.width == 0 || inner.height == 0 {
+                    return;
+                }
+                if inner.width != n.canvas.size().width || inner.height != n.canvas.size().height {
+                    if let Err(e) = n.resize(inner) {
+                        self.fail(event_loop, e)
+                    }
+                    return;
+                }
+                let (commands, digest) = match n.draw(self.smoke) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.fail(event_loop, e);
+                        return;
+                    }
+                };
+                if self.smoke {
+                    self.frames += 1;
+                    let geom = n.shell.geometry();
+                    println!(
+                        "native-present frame={} page={} scroll={} visible_commands={} framebuffer={digest:016x} width={} height={} css_width={} css_height={} scale={:.3}",
+                        self.frames,
+                        n.shell.page_id().address(),
+                        n.shell.scroll().y,
+                        commands,
+                        geom.size.width,
+                        geom.size.height,
+                        geom.viewport.width,
+                        geom.viewport.height,
+                        geom.dpi.scale()
+                    );
+                    let next = match self.frames {
+                        1 => n.shell.navigate(PageId::Guide).map(|_| {
+                            n.shell.scroll_by(0, 320);
+                            self.smoke_scroll = n.shell.scroll().y;
+                        }),
+                        2 => n.shell.back().map(|_| ()),
+                        3 => n.shell.forward().map(|_| ()),
+                        _ => {
+                            if n.shell.page_id() != PageId::Guide
+                                || self.smoke_scroll == 0
+                                || n.shell.scroll().y != self.smoke_scroll
+                                || commands == 0
+                            {
+                                self.fail(
+                                    event_loop,
+                                    "native history/scroll smoke did not restore actual state"
+                                        .into(),
+                                );
+                                return;
+                            }
+                            println!(
+                                "native-smoke passed: 4 real window presents, local navigation and scroll restoration"
+                            );
+                            event_loop.exit();
+                            return;
+                        }
+                    };
+                    if let Err(e) = next {
+                        self.fail(event_loop, format!("native navigation smoke: {e}"));
+                        return;
+                    }
+                    n.window.request_redraw();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.smoke {
+            if self.started.elapsed() > Duration::from_secs(30) {
+                self.fail(
+                    event_loop,
+                    "native smoke timed out before actual presentation".into(),
+                );
+                return;
+            }
+            if let Some(n) = &self.native {
+                n.window.request_redraw()
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(32),
+            ));
+        }
+    }
+}
+fn run_native(smoke: bool) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("native event loop: {e}"))?;
+    event_loop.set_control_flow(if smoke {
+        ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(32))
+    } else {
+        ControlFlow::Wait
+    });
+    let mut app = App::new(smoke);
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("native event loop: {e}"))?;
+    if let Some(e) = app.error {
+        return Err(e);
+    }
+    if smoke && app.frames < 4 {
+        return Err("native smoke closed before four real presents".into());
+    }
+    Ok(())
+}
+fn run() -> Result<(), String> {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    match args.as_slice() {
+        [] => run_native(false),
+        [x] if x == "--version" => {
+            println!("{}", version());
+            Ok(())
+        }
+        [x] if x == "--smoke" => run_native(true),
+        [x, path] if x == "--render-ppm" => headless(Path::new(path)),
+        [x] if x == "--help" => {
+            println!(
+                "Space Browser developer preview (approved bundled local documents only)\n  space-browser [--version | --smoke | --render-ppm PATH]\n  Ctrl+L address, Alt+Left/Right history, mouse wheel and PageUp/PageDown scroll.\n  Addresses: local:home, local:layout, local:guide. No external browsing or logins."
+            );
+            Ok(())
+        }
+        _ => Err("invalid options; use --help".into()),
+    }
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("space-browser: {e}");
+        std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    #[test]
+    fn exact_source_version_contract() {
+        assert_eq!(version_for(None), "space-browser 0.1.0 (local)");
+        assert_eq!(
+            version_for(Some("0123456789abcdef0123456789abcdef01234567")),
+            "space-browser 0.1.0 (0123456789ab)"
+        );
+        assert_eq!(version_for(Some("bad")), "space-browser 0.1.0 (local)");
+    }
+}
