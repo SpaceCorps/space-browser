@@ -203,18 +203,14 @@ fn declared_id(key: &str) -> Result<ExtensionId, Error> {
     }
     Ok(extension_id(&b))
 }
+#[cfg(windows)]
 fn is_link(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes() & 0x400 != 0 {
-            return true;
-        }
-    }
-    false
+    use std::os::windows::fs::MetadataExt;
+    meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0
+}
+#[cfg(not(windows))]
+fn is_link(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 fn real_metadata(path: &Path) -> Result<Metadata, Error> {
     let m = fs::symlink_metadata(path).map_err(|_| Error::Io)?;
