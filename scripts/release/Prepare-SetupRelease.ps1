@@ -10,6 +10,7 @@
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $recipe=(Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+if((git -C $recipe remote get-url origin).Trim() -cne 'https://github.com/SpaceCorps/space-browser.git' -or (git -C $ReleaseSourceDirectory remote get-url origin).Trim() -cne 'https://github.com/SpaceCorps/space-browser.git'){throw 'Exact official repository required.'}
 if($RecipeCommit -cnotmatch '^[0-9a-f]{40}$' -or (git -C $recipe rev-parse HEAD).Trim() -cne $RecipeCommit -or @(git -C $recipe status --porcelain --untracked-files=no).Count){throw 'Exact reviewed clean recipe commit required.'}
 if((git -C $ReleaseSourceDirectory rev-parse HEAD).Trim() -cne $Commit -or (git -C $ReleaseSourceDirectory rev-parse "$Tag^{commit}").Trim() -cne $Commit -or @(git -C $ReleaseSourceDirectory status --porcelain --untracked-files=no).Count){throw 'Exact reviewed clean tagged source required.'}
 if(Test-Path -LiteralPath $WorkDirectory){throw 'Fresh isolated build directory required.'}
@@ -43,18 +44,15 @@ try {
  } else {
    if(-not $UnsignedUninstaller -or -not $SignedUninstaller -or $UnsignedUninstallerSha256 -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $UnsignedUninstaller -Algorithm SHA256).Hash.ToLowerInvariant() -cne $UnsignedUninstallerSha256){throw 'Exact preapproved unsigned uninstaller digest required.'}
    Assert-ExePublisher $SignedUninstaller $signTool $Publisher
-   $env:SB_SOURCE=$ReleaseSourceDirectory;$env:SB_UNSIGNED_UNINSTALLER=$UnsignedUninstaller;$env:SB_SIGNED_UNINSTALLER=$SignedUninstaller
-   @"
-import sys,os,pathlib
-sys.path.insert(0,str(pathlib.Path(os.environ['SB_SOURCE'])/'scripts/release'))
-import release_support as s
-u=pathlib.Path(os.environ['SB_UNSIGNED_UNINSTALLER']).read_bytes()
-v=pathlib.Path(os.environ['SB_SIGNED_UNINSTALLER']).read_bytes()
-assert len(u)<2*1024*1024 and len(v)<2*1024*1024
-assert s.payload_digest(u,len(u),False)==s.payload_digest(v,len(u),True),'Signed uninstaller changed canonical PE bytes'
-"@ | python -B -
+   # Re-export from the same exact recipe, compiler and verified browser payload;
+   # compare against the independently approved original unsigned SHA before import.
+   & $makensis /V3 ("/DVERSION="+$Tag.Substring(1)) /DEXPORT_UNINSTALLER setup.nsi
+   if($LASTEXITCODE -ne 0){throw 'Exact uninstaller export reproduction failed.'}
+   $reproduced=Join-Path $work 'uninstall.exe'
+   if((Get-FileHash -LiteralPath $reproduced -Algorithm SHA256).Hash.ToLowerInvariant() -cne $UnsignedUninstallerSha256){throw 'Approved uninstaller does not reproduce from this exact recipe.'}
+   & python $support verify-nsis-signed --unsigned $UnsignedUninstaller --signed $SignedUninstaller --sha $UnsignedUninstallerSha256
    if($LASTEXITCODE -ne 0){throw 'Signed uninstaller continuity refused.'}
-   Copy-Item -LiteralPath $SignedUninstaller -Destination (Join-Path $work 'uninstall.exe')
+   Copy-Item -LiteralPath $SignedUninstaller -Destination (Join-Path $work 'uninstall.exe') -Force
    & $makensis /V3 ("/DVERSION="+$Tag.Substring(1)) /DIMPORT_SIGNED_UNINSTALLER setup.nsi
    if($LASTEXITCODE -ne 0){throw 'NSIS final setup assembly failed.'}
    $candidate=Join-Path $work 'setup-unsigned.exe'
