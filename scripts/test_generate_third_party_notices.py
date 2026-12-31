@@ -29,6 +29,25 @@ class Notices(unittest.TestCase):
             self.assertEqual([x.relative_name for x in n],["LICENSE-MIT","NOTICE","quickjs/LICENSE"])
             self.assertEqual(n[0].digest,sha(b"Exact copyright A\r\nLicense\r\n"));self.assertEqual(n[0].content,"Exact copyright A\nLicense\n")
 
+    def test_aws_lc_nested_vendor_license_included(self):
+        with tempfile.TemporaryDirectory() as d:
+            r=Path(d);(r / 'aws-lc' / 'third_party' / 'fiat').mkdir(parents=True)
+            (r/'LICENSE').write_text('Crate terms',encoding='utf-8')
+            (r/'aws-lc'/'LICENSE').write_text('Upstream terms',encoding='utf-8')
+            (r/'aws-lc'/'third_party'/'fiat'/'LICENSE').write_text('Fiat terms',encoding='utf-8')
+            p=package('a','aws-lc-sys',r)
+            self.assertEqual({x.relative_name for x in collect_package_notices(p)},{'LICENSE','aws-lc/LICENSE','aws-lc/third_party/fiat/LICENSE'})
+            (r/'aws-lc'/'third_party'/'fiat'/'LICENSE').unlink()
+            with self.assertRaises(NoticeError):collect_package_notices(p)
+
+    def test_nested_polyfill_and_crypto_notices_preserved(self):
+        with tempfile.TemporaryDirectory() as d:
+            r=Path(d);(r/'src'/'spin').mkdir(parents=True);(r/'LICENSE').write_text('Crate terms',encoding='utf-8');(r/'src'/'spin'/'LICENSE').write_text('Spin copyright',encoding='utf-8')
+            p=package('a','tracing-core',r)
+            self.assertEqual({x.relative_name for x in collect_package_notices(p)},{'LICENSE','src/spin/LICENSE'})
+            (r/'src'/'spin'/'LICENSE').unlink()
+            with self.assertRaises(NoticeError):collect_package_notices(p)
+
     def test_missing_and_outside_notice_refused(self):
         with tempfile.TemporaryDirectory() as d:
             r=Path(d);crate=r/"crate";crate.mkdir();p=package("a","fixture",crate)

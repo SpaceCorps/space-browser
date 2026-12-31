@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -119,7 +120,16 @@ def collect_package_notices(package: dict) -> list[Text]:
     require(bool(package.get("license") or package.get("license_file")), f"license declaration missing: {label}")
     root = Path(package["manifest_path"]).resolve().parent
     require(root.is_dir(), f"crate source not available: {label}")
-    candidates = {p for p in root.iterdir() if is_notice_file(p)}
+    candidates = set()
+    # Cargo crates can contain separately licensed vendored source, generated code or polyfills.
+    # Walk filenames only, never follow directory symlinks, and read only actual notice files.
+    for directory, subdirs, names in os.walk(root, followlinks=False):
+        subdirs[:] = [n for n in subdirs if not (Path(directory) / n).is_symlink()]
+        for name in names:
+            path = Path(directory) / name
+            if is_notice_file(path) or Path(directory).name.upper() == "LICENSES":
+                candidates.add(path)
+    require(len(candidates)<=256,f"unexpectedly large crate notice inventory: {label}")
     if package.get("license_file"):
         # Avoid following a manifest or symlink outside the package source. No private file reads.
         candidates.add(root / package["license_file"])
@@ -129,6 +139,20 @@ def collect_package_notices(package: dict) -> list[Text]:
         candidates.update(p for p in license_dir.iterdir() if p.is_file())
     if package["name"] == "rquickjs-sys":
         candidates.add(root / "quickjs" / "LICENSE")
+    if package["name"] == "aws-lc-sys":
+        # AWS-LC native backend contains its own upstream license, plus fiat generated crypto
+        # source under a separate license. Preserve every nested notice of the actual vendor
+        # tree, including these known files; missing/moved expected files need review.
+        vendor = root / "aws-lc"
+        require(vendor.is_dir() and not vendor.is_symlink(), f"AWS-LC vendor tree missing: {label}")
+        candidates.add(vendor / "LICENSE")
+        candidates.add(vendor / "third_party" / "fiat" / "LICENSE")
+    if package["name"] == "ring":
+        candidates.update({root / "src" / "polyfill" / "once_cell" / "LICENSE-APACHE",
+                           root / "src" / "polyfill" / "once_cell" / "LICENSE-MIT",
+                           root / "third_party" / "fiat" / "LICENSE"})
+    if package["name"] == "tracing-core":
+        candidates.add(root / "src" / "spin" / "LICENSE")
     result = []
     for path in sorted(candidates):
         resolved = path.resolve()
@@ -161,13 +185,16 @@ def toolchain_notice() -> tuple[str, bytes]:
 
 
 def render(metadata: dict, target: str, features: list[str], no_default: bool,
-           whatwg: list[Text], compiler: str, stdlib: bytes) -> str:
+           whatwg: list[Text], compiler: str, stdlib: bytes, repository_root: Path | None = None) -> str:
     packages = {p["id"]: p for p in metadata["packages"]}
     scopes = dependency_scopes(metadata)
     root_package = packages[metadata["resolve"]["root"]]
     root_label = package_label(root_package)
-    lock = Path(metadata["workspace_root"]) / "Cargo.lock"
-    require(lock.is_file(), "resolved workspace lockfile missing")
+    workspace = Path(metadata["workspace_root"]).resolve()
+    repo = repository_root.resolve() if repository_root else workspace
+    require(workspace.is_relative_to(repo), "resolved workspace outside reviewed repository")
+    lock = workspace / "Cargo.lock"
+    require(lock.is_file() and lock.resolve().is_relative_to(repo), "resolved workspace lockfile missing/unsafe")
     # Known first-party path packages only; do not silently treat an unlicensed local dependency
     # as a SpaceCorps work or assign a first-party license.
     local = []
@@ -178,7 +205,7 @@ def render(metadata: dict, target: str, features: list[str], no_default: bool,
         package = packages[pid]
         label = package_label(package)
         if package.get("source") is None:
-            require(package["name"] == "space-browser" or package["name"].startswith("space-browser-"), f"unclassified local dependency: {label}")
+            require((package["name"] == "space-browser" or package["name"].startswith("space-browser-")) and Path(package["manifest_path"]).resolve().is_relative_to(repo), f"unclassified local/external path dependency: {label}")
             local.append(label)
             continue
         notices = collect_package_notices(package)
@@ -199,7 +226,7 @@ def render(metadata: dict, target: str, features: list[str], no_default: bool,
     rows = ["# Third-party notices", "", "Generated from locked package source notices for the indicated application/target. This document applies to third-party material only. It does not declare or grant a license for Space Browser's first-party source code.",
             "", f"- Application: `{root_label}`", f"- Cargo target: `{target}`", f"- Resolved features: {options}", f"- Workspace Cargo.lock canonical LF SHA-256: `{sha(lock.read_bytes().replace(bytes([13,10]), bytes([10])))}`", f"- Rust toolchain: `{compiler}`", f"- Rust standard-library notices: `{TOOLCHAIN_COPYRIGHT}` (SHA-256 `{sha(stdlib)}`), the unchanged library copyright report from this compiler's installed distribution. This companion is generated into the binary staging directory rather than tracked in this source repository; ship it alongside this notice.",
             f"- Target-reachable third-party crate packages: {len(third_party)} ({sum(s=='runtime' for _,s,*_ in third_party)} normal/runtime graph; {sum(s=='build/proc-macro' for _,s,*_ in third_party)} build/proc-macro only, conservatively included; dev-only and off-target graph excluded).",
-            "- First-party path packages (not licensed by this document): " + ", ".join(sorted(local)) + ".", "", "The declared licenses below are Cargo package facts, not a new license choice. All available distribution notices in the crate root and explicit vendored engine notice are reproduced; identical source files are grouped by SHA-256 without dropping package attribution. The graph is the enabled Cargo target dependency graph, not a claim that every source file is linked into a particular binary. Review additional native assets, fonts, OS redistributables or other bundled binaries separately.", "", "## WHATWG HTML named character reference data", ""]
+            "- First-party path packages (not licensed by this document): " + ", ".join(sorted(local)) + ".", "", "The declared licenses below are Cargo package facts, not a new license choice. All actual root and nested package license/notice files, including explicit known native backend and polyfill notices, are reproduced; identical source files are grouped by SHA-256 without dropping package attribution. The graph is the enabled Cargo target dependency graph, not a claim that every source file is linked into a particular binary. Review additional native assets, fonts, OS redistributables or other bundled binaries separately.", "", "## WHATWG HTML named character reference data", ""]
     for t in whatwg:
         rows.append(f"- `{t.relative_name}`: [{identifiers[t.digest]}](#{identifiers[t.digest].lower()})")
     rows.extend(["", "## Cargo packages", "", "| Package | Scope | Declared license | Exact notice file(s) |", "|---|---|---|---|"])
@@ -240,7 +267,8 @@ def main() -> int:
         require(all(re.fullmatch(r"[A-Za-z0-9_./+,\-]+", s) for s in args.features), "invalid feature selector")
         metadata = cargo_metadata(args.manifest_path, args.target, args.features, args.no_default_features)
         compiler, stdlib = toolchain_notice()
-        result = render(metadata, args.target, args.features, args.no_default_features, whatwg_notices(), compiler, stdlib).encode("utf-8")
+        repo = Path(run(["git", "-C", str(args.manifest_path.resolve().parent), "rev-parse", "--show-toplevel"], "application repository root unavailable").decode("utf-8").strip())
+        result = render(metadata, args.target, args.features, args.no_default_features, whatwg_notices(), compiler, stdlib, repo).encode("utf-8")
         companion = args.output.with_name(TOOLCHAIN_COPYRIGHT)
         if args.check:
             require(args.output.is_file() and args.output.read_bytes() == result, "reviewed notice out of date for exact lock, features, target, toolchain or crate notices")

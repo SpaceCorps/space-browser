@@ -11,40 +11,40 @@ Generated from locked package source notices for the indicated application/targe
 - Target-reachable third-party crate packages: 23 (22 normal/runtime graph; 1 build/proc-macro only, conservatively included; dev-only and off-target graph excluded).
 - First-party path packages (not licensed by this document): space-browser 0.1.0, space-browser-native-shell 0.1.0.
 
-The declared licenses below are Cargo package facts, not a new license choice. All available distribution notices in the crate root and explicit vendored engine notice are reproduced; identical source files are grouped by SHA-256 without dropping package attribution. The graph is the enabled Cargo target dependency graph, not a claim that every source file is linked into a particular binary. Review additional native assets, fonts, OS redistributables or other bundled binaries separately.
+The declared licenses below are Cargo package facts, not a new license choice. All actual root and nested package license/notice files, including explicit known native backend and polyfill notices, are reproduced; identical source files are grouped by SHA-256 without dropping package attribution. The graph is the enabled Cargo target dependency graph, not a claim that every source file is linked into a particular binary. Review additional native assets, fonts, OS redistributables or other bundled binaries separately.
 
 ## WHATWG HTML named character reference data
 
-- `data/NOTICE.md`: [N020](#n020)
+- `data/NOTICE.md`: [N021](#n021)
 - `data/BSD-3-Clause.txt`: [N003](#n003)
 
 ## Cargo packages
 
 | Package | Scope | Declared license | Exact notice file(s) |
 |---|---|---|---|
-| ab_glyph 0.2.33 | runtime | Apache-2.0 | `LICENSE` [N017](#n017) |
-| ab_glyph_rasterizer 0.1.10 | runtime | Apache-2.0 | `LICENSE` [N017](#n017) |
-| bitflags 2.13.4 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N016](#n016)<br>`LICENSE-MIT` [N009](#n009) |
+| ab_glyph 0.2.33 | runtime | Apache-2.0 | `LICENSE` [N018](#n018) |
+| ab_glyph_rasterizer 0.1.10 | runtime | Apache-2.0 | `LICENSE` [N018](#n018) |
+| bitflags 2.13.4 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N017](#n017)<br>`LICENSE-MIT` [N010](#n010) |
 | cfg_aliases 0.2.2 | build/proc-macro | MIT | `LICENSE` [N007](#n007) |
-| cursor-icon 1.2.0 | runtime | MIT OR Apache-2.0 OR Zlib | `LICENSE-APACHE` [N019](#n019)<br>`LICENSE-MIT` [N021](#n021)<br>`LICENSE-ZLIB` [N001](#n001) |
-| dpi 0.1.2 | runtime | Apache-2.0 AND MIT | `LICENSE` [N010](#n010)<br>`LICENSE-LIBM-MIT` [N014](#n014) |
-| owned_ttf_parser 0.25.3 | runtime | Apache-2.0 | `LICENSE` [N017](#n017) |
+| cursor-icon 1.2.0 | runtime | MIT OR Apache-2.0 OR Zlib | `LICENSE-APACHE` [N020](#n020)<br>`LICENSE-MIT` [N022](#n022)<br>`LICENSE-ZLIB` [N001](#n001) |
+| dpi 0.1.2 | runtime | Apache-2.0 AND MIT | `LICENSE` [N011](#n011)<br>`LICENSE-LIBM-MIT` [N015](#n015) |
+| owned_ttf_parser 0.25.3 | runtime | Apache-2.0 | `LICENSE` [N018](#n018) |
 | pin-project-lite 0.2.19 | runtime | Apache-2.0 OR MIT | `LICENSE-APACHE` [N004](#n004)<br>`LICENSE-MIT` [N006](#n006) |
-| raw-window-handle 0.6.2 | runtime | MIT OR Apache-2.0 OR Zlib | `LICENSE-APACHE.md` [N004](#n004)<br>`LICENSE-MIT.md` [N013](#n013)<br>`LICENSE-ZLIB.md` [N018](#n018) |
-| serde 1.0.230 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N008](#n008)<br>`LICENSE-MIT` [N006](#n006) |
-| serde_core 1.0.230 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N008](#n008)<br>`LICENSE-MIT` [N006](#n006) |
-| smol_str 0.2.2 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N016](#n016)<br>`LICENSE-MIT` [N006](#n006) |
-| softbuffer 0.4.8 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N015](#n015)<br>`LICENSE-MIT` [N002](#n002) |
-| tracing 0.1.45 | runtime | MIT | `LICENSE` [N012](#n012) |
-| tracing-core 0.1.37 | runtime | MIT | `LICENSE` [N012](#n012) |
-| ttf-parser 0.25.1 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N016](#n016)<br>`LICENSE-MIT` [N024](#n024) |
-| unicode-segmentation 1.14.0 | runtime | MIT OR Apache-2.0 | `COPYRIGHT` [N005](#n005)<br>`LICENSE-APACHE` [N016](#n016)<br>`LICENSE-MIT` [N011](#n011) |
-| windows-link 0.2.1 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N022](#n022)<br>`license-mit` [N023](#n023) |
-| windows-sys 0.52.0 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N022](#n022)<br>`license-mit` [N023](#n023) |
-| windows-sys 0.61.2 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N022](#n022)<br>`license-mit` [N023](#n023) |
-| windows-targets 0.52.6 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N022](#n022)<br>`license-mit` [N023](#n023) |
-| windows_x86_64_msvc 0.52.6 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N022](#n022)<br>`license-mit` [N023](#n023) |
-| winit 0.30.13 | runtime | Apache-2.0 | `LICENSE` [N010](#n010) |
+| raw-window-handle 0.6.2 | runtime | MIT OR Apache-2.0 OR Zlib | `LICENSE-APACHE.md` [N004](#n004)<br>`LICENSE-MIT.md` [N014](#n014)<br>`LICENSE-ZLIB.md` [N019](#n019) |
+| serde 1.0.230 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N009](#n009)<br>`LICENSE-MIT` [N006](#n006) |
+| serde_core 1.0.230 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N009](#n009)<br>`LICENSE-MIT` [N006](#n006) |
+| smol_str 0.2.2 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N017](#n017)<br>`LICENSE-MIT` [N006](#n006) |
+| softbuffer 0.4.8 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N016](#n016)<br>`LICENSE-MIT` [N002](#n002) |
+| tracing 0.1.45 | runtime | MIT | `LICENSE` [N013](#n013) |
+| tracing-core 0.1.37 | runtime | MIT | `LICENSE` [N013](#n013)<br>`src/spin/LICENSE` [N008](#n008) |
+| ttf-parser 0.25.1 | runtime | MIT OR Apache-2.0 | `LICENSE-APACHE` [N017](#n017)<br>`LICENSE-MIT` [N025](#n025) |
+| unicode-segmentation 1.14.0 | runtime | MIT OR Apache-2.0 | `COPYRIGHT` [N005](#n005)<br>`LICENSE-APACHE` [N017](#n017)<br>`LICENSE-MIT` [N012](#n012) |
+| windows-link 0.2.1 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N023](#n023)<br>`license-mit` [N024](#n024) |
+| windows-sys 0.52.0 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N023](#n023)<br>`license-mit` [N024](#n024) |
+| windows-sys 0.61.2 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N023](#n023)<br>`license-mit` [N024](#n024) |
+| windows-targets 0.52.6 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N023](#n023)<br>`license-mit` [N024](#n024) |
+| windows_x86_64_msvc 0.52.6 | runtime | MIT OR Apache-2.0 | `license-apache-2.0` [N023](#n023)<br>`license-mit` [N024](#n024) |
+| winit 0.30.13 | runtime | Apache-2.0 | `LICENSE` [N011](#n011) |
 
 ## Exact notice texts
 
@@ -400,6 +400,37 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ### N008
 
+Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79`
+
+Applies to:
+- `tracing-core 0.1.37 / src/spin/LICENSE`
+
+~~~~text
+The MIT License (MIT)
+
+Copyright (c) 2014 Mathijs van de Nes
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+~~~~
+
+### N009
+
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a`
 
 Applies to:
@@ -585,7 +616,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 END OF TERMS AND CONDITIONS
 ~~~~
 
-### N009
+### N010
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb`
 
@@ -620,7 +651,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ~~~~
 
-### N010
+### N011
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a`
 
@@ -832,7 +863,7 @@ Apache License
    limitations under the License.
 ~~~~
 
-### N011
+### N012
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `7b63ecd5f1902af1b63729947373683c32745c16a10e8e6292e2e2dcd7e90ae0`
 
@@ -867,7 +898,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ~~~~
 
-### N012
+### N013
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1`
 
@@ -903,7 +934,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ~~~~
 
-### N013
+### N014
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `9c5a80639a57c1c945570e7ebbca0706305849ce3c098021325cca9db2f7acc4`
 
@@ -934,7 +965,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ~~~~
 
-### N014
+### N015
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997`
 
@@ -995,7 +1026,7 @@ have been licensed under extremely permissive terms.
 ------------------------------------------------------------------------------
 ~~~~
 
-### N015
+### N016
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `a4445427440043e8ce6fadf7a43fb906cb0d7f6c573a560a9f142cf9f9bf8ff4`
 
@@ -1206,7 +1237,7 @@ Apache License
    limitations under the License.
 ~~~~
 
-### N016
+### N017
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2`
 
@@ -1420,7 +1451,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ~~~~
 
-### N017
+### N018
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9`
 
@@ -1608,7 +1639,7 @@ Applies to:
    END OF TERMS AND CONDITIONS
 ~~~~
 
-### N018
+### N019
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `ae895c8576e682f310fb70d93d9f99b1dd82872094c54a8f6cdfe2ca5c2d6ecb`
 
@@ -1629,7 +1660,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 3. This notice may not be removed or altered from any source distribution.
 ~~~~
 
-### N019
+### N020
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `b59affd015e517ed998dd735757f9a3693643cd389609947ed54074234a10784`
 
@@ -1841,7 +1872,7 @@ Applies to:
    limitations under the License.
 ~~~~
 
-### N020
+### N021
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `befedb03cd229b24d7662aec27a8c5f60950bfd14985c86b40e8eaebe0479536`
 
@@ -1858,7 +1889,7 @@ Copyright © WHATWG (Apple, Google, Mozilla, Microsoft). The published Standard 
 Regenerate offline with `python scripts/generate_entities.py`; the generated table records the source hash. The parser itself has no runtime dependency on Python, the JSON file or network.
 ~~~~
 
-### N021
+### N022
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `c138726a726ac37bae09d0f8a48e74e8e3aa8a8952fcd10fae0fb224cc1c05f1`
 
@@ -1887,7 +1918,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ~~~~
 
-### N022
+### N023
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b`
 
@@ -2102,7 +2133,7 @@ Applies to:
    limitations under the License.
 ~~~~
 
-### N023
+### N024
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383`
 
@@ -2137,7 +2168,7 @@ Applies to:
     SOFTWARE
 ~~~~
 
-### N024
+### N025
 
 Source digest SHA-256 (crate raw bytes; repository notice text canonical LF): `f3c9fe731c701ed77fd5fbaac573872af04dc5869385eb9bd5e3c73c42713814`
 
