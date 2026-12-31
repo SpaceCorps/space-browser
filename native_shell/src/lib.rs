@@ -3,6 +3,7 @@
 pub mod chrome;
 pub mod paint;
 pub mod remote_links;
+pub mod static_assets;
 pub mod static_page;
 pub use chrome::{BrowserShell, ChromeTarget, CursorHint, MAX_TABS};
 use remote_links::{LinkError, RemoteLink};
@@ -14,7 +15,7 @@ use space_browser::{
 use space_browser_network::LinkTarget;
 use space_browser_text_shaping::raster_face::RasterFace;
 use static_page::{RemoteSnapshot, Source};
-use std::rc::Rc;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 pub const TAB_STRIP_HEIGHT: u32 = 24;
 pub const CHROME_HEIGHT: u32 = 56;
 pub const STATUS_HEIGHT: u32 = 18;
@@ -227,12 +228,43 @@ struct Page {
     style: css::StyleTable,
     display: DisplayList,
     title: String,
+    images: BTreeMap<NodeId, Arc<space_browser_raster::Image>>,
+    css_applied: usize,
 }
 impl Page {
-    fn load(source: &Source, view: Viewport, font: Option<&RasterFace>) -> Result<Self, Error> {
+    fn load(
+        source: &Source,
+        view: Viewport,
+        font: Option<&RasterFace>,
+        cache: &RefCell<css::AuthorSheetCache>,
+    ) -> Result<Self, Error> {
         let document = html::parse(source.html(), source.html_limits(), ScanMode::Auto)
             .map_err(|_| Error::Html)?;
-        let style = css::compute(&document, &[], source.css_limits()).map_err(|_| Error::Css)?;
+        let linked = source
+            .assets()
+            .map(|a| a.linked(&document))
+            .unwrap_or_default();
+        let scope = source.cache_scope();
+        let compute = |sheets: &[css::LinkedStylesheet<'_>]| match &scope {
+            Some(scope) => cache.borrow_mut().compute_linked(
+                scope,
+                &document,
+                sheets,
+                &[],
+                source.css_limits(),
+                None,
+            ),
+            None => css::compute_linked(&document, sheets, source.css_limits()),
+        };
+        let (style, css_applied) = match compute(&linked) {
+            Ok(style) => (style, linked.len()),
+            Err(_) if !linked.is_empty() => (compute(&[]).map_err(|_| Error::Css)?, 0),
+            Err(_) => return Err(Error::Css),
+        };
+        let images = source
+            .assets()
+            .map(|a| a.decode(&document))
+            .unwrap_or_default();
         let display = page_layout(&document, &style, view, source.layout_limits(), font)?;
         let title = document
             .first_element("title")
@@ -248,6 +280,8 @@ impl Page {
             style,
             display,
             title,
+            images,
+            css_applied,
         })
     }
 }
@@ -352,6 +386,7 @@ pub struct PaintHit {
 }
 pub struct Shell {
     page_font: Option<Rc<RasterFace>>,
+    css_cache: Rc<RefCell<css::AuthorSheetCache>>,
     geometry: Geometry,
     source: Source,
     page: Page,
@@ -372,11 +407,25 @@ impl Shell {
         dpi: Dpi,
         page_font: Option<Rc<RasterFace>>,
     ) -> Result<Self, Error> {
+        Self::new_with_font_and_cache(
+            size,
+            dpi,
+            page_font,
+            Rc::new(RefCell::new(css::AuthorSheetCache::default())),
+        )
+    }
+    pub(crate) fn new_with_font_and_cache(
+        size: SurfaceSize,
+        dpi: Dpi,
+        page_font: Option<Rc<RasterFace>>,
+        css_cache: Rc<RefCell<css::AuthorSheetCache>>,
+    ) -> Result<Self, Error> {
         let geometry = Geometry::new(size, dpi)?;
         let source = Source::Local(PageId::Home);
-        let page = Page::load(&source, geometry.viewport, page_font.as_deref())?;
+        let page = Page::load(&source, geometry.viewport, page_font.as_deref(), &css_cache)?;
         Ok(Self {
             page_font,
+            css_cache,
             geometry,
             source: source.clone(),
             page,
@@ -391,6 +440,21 @@ impl Shell {
             status: "Developer preview / local document / no scripts".into(),
             selected_hit: None,
         })
+    }
+    pub(crate) fn shared_css_cache(&self) -> Rc<RefCell<css::AuthorSheetCache>> {
+        self.css_cache.clone()
+    }
+    pub fn css_cache_stats(&self) -> css::CacheStats {
+        self.css_cache.borrow().stats()
+    }
+    pub fn image(&self, node: NodeId) -> Option<&space_browser_raster::Image> {
+        self.page.images.get(&node).map(|p| p.as_ref())
+    }
+    pub fn applied_stylesheets(&self) -> usize {
+        self.page.css_applied
+    }
+    pub fn decoded_image_nodes(&self) -> usize {
+        self.page.images.len()
     }
     pub fn page_font(&self) -> Option<&Rc<RasterFace>> {
         self.page_font.as_ref()
@@ -424,7 +488,16 @@ impl Shell {
             .sum()
     }
     fn loaded_status(&self) -> String {
-        self.source.status()
+        if self.is_remote() {
+            format!(
+                "{} / {} CSS, {} images applied",
+                self.source.status(),
+                self.page.css_applied,
+                self.page.images.len()
+            )
+        } else {
+            self.source.status()
+        }
     }
     pub fn title(&self) -> &str {
         &self.page.title
@@ -492,7 +565,12 @@ impl Shell {
         self.navigate_source(Source::Local(id))
     }
     fn navigate_source(&mut self, source: Source) -> Result<(), Error> {
-        let page = Page::load(&source, self.geometry.viewport, self.page_font.as_deref())?;
+        let page = Page::load(
+            &source,
+            self.geometry.viewport,
+            self.page_font.as_deref(),
+            &self.css_cache,
+        )?;
         self.history[self.history_index].scroll = self.scroll;
         self.history.truncate(self.history_index + 1);
         if source.address() == self.committed_address() {
@@ -640,6 +718,7 @@ impl Shell {
             &self.source,
             self.geometry.viewport,
             self.page_font.as_deref(),
+            &self.css_cache,
         )?;
         self.page = page;
         self.scroll = self.page.display.clamp_scroll(self.scroll);
@@ -658,6 +737,7 @@ impl Shell {
             &entry.page,
             self.geometry.viewport,
             self.page_font.as_deref(),
+            &self.css_cache,
         )?;
         self.history[self.history_index].scroll = self.scroll;
         self.page = page;
@@ -1255,6 +1335,96 @@ mod remote_link_tests {
         assert_eq!(b.title(), "Second actual page");
         assert!(
             space_browser_network::fetch_user_navigation(&start, static_page::fetch_limits())
+                .await
+                .is_err()
+        );
+    }
+    #[tokio::test]
+    async fn scoped_static_assets_paint_and_reuse_cache_in_source_order() {
+        use space_browser_network::Scope;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/page", server.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            let mut paths = std::collections::BTreeSet::new();
+            for _ in 0..3 {
+                let (mut client, _) = server.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.windows(4).any(|s| s == b"\r\n\r\n") && req.len() < 4096 {
+                    let mut buf = [0; 512];
+                    let n = client.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let req = String::from_utf8_lossy(&req);
+                let path = req.split_whitespace().nth(1).unwrap();
+                assert!(paths.insert(path.to_owned()));
+                let (mime,body):(&str,&[u8])=match path {
+                    "/page" => ("text/html; charset=utf-8", b"<!doctype html><style>p{color:red}</style><link rel=stylesheet href='/style.css'><style>p{color:blue}</style><p>Target</p><img src='/pixel.png' width='40' height='40'>"),
+                    "/style.css" => ("text/css; charset=utf-8",b"@import url('/never.css');p{color:green} img{width:40px;height:40px}"),
+                    "/pixel.png" => ("image/png",include_bytes!("../../raster/fixtures/rgba.png")),
+                    _=>panic!("unexpected resource"),
+                };
+                client.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+                client.write_all(body).await.unwrap();
+            }
+            assert_eq!(paths.len(), 3);
+        });
+        let mut scope = Scope::new();
+        scope.allow_exact_loopback(&address).unwrap();
+        let response = space_browser_network::fetch(&scope, &address, static_page::fetch_limits())
+            .await
+            .unwrap();
+        let snapshot = static_assets::load_scoped_fixture(response, 1)
+            .await
+            .unwrap();
+        serve.await.unwrap();
+        let mut b = browser();
+        b.commit_static(snapshot).unwrap();
+        assert_eq!(b.applied_stylesheets(), 1);
+        assert_eq!(b.decoded_image_nodes(), 1);
+        let painter = Painter::system().unwrap();
+        let mut frame = Canvas::new(b.geometry().size).unwrap();
+        assert!(painter.paint(&b, &mut frame).unwrap().glyphs > 0);
+        let mut rendered_image = false;
+        for v in b.display().visible(b.scroll()) {
+            if let Some(image) = b.image(v.command.node) {
+                let rect = b.geometry().content_pixels(v.viewport_rect);
+                for (i, pixel) in image.rgba().chunks_exact(4).enumerate() {
+                    if pixel[3] != 255 {
+                        continue;
+                    }
+                    let sx = i % (image.width() as usize);
+                    let sy = i / (image.width() as usize);
+                    let x = rect.x as usize
+                        + (2 * sx + 1) * (rect.width as usize) / (2 * image.width() as usize);
+                    let y = rect.y as usize
+                        + (2 * sy + 1) * (rect.height as usize) / (2 * image.height() as usize);
+                    let expected = (u32::from(pixel[0]) << 16)
+                        | (u32::from(pixel[1]) << 8)
+                        | u32::from(pixel[2]);
+                    assert_eq!(
+                        frame.pixels()[y * b.geometry().size.width as usize + x] & 0xffffff,
+                        expected
+                    );
+                    rendered_image = true;
+                    break;
+                }
+            }
+        }
+        assert!(rendered_image);
+        let hits = b.css_cache_stats().hits;
+        b.reload().unwrap();
+        assert!(b.css_cache_stats().hits > hits);
+        b.back().unwrap();
+        b.forward().unwrap();
+        assert_eq!(b.applied_stylesheets(), 1);
+        assert_eq!(b.decoded_image_nodes(), 1);
+        assert!(
+            space_browser_network::fetch_user_navigation(&address, static_page::fetch_limits())
                 .await
                 .is_err()
         );

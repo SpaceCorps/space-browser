@@ -81,6 +81,39 @@ impl Canvas {
     pub fn clear(&mut self, c: Color) {
         self.pixels.fill(rgb(c))
     }
+    fn raster_image(
+        &mut self,
+        rect: Rect,
+        clip: Rect,
+        image: &space_browser_raster::Image,
+        budget: &mut u64,
+    ) -> bool {
+        let Some(clip) = intersect(rect, clip).and_then(|r| intersect(r, self.rect())) else {
+            return true;
+        };
+        if rect.width == 0 || rect.height == 0 || image.width() == 0 || image.height() == 0 {
+            return false;
+        }
+        let cost = u64::from(clip.width) * u64::from(clip.height);
+        if cost > *budget {
+            return false;
+        }
+        *budget -= cost;
+        let src = image.rgba();
+        let stride = image.stride_bytes();
+        for y in clip.y..clip.y + clip.height as i32 {
+            let sy = ((i64::from(y) - i64::from(rect.y)) as u64 * u64::from(image.height())
+                / u64::from(rect.height)) as usize;
+            for x in clip.x..clip.x + clip.width as i32 {
+                let sx = ((i64::from(x) - i64::from(rect.x)) as u64 * u64::from(image.width())
+                    / u64::from(rect.width)) as usize;
+                let at = sy * stride + sx * 4;
+                let c = Color(src[at], src[at + 1], src[at + 2], src[at + 3]);
+                self.blend(x, y, c, 1., clip)
+            }
+        }
+        true
+    }
     fn blend(&mut self, x: i32, y: i32, c: Color, coverage: f32, clip: Rect) {
         if !contains(clip, x, y)
             || x < 0
@@ -402,6 +435,7 @@ impl Painter {
             coverage_pixels: 64 * 1024 * 1024,
         };
         let mut commands = 0;
+        let mut image_budget = crate::MAX_SURFACE_PIXELS * 2;
         // Paint exactly the real visible command sequence, preserving ordering,
         // source text and alpha. Geometry uses the same fixed-point DPI transform
         // as hit testing. No iteration over full world's pixels or hidden commands.
@@ -448,6 +482,11 @@ impl Painter {
                     }
                 }
                 DrawKind::ImagePlaceholder { alt } => {
+                    if let Some(image) = shell.image(v.command.node)
+                        && canvas.raster_image(rect, clip, image, &mut image_budget)
+                    {
+                        continue;
+                    }
                     canvas.fill(rect, Color(225, 229, 235, 255), clip);
                     let c = Color(135, 149, 167, 255);
                     let x = rect.x + rect.width as i32 - 1;

@@ -214,8 +214,9 @@ impl Plan {
             .map_err(Error::Origin)?;
         Self::build(document, frame, navigation, limits, scope, origin)
     }
-    #[cfg(test)]
-    fn from_loopback_fixture(
+    /// Explicit fixture-only grant, unavailable to default production builds.
+    #[cfg(any(test, feature = "trusted-loopback-fixture"))]
+    pub fn from_loopback_fixture(
         document: &Resource,
         frame: u64,
         navigation: u64,

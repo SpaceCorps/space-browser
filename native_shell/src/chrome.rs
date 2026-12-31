@@ -219,7 +219,12 @@ impl BrowserShell {
             return Ok(false);
         }
         let g = self.geometry();
-        let tab = Shell::new_with_font(g.size, g.dpi, self.page_font().cloned())?;
+        let tab = Shell::new_with_font_and_cache(
+            g.size,
+            g.dpi,
+            self.page_font().cloned(),
+            self.shared_css_cache(),
+        )?;
         self.blur_address();
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
@@ -233,7 +238,12 @@ impl BrowserShell {
             return Ok(false);
         }
         let g = self.geometry();
-        let mut tab = Shell::new_with_font(g.size, g.dpi, self.page_font().cloned())?;
+        let mut tab = Shell::new_with_font_and_cache(
+            g.size,
+            g.dpi,
+            self.page_font().cloned(),
+            self.shared_css_cache(),
+        )?;
         if page != PageId::Home {
             tab.navigate(page)?;
         }
@@ -272,7 +282,12 @@ impl BrowserShell {
         }
         if self.tabs.len() == 1 {
             let g = self.geometry();
-            let replacement = Shell::new_with_font(g.size, g.dpi, self.page_font().cloned())?;
+            let replacement = Shell::new_with_font_and_cache(
+                g.size,
+                g.dpi,
+                self.page_font().cloned(),
+                self.shared_css_cache(),
+            )?;
             self.tabs[0] = replacement;
             self.active = 0;
             self.hovered = None;

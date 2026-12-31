@@ -4,8 +4,8 @@ mod selectors;
 mod syntax;
 
 pub use cascade::{
-    AuthorSheetCache, CacheLimits, CacheScope, CacheStats, Property, StyleTable, compute,
-    compute_cancellable,
+    AuthorSheetCache, CacheLimits, CacheScope, CacheStats, LinkedStylesheet, Property, StyleTable,
+    compute, compute_cancellable, compute_linked,
 };
 pub use selectors::Specificity;
 
@@ -64,6 +64,7 @@ impl Limits {
 pub enum Error {
     InvalidLimits,
     InvalidCacheScope,
+    InvalidLinkedSheet,
     Cancelled,
     Limit(&'static str),
 }
@@ -72,6 +73,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::InvalidLimits => write!(f, "invalid CSS limits"),
             Self::InvalidCacheScope => write!(f, "invalid CSS cache scope"),
+            Self::InvalidLinkedSheet => write!(f, "invalid linked stylesheet identity"),
             Self::Cancelled => write!(f, "CSS computation cancelled"),
             Self::Limit(s) => write!(f, "CSS resource limit: {s}"),
         }
