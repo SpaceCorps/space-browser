@@ -27,6 +27,15 @@ cargo run --release --locked -- --benchmark --iterations 9 --sections 2000
 
 This is a local parser vertical, not a complete standards-conforming browser engine. Script source is inert; no rendering, JavaScript, UI, navigation or network access has been added. Parser-only timings must not be represented as Strawberry Browser or complete-browser comparisons.
 
+## Native CSS author cascade
+
+The compact DOM now supports a bounded author CSS subset with indexed type/class/ID/attribute selectors, descendant and child combinators, specificity/source order/important/inline cascade, inheritance and shared style records. The inspector exposes resolved property strings for the next layout/paint stage. It does not fetch external CSS resources; optional stylesheet files must be provided locally. See [CSS design and compatibility limits](docs/css.md).
+
+```sh
+cargo run --release --locked -- --style fixtures/css-pilot.html --css fixtures/css-pilot.css
+cargo run --release --locked -- --style-benchmark --iterations 9 --sections 2000 --irrelevant 1000
+```
+
 ## Project guardrails
 
 - The engine and the UI are separate components; record whether a test is measuring the engine, shell or complete browser.

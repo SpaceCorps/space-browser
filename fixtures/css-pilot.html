@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head>
+    <title>Space Browser CSS cascade</title>
+    <style>
+        body { color:#233; font-family:"Space Sans", serif; font-size:16px; }
+        .card { display:block; background-color:#eee; padding:12px 16px; border-width:1px; border-style:solid; border-color:currentColor; }
+        .card > h1 { font-size:24px; color:#147; }
+        .card [data-state=ready] { color:green; }
+        #priority { color:purple!important; }
+        #priority:hover { color:red; } /* unsupported selector intentionally ignored */
+        @media all { .card { display:none; } } /* unsupported at-rule not applied */
+    </style>
+</head>
+<body>
+    <article id="card" class="card">
+        <h1>Native CSS cascade</h1>
+        <p data-state="ready" id="priority" style="color:orange; margin:4px 8px; font-weight:bold">Important author color wins; inherited typography remains.</p>
+        <p id="normal" data-state="ready" style="color:blue">Inline normal wins over selector normal.</p>
+        <p id="hidden" hidden>Hidden by pilot display default.</p>
+    </article>
+</body>
+</html>

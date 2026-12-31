@@ -1,0 +1,1088 @@
+use super::{
+    Budget, Error, Limits, Stats,
+    selectors::{self, Key, Selector, Specificity},
+    syntax::{self, Kind, Token},
+};
+use crate::html::{Document, NodeId, NodeKind};
+use std::{collections::BTreeMap, sync::Arc};
+
+macro_rules! properties {
+    ($($variant:ident: $name:literal,$initial:literal,$inherited:literal;)+)=> {
+        #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord,Hash)]
+        #[repr(u8)]
+        pub enum Property{$($variant,)+}
+        impl Property{
+            pub const ALL:&'static[Self]=&[$(Self::$variant,)+];
+            pub const fn name(self)->&'static str{match self{$(Self::$variant=>$name,)+}}
+            pub const fn initial(self)->&'static str{match self{$(Self::$variant=>$initial,)+}}
+            pub const fn inherited(self)->bool{match self{$(Self::$variant=>$inherited,)+}}
+            pub fn from_name(name:&str)->Option<Self>{match name{$($name=>Some(Self::$variant),)+_=>None}}
+            fn index(self)->usize{self as usize}
+        }
+    }
+}
+properties! {
+    Display:"display","inline",false;
+    Color:"color","black",true;
+    BackgroundColor:"background-color","transparent",false;
+    FontFamily:"font-family","serif",true;
+    FontSize:"font-size","medium",true;
+    FontWeight:"font-weight","normal",true;
+    FontStyle:"font-style","normal",true;
+    LineHeight:"line-height","normal",true;
+    TextAlign:"text-align","start",true;
+    Visibility:"visibility","visible",true;
+    WhiteSpace:"white-space","normal",true;
+    LetterSpacing:"letter-spacing","normal",true;
+    WordSpacing:"word-spacing","normal",true;
+    TextDecorationLine:"text-decoration-line","none",false;
+    Opacity:"opacity","1",false;
+    Width:"width","auto",false;
+    Height:"height","auto",false;
+    MinWidth:"min-width","auto",false;
+    MinHeight:"min-height","auto",false;
+    MaxWidth:"max-width","none",false;
+    MaxHeight:"max-height","none",false;
+    MarginTop:"margin-top","0px",false;
+    MarginRight:"margin-right","0px",false;
+    MarginBottom:"margin-bottom","0px",false;
+    MarginLeft:"margin-left","0px",false;
+    PaddingTop:"padding-top","0px",false;
+    PaddingRight:"padding-right","0px",false;
+    PaddingBottom:"padding-bottom","0px",false;
+    PaddingLeft:"padding-left","0px",false;
+    BorderTopWidth:"border-top-width","medium",false;
+    BorderRightWidth:"border-right-width","medium",false;
+    BorderBottomWidth:"border-bottom-width","medium",false;
+    BorderLeftWidth:"border-left-width","medium",false;
+    BorderTopStyle:"border-top-style","none",false;
+    BorderRightStyle:"border-right-style","none",false;
+    BorderBottomStyle:"border-bottom-style","none",false;
+    BorderLeftStyle:"border-left-style","none",false;
+    BorderTopColor:"border-top-color","currentcolor",false;
+    BorderRightColor:"border-right-color","currentcolor",false;
+    BorderBottomColor:"border-bottom-color","currentcolor",false;
+    BorderLeftColor:"border-left-color","currentcolor",false;
+    BoxSizing:"box-sizing","content-box",false;
+    Position:"position","static",false;
+    Top:"top","auto",false;
+    Right:"right","auto",false;
+    Bottom:"bottom","auto",false;
+    Left:"left","auto",false;
+    OverflowX:"overflow-x","visible",false;
+    OverflowY:"overflow-y","visible",false;
+    FlexDirection:"flex-direction","row",false;
+    FlexWrap:"flex-wrap","nowrap",false;
+    JustifyContent:"justify-content","normal",false;
+    AlignItems:"align-items","normal",false;
+    Gap:"gap","normal",false;
+    Cursor:"cursor","auto",true;
+}
+const COUNT: usize = Property::ALL.len();
+type Style = [u32; COUNT];
+
+#[derive(Default)]
+struct Pool {
+    values: Vec<Arc<str>>,
+    index: BTreeMap<Arc<str>, u32>,
+    bytes: usize,
+}
+impl Pool {
+    fn intern(&mut self, s: &str, b: &Budget) -> Result<u32, Error> {
+        if let Some(&id) = self.index.get(s) {
+            return Ok(id);
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(s.len())
+            .filter(|&n| n <= b.limits.max_value_bytes)
+            .ok_or(Error::Limit("style value bytes"))?;
+        let id = u32::try_from(self.values.len()).map_err(|_| Error::Limit("style values"))?;
+        let value: Arc<str> = Arc::from(s);
+        self.values.push(value.clone());
+        self.index.insert(value, id);
+        Ok(id)
+    }
+    fn get(&self, id: u32) -> &str {
+        &self.values[id as usize]
+    }
+}
+#[derive(Clone, Copy)]
+struct Declaration {
+    property: Property,
+    value: u32,
+    important: bool,
+    order: usize,
+}
+struct Indexed {
+    selector: Selector,
+    rule: usize,
+}
+#[derive(Default)]
+struct Sheet {
+    rules: Vec<Vec<Declaration>>,
+    indexed: Vec<Indexed>,
+    universal: Vec<usize>,
+    tags: BTreeMap<String, Vec<usize>>,
+    ids: BTreeMap<String, Vec<usize>>,
+    classes: BTreeMap<String, Vec<usize>>,
+}
+impl Sheet {
+    fn add(&mut self, selectors: Vec<Selector>, declarations: Vec<Declaration>) {
+        if declarations.is_empty() {
+            return;
+        }
+        let rule = self.rules.len();
+        self.rules.push(declarations);
+        for selector in selectors {
+            let i = self.indexed.len();
+            let key = selector.key();
+            self.indexed.push(Indexed { selector, rule });
+            match key {
+                Key::Universal => self.universal.push(i),
+                Key::Tag(s) => self.tags.entry(s).or_default().push(i),
+                Key::Id(s) => self.ids.entry(s).or_default().push(i),
+                Key::Class(s) => self.classes.entry(s).or_default().push(i),
+            }
+        }
+    }
+}
+fn wide(s: &str) -> bool {
+    matches!(s, "inherit" | "initial" | "unset")
+}
+fn finite(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|x| x.is_finite())
+}
+fn number(s: &str, min: f64, max: f64) -> bool {
+    finite(s).is_some_and(|x| x >= min && x <= max)
+}
+fn length(s: &str, negative: bool, auto: bool, percent: bool) -> bool {
+    if auto && s == "auto" {
+        return true;
+    }
+    if finite(s) == Some(0.0) {
+        return true;
+    }
+    for unit in [
+        "vmin", "vmax", "rem", "px", "em", "ex", "ch", "vw", "vh", "cm", "mm", "in", "pt", "pc",
+        "q", "%",
+    ] {
+        if unit == "%" && !percent {
+            continue;
+        }
+        if let Some(v) = s.strip_suffix(unit) {
+            return finite(v).is_some_and(|v| negative || v >= 0.0);
+        }
+    }
+    false
+}
+fn color(s: &str) -> bool {
+    if let Some(hex) = s.strip_prefix('#') {
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if "transparent currentcolor black silver gray grey white maroon red purple fuchsia green lime olive yellow navy blue teal aqua orange rebeccapurple aliceblue antiquewhite aquamarine azure beige bisque brown chocolate coral cornflowerblue crimson cyan darkblue darkcyan darkgray darkgrey darkgreen darkmagenta darkorange darkred deeppink deepskyblue dimgray dimgrey gold goldenrod hotpink indigo ivory khaki lavender lightblue lightcyan lightgray lightgrey lightgreen lightpink lightsalmon magenta mintcream moccasin orchid palegreen pink plum salmon seagreen sienna skyblue slategray slategrey snow tan tomato turquoise violet wheat whitesmoke yellowgreen".split_ascii_whitespace().any(|c|c==s){return true;}
+    // Conservative rgb()/rgba() subset. Preserve the supported specified value for a later renderer.
+    let body = s
+        .strip_prefix("rgb(")
+        .or_else(|| s.strip_prefix("rgba("))
+        .and_then(|v| v.strip_suffix(')'));
+    let Some(body) = body else {
+        return false;
+    };
+    let component =
+        |x: &str| number(x, -1e9, 1e9) || x.strip_suffix('%').is_some_and(|v| number(v, -1e9, 1e9));
+    if body.contains(',') {
+        let x = body.split(',').map(str::trim);
+        return matches!(x.clone().count(), 3 | 4) && x.into_iter().all(component);
+    }
+    let mut groups = body.split('/');
+    let rgb = groups.next().unwrap();
+    let alpha = groups.next();
+    groups.next().is_none()
+        && rgb.split_whitespace().count() == 3
+        && rgb.split_whitespace().all(component)
+        && alpha.is_none_or(|v| component(v.trim()))
+}
+fn border_style(s: &str) -> bool {
+    matches!(
+        s,
+        "none"
+            | "hidden"
+            | "dotted"
+            | "dashed"
+            | "solid"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+    )
+}
+fn allowed(p: Property, s: &str) -> bool {
+    use Property::*;
+    if wide(s) {
+        return true;
+    }
+    match p {
+        Display => matches!(
+            s,
+            "none"
+                | "block"
+                | "inline"
+                | "inline-block"
+                | "flex"
+                | "inline-flex"
+                | "grid"
+                | "inline-grid"
+                | "table"
+                | "inline-table"
+                | "table-row"
+                | "table-cell"
+                | "table-row-group"
+                | "table-header-group"
+                | "table-footer-group"
+                | "table-caption"
+                | "list-item"
+                | "contents"
+                | "flow-root"
+        ),
+        Color | BackgroundColor | BorderTopColor | BorderRightColor | BorderBottomColor
+        | BorderLeftColor => color(s),
+        FontFamily => !s.is_empty(), // syntax checked separately below
+        FontSize => {
+            matches!(
+                s,
+                "xx-small"
+                    | "x-small"
+                    | "small"
+                    | "medium"
+                    | "large"
+                    | "x-large"
+                    | "xx-large"
+                    | "xxx-large"
+                    | "smaller"
+                    | "larger"
+            ) || length(s, false, false, true)
+        }
+        FontWeight => {
+            matches!(s, "normal" | "bold" | "bolder" | "lighter") || number(s, 1.0, 1000.0)
+        }
+        FontStyle => matches!(s, "normal" | "italic" | "oblique"),
+        LineHeight => s == "normal" || number(s, 0.0, 1e9) || length(s, false, false, true),
+        TextAlign => matches!(
+            s,
+            "start" | "end" | "left" | "right" | "center" | "justify" | "match-parent"
+        ),
+        Visibility => matches!(s, "visible" | "hidden" | "collapse"),
+        WhiteSpace => matches!(
+            s,
+            "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line" | "break-spaces"
+        ),
+        LetterSpacing | WordSpacing => s == "normal" || length(s, true, false, false),
+        TextDecorationLine => {
+            s == "none"
+                || (!s.is_empty()
+                    && s.split_whitespace()
+                        .all(|v| matches!(v, "underline" | "overline" | "line-through")))
+        }
+        Opacity => {
+            number(s, 0.0, 1.0) || s.strip_suffix('%').is_some_and(|v| number(v, 0.0, 100.0))
+        }
+        Width | Height | MinWidth | MinHeight => {
+            matches!(s, "min-content" | "max-content" | "fit-content")
+                || length(s, false, true, true)
+        }
+        MaxWidth | MaxHeight => {
+            matches!(s, "none" | "min-content" | "max-content" | "fit-content")
+                || length(s, false, false, true)
+        }
+        MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right | Bottom | Left => {
+            length(s, true, true, true)
+        }
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => length(s, false, false, true),
+        BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
+            matches!(s, "thin" | "medium" | "thick") || length(s, false, false, false)
+        }
+        BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => border_style(s),
+        BoxSizing => matches!(s, "content-box" | "border-box"),
+        Position => matches!(s, "static" | "relative" | "absolute" | "fixed" | "sticky"),
+        OverflowX | OverflowY => matches!(s, "visible" | "hidden" | "clip" | "scroll" | "auto"),
+        FlexDirection => matches!(s, "row" | "row-reverse" | "column" | "column-reverse"),
+        FlexWrap => matches!(s, "nowrap" | "wrap" | "wrap-reverse"),
+        JustifyContent => matches!(
+            s,
+            "normal"
+                | "start"
+                | "end"
+                | "center"
+                | "left"
+                | "right"
+                | "flex-start"
+                | "flex-end"
+                | "space-between"
+                | "space-around"
+                | "space-evenly"
+                | "stretch"
+        ),
+        AlignItems => matches!(
+            s,
+            "normal"
+                | "start"
+                | "end"
+                | "center"
+                | "self-start"
+                | "self-end"
+                | "flex-start"
+                | "flex-end"
+                | "stretch"
+                | "baseline"
+        ),
+        Gap => s == "normal" || length(s, false, false, true),
+        Cursor => matches!(
+            s,
+            "auto"
+                | "default"
+                | "none"
+                | "pointer"
+                | "text"
+                | "wait"
+                | "crosshair"
+                | "move"
+                | "help"
+                | "not-allowed"
+                | "grab"
+                | "grabbing"
+                | "zoom-in"
+                | "zoom-out"
+                | "progress"
+                | "alias"
+                | "copy"
+                | "cell"
+                | "context-menu"
+        ),
+    }
+}
+fn font_family(t: &[Token]) -> bool {
+    let mut have = false;
+    let mut quoted = false;
+    for tok in syntax::trim(t) {
+        match &tok.kind {
+            Kind::Space => {}
+            Kind::Ident(_) => {
+                if quoted {
+                    return false;
+                }
+                have = true;
+            }
+            Kind::String(_) => {
+                if have {
+                    return false;
+                }
+                have = true;
+                quoted = true;
+            }
+            Kind::Comma => {
+                if !have {
+                    return false;
+                }
+                have = false;
+                quoted = false;
+            }
+            _ => return false,
+        }
+    }
+    have
+}
+fn balanced(t: &[Token]) -> bool {
+    let mut stack = Vec::new();
+    for token in t {
+        match token.kind {
+            Kind::BadString | Kind::Lbrace | Kind::Rbrace => return false,
+            Kind::Lparen => stack.push(b')'),
+            Kind::Lbracket => stack.push(b']'),
+            Kind::Rparen => {
+                if stack.pop() != Some(b')') {
+                    return false;
+                }
+            }
+            Kind::Rbracket => {
+                if stack.pop() != Some(b']') {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty()
+}
+fn canonical(s: &str, t: &[Token]) -> String {
+    let t = syntax::trim(t);
+    if t.len() == 1 {
+        if let Some(v) = syntax::ident(&t[0]) {
+            return v.to_owned();
+        }
+        if let Kind::Hash(v, _) = &t[0].kind {
+            return format!("#{v}");
+        }
+    }
+    syntax::render_value(s, t)
+}
+fn add_decl(
+    out: &mut Vec<Declaration>,
+    p: Property,
+    value: &str,
+    important: bool,
+    pool: &mut Pool,
+    b: &mut Budget,
+) -> Result<(), Error> {
+    b.declaration(1)?;
+    let value = pool.intern(value, b)?;
+    out.push(Declaration {
+        property: p,
+        value,
+        important,
+        order: b.stats.declarations,
+    });
+    Ok(())
+}
+fn four(s: &str) -> Option<[&str; 4]> {
+    let mut it = s.split_whitespace();
+    let a = it.next()?;
+    let b = it.next();
+    let c = it.next();
+    let d = it.next();
+    if it.next().is_some() {
+        return None;
+    }
+    Some([
+        a,
+        b.unwrap_or(a),
+        c.unwrap_or(a),
+        d.unwrap_or(b.unwrap_or(a)),
+    ])
+}
+fn components(s: &str, t: &[Token], max: usize) -> Option<Vec<String>> {
+    let t = syntax::trim(t);
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (i, tok) in t.iter().enumerate() {
+        match tok.kind {
+            Kind::Lparen | Kind::Lbracket => depth += 1,
+            Kind::Rparen | Kind::Rbracket => depth = depth.checked_sub(1)?,
+            Kind::Space if depth == 0 => {
+                if start < i {
+                    if result.len() >= max {
+                        return None;
+                    }
+                    result.push(canonical(s, &t[start..i]).to_ascii_lowercase());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if start < t.len() {
+        if result.len() >= max {
+            return None;
+        }
+        result.push(canonical(s, &t[start..]).to_ascii_lowercase());
+    }
+    Some(result)
+}
+fn border_values(s: &str, t: &[Token], whole: &str) -> Option<[String; 3]> {
+    use Property::*;
+    if wide(whole) {
+        return Some([whole.into(), whole.into(), whole.into()]);
+    }
+    let mut values = [None, None, None];
+    for component in components(s, t, 3)? {
+        if wide(&component) {
+            return None;
+        }
+        let index = if allowed(BorderTopWidth, &component) {
+            0
+        } else if allowed(BorderTopStyle, &component) {
+            1
+        } else if allowed(BorderTopColor, &component) {
+            2
+        } else {
+            return None;
+        };
+        if values[index].is_some() {
+            return None;
+        }
+        values[index] = Some(component);
+    }
+    let [width, style, color] = values;
+    Some([
+        width.unwrap_or("medium".into()),
+        style.unwrap_or("none".into()),
+        color.unwrap_or("currentcolor".into()),
+    ])
+}
+fn segment(
+    s: &str,
+    t: &[Token],
+    out: &mut Vec<Declaration>,
+    pool: &mut Pool,
+    b: &mut Budget,
+) -> Result<(), Error> {
+    use Property::*;
+    let t = syntax::trim(t);
+    if t.is_empty() {
+        return Ok(());
+    }
+    let Some(name) = syntax::ident(&t[0]).map(str::to_ascii_lowercase) else {
+        b.stats.ignored_declarations += 1;
+        return Ok(());
+    };
+    let rest = syntax::trim(&t[1..]);
+    if !rest.first().is_some_and(|t| t.kind == Kind::Colon) {
+        b.stats.ignored_declarations += 1;
+        return Ok(());
+    }
+    let mut value = syntax::trim(&rest[1..]);
+    let mut important = false;
+    if value
+        .last()
+        .and_then(syntax::ident)
+        .is_some_and(|v| v.eq_ignore_ascii_case("important"))
+    {
+        let earlier = syntax::trim(&value[..value.len() - 1]);
+        if earlier.last().is_some_and(|t| t.kind == Kind::Delim('!')) {
+            important = true;
+            value = syntax::trim(&earlier[..earlier.len() - 1]);
+        }
+    }
+    if value.is_empty() || !balanced(value) {
+        b.stats.ignored_declarations += 1;
+        return Ok(());
+    }
+    let raw = canonical(s, value);
+    let lower = raw.to_ascii_lowercase();
+    if name == "background" {
+        let v = if lower == "none" {
+            "transparent"
+        } else {
+            &lower
+        };
+        if allowed(BackgroundColor, v) {
+            add_decl(out, BackgroundColor, v, important, pool, b)?;
+        } else {
+            b.stats.ignored_declarations += 1;
+        }
+        return Ok(());
+    }
+    let sides: &[[Property; 3]] = match name.as_str() {
+        "border" => &[
+            [BorderTopWidth, BorderTopStyle, BorderTopColor],
+            [BorderRightWidth, BorderRightStyle, BorderRightColor],
+            [BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
+            [BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
+        ],
+        "border-top" => &[[BorderTopWidth, BorderTopStyle, BorderTopColor]],
+        "border-right" => &[[BorderRightWidth, BorderRightStyle, BorderRightColor]],
+        "border-bottom" => &[[BorderBottomWidth, BorderBottomStyle, BorderBottomColor]],
+        "border-left" => &[[BorderLeftWidth, BorderLeftStyle, BorderLeftColor]],
+        _ => &[],
+    };
+    if !sides.is_empty() {
+        if let Some(values) = border_values(s, value, &lower) {
+            for side in sides {
+                for (&p, v) in side.iter().zip(&values) {
+                    add_decl(out, p, v, important, pool, b)?;
+                }
+            }
+        } else {
+            b.stats.ignored_declarations += 1;
+        }
+        return Ok(());
+    }
+    let groups: Option<[Property; 4]> = match name.as_str() {
+        "margin" => Some([MarginTop, MarginRight, MarginBottom, MarginLeft]),
+        "padding" => Some([PaddingTop, PaddingRight, PaddingBottom, PaddingLeft]),
+        "border-width" => Some([
+            BorderTopWidth,
+            BorderRightWidth,
+            BorderBottomWidth,
+            BorderLeftWidth,
+        ]),
+        "border-style" => Some([
+            BorderTopStyle,
+            BorderRightStyle,
+            BorderBottomStyle,
+            BorderLeftStyle,
+        ]),
+        "border-color" => Some([
+            BorderTopColor,
+            BorderRightColor,
+            BorderBottomColor,
+            BorderLeftColor,
+        ]),
+        _ => None,
+    };
+    if let Some(props) = groups {
+        if let Some(values) = four(&lower) {
+            let has_wide = values.iter().any(|s| wide(s));
+            if (!has_wide || wide(&lower)) && props.iter().zip(values).all(|(&p, v)| allowed(p, v))
+            {
+                for (p, v) in props.into_iter().zip(values) {
+                    add_decl(out, p, v, important, pool, b)?;
+                }
+                return Ok(());
+            }
+        }
+        b.stats.ignored_declarations += 1;
+        return Ok(());
+    }
+    if name == "overflow" {
+        let mut it = lower.split_whitespace();
+        if let Some(x) = it.next() {
+            let y = it.next().unwrap_or(x);
+            if it.next().is_none()
+                && (!wide(x) && !wide(y) || wide(&lower))
+                && allowed(OverflowX, x)
+                && allowed(OverflowY, y)
+            {
+                add_decl(out, OverflowX, x, important, pool, b)?;
+                add_decl(out, OverflowY, y, important, pool, b)?;
+                return Ok(());
+            }
+        }
+        b.stats.ignored_declarations += 1;
+        return Ok(());
+    }
+    let Some(p) = Property::from_name(&name) else {
+        b.stats.ignored_declarations += 1;
+        return Ok(());
+    };
+    let output = if p == FontFamily && !wide(&lower) {
+        &raw
+    } else {
+        &lower
+    };
+    if !allowed(p, output) || (p == FontFamily && !wide(&lower) && !font_family(value)) {
+        b.stats.ignored_declarations += 1;
+        return Ok(());
+    }
+    add_decl(out, p, output, important, pool, b)
+}
+fn declarations(
+    s: &str,
+    t: &[Token],
+    pool: &mut Pool,
+    b: &mut Budget,
+) -> Result<Vec<Declaration>, Error> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    for (i, tok) in t.iter().enumerate() {
+        match tok.kind {
+            Kind::Lparen | Kind::Lbracket | Kind::Lbrace => depth += 1,
+            Kind::Rparen | Kind::Rbracket | Kind::Rbrace => depth = depth.saturating_sub(1),
+            Kind::Semi if depth == 0 => {
+                segment(s, &t[start..i], &mut out, pool, b)?;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    segment(s, &t[start..], &mut out, pool, b)?;
+    Ok(out)
+}
+
+fn block_end(t: &[Token], start: usize, b: &mut Budget) -> (usize, usize) {
+    let mut depth = 1usize;
+    for (i, tok) in t.iter().enumerate().skip(start) {
+        match tok.kind {
+            Kind::Lbrace => depth += 1,
+            Kind::Rbrace => {
+                depth -= 1;
+                if depth == 0 {
+                    return (i, i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    b.stats.syntax_recoveries += 1;
+    (t.len(), t.len())
+}
+fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Result<(), Error> {
+    let t = syntax::lex(s, b)?;
+    let mut i = 0usize;
+    while i < t.len() {
+        if matches!(t[i].kind, Kind::Space | Kind::Semi | Kind::Rbrace) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let at_rule = t[i].kind == Kind::Delim('@');
+        if at_rule {
+            b.stats.skipped_at_rules += 1;
+        }
+        let mut depth = 0usize;
+        while i < t.len() {
+            match t[i].kind {
+                Kind::Lparen | Kind::Lbracket => depth += 1,
+                Kind::Rparen | Kind::Rbracket => depth = depth.saturating_sub(1),
+                Kind::Lbrace | Kind::Semi | Kind::Rbrace if depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        if i == t.len() {
+            if !at_rule {
+                b.rule()?;
+                b.stats.ignored_rules += 1;
+            }
+            break;
+        }
+        if t[i].kind != Kind::Lbrace {
+            if !at_rule {
+                b.rule()?;
+                b.stats.ignored_rules += 1;
+            }
+            i += 1;
+            continue;
+        }
+        let prelude = &t[start..i];
+        let (end, next) = block_end(&t, i + 1, b);
+        let body = &t[i + 1..end];
+        i = next;
+        // Never apply declarations inside unsupported @media, @supports, @import etc.
+        if at_rule {
+            continue;
+        }
+        b.rule()?;
+        let Some(selectors) = selectors::parse_list(prelude, b)? else {
+            b.stats.ignored_rules += 1;
+            continue;
+        };
+        let decls = declarations(s, body, pool, b)?;
+        if decls.is_empty() {
+            b.stats.ignored_rules += 1;
+        }
+        sheet.add(selectors, decls);
+    }
+    Ok(())
+}
+#[derive(Clone, Copy)]
+struct Winner {
+    value: u32,
+    important: bool,
+    inline: bool,
+    specificity: Specificity,
+    order: usize,
+}
+impl Winner {
+    fn key(self) -> (bool, bool, Specificity, usize) {
+        (self.important, self.inline, self.specificity, self.order)
+    }
+}
+fn apply(
+    decls: &[Declaration],
+    specificity: Specificity,
+    inline: bool,
+    winners: &mut [Option<Winner>; COUNT],
+    b: &mut Budget,
+) -> Result<(), Error> {
+    for d in decls {
+        b.work(1)?;
+        let w = Winner {
+            value: d.value,
+            important: d.important,
+            inline,
+            specificity,
+            order: d.order,
+        };
+        let slot = &mut winners[d.property.index()];
+        if slot.is_none_or(|old| w.key() > old.key()) {
+            *slot = Some(w);
+        }
+    }
+    Ok(())
+}
+fn apply_candidates(
+    ids: &[usize],
+    sheet: &Sheet,
+    doc: &Document,
+    node: NodeId,
+    winners: &mut [Option<Winner>; COUNT],
+    b: &mut Budget,
+) -> Result<(), Error> {
+    for &i in ids {
+        b.work(1)?;
+        b.stats.candidate_checks += 1;
+        let indexed = &sheet.indexed[i];
+        if indexed.selector.matches(doc, node, b)? {
+            b.stats.matched_selectors += 1;
+            apply(
+                &sheet.rules[indexed.rule],
+                indexed.selector.specificity,
+                false,
+                winners,
+                b,
+            )?;
+        }
+    }
+    Ok(())
+}
+fn ua_display(tag: &str) -> &'static str {
+    match tag {
+        "head" | "title" | "base" | "link" | "meta" | "style" | "script" | "template"
+        | "noscript" => "none",
+        "html" | "body" | "address" | "article" | "aside" | "blockquote" | "div" | "dl" | "dt"
+        | "dd" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3"
+        | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "main" | "menu" | "nav" | "ol"
+        | "p" | "pre" | "section" | "ul" => "block",
+        "li" => "list-item",
+        "table" => "table",
+        "caption" => "table-caption",
+        "tr" => "table-row",
+        "td" | "th" => "table-cell",
+        "tbody" => "table-row-group",
+        "thead" => "table-header-group",
+        "tfoot" => "table-footer-group",
+        _ => "inline",
+    }
+}
+/// Resolved author property values over stable DOM IDs. Equal full property
+/// records share one fixed-width style; names are a static enum and values are interned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyleTable {
+    ids: Vec<u32>,
+    styles: Vec<Style>,
+    values: Vec<Arc<str>>,
+    stats: Stats,
+    value_bytes: usize,
+}
+impl StyleTable {
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+    /// Style ID zero is reserved for non-element nodes.
+    pub fn style_id(&self, id: NodeId) -> Option<u32> {
+        self.ids
+            .get(id.index() as usize)
+            .copied()
+            .filter(|&v| v != 0)
+    }
+    pub fn get(&self, id: NodeId, p: Property) -> Option<&str> {
+        let style = self.styles.get((self.style_id(id)? - 1) as usize)?;
+        self.values
+            .get(style[p.index()] as usize)
+            .map(|v| v.as_ref())
+    }
+    pub fn style_record_bytes(&self) -> usize {
+        std::mem::size_of_val(self.styles.as_slice())
+    }
+    pub fn node_style_index_bytes(&self) -> usize {
+        std::mem::size_of_val(self.ids.as_slice())
+    }
+    pub fn value_payload_bytes(&self) -> usize {
+        self.value_bytes
+    }
+}
+/// Parse embedded style elements in DOM order, then explicitly supplied local author sheets
+/// in caller order. Inline attributes attach directly; no external resource fetching occurs.
+pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTable, Error> {
+    let mut b = Budget::new(limits)?;
+    let mut sheet = Sheet::default();
+    let mut pool = Pool::default();
+    for (i, node) in doc.nodes().iter().enumerate() {
+        b.work(1)?;
+        if let NodeKind::Element { name, attributes } = &node.kind
+            && name == "style"
+        {
+            let css_type = selectors::attribute(attributes, "type", &mut b)?
+                .unwrap_or("")
+                .trim();
+            let media = selectors::attribute(attributes, "media", &mut b)?
+                .unwrap_or("")
+                .trim();
+            let disabled = selectors::attribute(attributes, "disabled", &mut b)?.is_some();
+            if disabled
+                || (!css_type.is_empty() && !css_type.eq_ignore_ascii_case("text/css"))
+                || (!media.is_empty()
+                    && !media.eq_ignore_ascii_case("all")
+                    && !media.eq_ignore_ascii_case("screen"))
+            {
+                b.stats.skipped_style_elements += 1;
+                continue;
+            }
+            let id = NodeId::from_index(i as u32).unwrap();
+            let mut size = 0usize;
+            let mut pieces = 0;
+            let mut only = "";
+            for child in doc.children(id) {
+                if let Some(NodeKind::Text(s)) = doc.node(child).map(|n| &n.kind) {
+                    size = size
+                        .checked_add(s.len())
+                        .ok_or(Error::Limit("source bytes"))?;
+                    if size
+                        > b.limits
+                            .max_source_bytes
+                            .saturating_sub(b.stats.source_bytes)
+                    {
+                        return Err(Error::Limit("source bytes"));
+                    }
+                    pieces += 1;
+                    only = s;
+                }
+            }
+            if pieces <= 1 {
+                stylesheet(only, &mut sheet, &mut pool, &mut b)?;
+            } else {
+                let mut text = String::with_capacity(size);
+                for child in doc.children(id) {
+                    if let Some(NodeKind::Text(s)) = doc.node(child).map(|n| &n.kind) {
+                        text.push_str(s);
+                    }
+                }
+                stylesheet(&text, &mut sheet, &mut pool, &mut b)?;
+            }
+        }
+    }
+    for css in extra {
+        b.work(1)?;
+        stylesheet(css, &mut sheet, &mut pool, &mut b)?;
+    }
+    b.stats.indexed_selectors = sheet.indexed.len();
+    let mut initial = [0; COUNT];
+    for &p in Property::ALL {
+        initial[p.index()] = pool.intern(p.initial(), &b)?;
+    }
+    let mut ids = vec![0u32; doc.nodes().len()];
+    let mut styles: Vec<Style> = Vec::new();
+    let mut shared: BTreeMap<Style, u32> = BTreeMap::new();
+    for (i, node) in doc.nodes().iter().enumerate() {
+        b.work(1)?;
+        let NodeKind::Element { name, attributes } = &node.kind else {
+            continue;
+        };
+        b.work(COUNT.saturating_add(name.len()))?;
+        let id = NodeId::from_index(i as u32).unwrap();
+        let inherited = node
+            .parent
+            .and_then(|p| ids.get(p.index() as usize))
+            .copied()
+            .filter(|&s| s != 0)
+            .map(|s| styles[(s - 1) as usize])
+            .unwrap_or(initial);
+        let mut winners = [None; COUNT];
+        apply_candidates(&sheet.universal, &sheet, doc, id, &mut winners, &mut b)?;
+        if let Some(candidates) = sheet.tags.get(name) {
+            apply_candidates(candidates, &sheet, doc, id, &mut winners, &mut b)?;
+        }
+        if let Some(name) = selectors::attribute(attributes, "id", &mut b)? {
+            b.work(name.len())?;
+            if let Some(candidates) = sheet.ids.get(name) {
+                apply_candidates(candidates, &sheet, doc, id, &mut winners, &mut b)?;
+            }
+        }
+        if let Some(classes) = selectors::attribute(attributes, "class", &mut b)? {
+            b.work(classes.len())?;
+            for class in selectors::classes(classes) {
+                if let Some(candidates) = sheet.classes.get(class) {
+                    apply_candidates(candidates, &sheet, doc, id, &mut winners, &mut b)?;
+                }
+            }
+        }
+        if let Some(inline) = selectors::attribute(attributes, "style", &mut b)? {
+            b.stats.inline_styles += 1;
+            let tokens = syntax::lex(inline, &mut b)?;
+            let decls = declarations(inline, &tokens, &mut pool, &mut b)?;
+            apply(&decls, Specificity::default(), true, &mut winners, &mut b)?;
+        }
+        let mut values = initial;
+        for &p in Property::ALL {
+            let j = p.index();
+            if p.inherited() {
+                values[j] = inherited[j];
+            }
+            if let Some(w) = winners[j] {
+                values[j] = match pool.get(w.value) {
+                    "inherit" => inherited[j],
+                    "initial" => initial[j],
+                    "unset" => {
+                        if p.inherited() {
+                            inherited[j]
+                        } else {
+                            initial[j]
+                        }
+                    }
+                    _ => w.value,
+                };
+            } else if p == Property::Display {
+                let fallback = if selectors::attribute(attributes, "hidden", &mut b)?.is_some() {
+                    "none"
+                } else {
+                    ua_display(name)
+                };
+                values[j] = pool.intern(fallback, &b)?;
+            }
+        }
+        // CSS currentcolor for color itself means inherited color. Other supported color
+        // properties use this element's resolved color, without doing RGB/unit conversion.
+        let ci = Property::Color.index();
+        if pool.get(values[ci]) == "currentcolor" {
+            values[ci] = inherited[ci];
+        }
+        for p in [
+            Property::BackgroundColor,
+            Property::BorderTopColor,
+            Property::BorderRightColor,
+            Property::BorderBottomColor,
+            Property::BorderLeftColor,
+        ] {
+            if pool.get(values[p.index()]) == "currentcolor" {
+                values[p.index()] = values[ci];
+            }
+        }
+        let style = if let Some(&known) = shared.get(&values) {
+            known
+        } else {
+            if styles.len() >= b.limits.max_styles {
+                return Err(Error::Limit("unique styles"));
+            }
+            let n = (styles.len() + 1) as u32;
+            styles.push(values);
+            shared.insert(values, n);
+            n
+        };
+        ids[i] = style;
+        b.stats.styled_elements += 1;
+    }
+    // Discard all stylesheet machinery and unused declaration values. Retain only strings
+    // actually referenced by the shared final records, in deterministic first-use order.
+    let mut map = vec![u32::MAX; pool.values.len()];
+    let mut values = Vec::new();
+    let mut bytes = 0usize;
+    for style in &mut styles {
+        for v in style {
+            let old = *v as usize;
+            if map[old] == u32::MAX {
+                let n = values.len() as u32;
+                let s = pool.values[old].clone();
+                bytes += s.len();
+                values.push(s);
+                map[old] = n;
+            }
+            *v = map[old];
+        }
+    }
+    b.stats.unique_styles = styles.len();
+    b.stats.unique_values = values.len();
+    Ok(StyleTable {
+        ids,
+        styles,
+        values,
+        stats: b.stats,
+        value_bytes: bytes,
+    })
+}
