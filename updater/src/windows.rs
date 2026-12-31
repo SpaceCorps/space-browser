@@ -19,17 +19,14 @@ use windows_sys::Win32::{
     Security::{Cryptography::*, WinTrust::*},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ,
-        GetFileInformationByHandle, GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO,
-        VerQueryValueW,
+        GetFileInformationByHandle,
     },
     System::Com::CoTaskMemFree,
     System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW},
     UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath},
 };
 const PUBLISHER: &str =
-    "CN=SpaceCorps Technology AB, O=SpaceCorps Technology AB, L=Upplands VÃ¤sby, C=SE";
-const PRODUCT: &str = "Space Browser";
-const DESCRIPTION: &str = "Space Browser Developer Preview Setup";
+    "CN=SpaceCorps Technology AB, O=SpaceCorps Technology AB, L=Upplands V\u{00e4}sby, C=SE";
 const REG: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SpaceCorps.SpaceBrowser";
 fn wide(p: impl AsRef<OsStr>) -> Vec<u16> {
@@ -265,79 +262,6 @@ fn verify_trust(path: &Path, file: &File) -> Result<()> {
     };
     result
 }
-fn query_version(path: &Path, version: &Version) -> Result<()> {
-    let w = wide(path.as_os_str());
-    let mut ignored = 0u32;
-    let len = unsafe { GetFileVersionInfoSizeW(w.as_ptr(), &mut ignored) };
-    if len == 0 || len > 64 * 1024 {
-        return Err(Error::Signature);
-    }
-    let mut buf = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
-    if unsafe { GetFileVersionInfoW(w.as_ptr(), 0, len, buf.as_mut_ptr().cast()) } == 0 {
-        return Err(Error::Signature);
-    }
-    let query = |name: &str| -> Result<(*mut c_void, u32)> {
-        let mut p = null_mut();
-        let mut n = 0u32;
-        let key = wide(name);
-        if unsafe { VerQueryValueW(buf.as_ptr().cast(), key.as_ptr(), &mut p, &mut n) } == 0
-            || p.is_null()
-        {
-            return Err(Error::Signature);
-        }
-        // Reject pointers outside owned version resource buffer, before dereference.
-        let start = buf.as_ptr() as usize;
-        let at = p as usize;
-        if at < start || at - start >= len as usize {
-            return Err(Error::Signature);
-        }
-        Ok((p, n))
-    };
-    let (p, n) = query("\\")?;
-    if (n as usize) < size_of::<VS_FIXEDFILEINFO>()
-        || (p as usize) - (buf.as_ptr() as usize) + size_of::<VS_FIXEDFILEINFO>() > len as usize
-    {
-        return Err(Error::Signature);
-    }
-    let v = unsafe { p.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
-    let nums = [
-        (v.dwFileVersionMS >> 16) as u64,
-        (v.dwFileVersionMS & 65535) as u64,
-        (v.dwFileVersionLS >> 16) as u64,
-        (v.dwFileVersionLS & 65535) as u64,
-    ];
-    if v.dwSignature != 0xfeef04bd
-        || nums != [version.major, version.minor, version.patch, 0]
-        || v.dwProductVersionMS != v.dwFileVersionMS
-        || v.dwProductVersionLS != v.dwFileVersionLS
-    {
-        return Err(Error::Signature);
-    }
-    // NSIS release recipe has exactly one fixed 1033 English resource. Require signed product description and company.
-    for (k, expected) in [
-        ("ProductName", PRODUCT),
-        ("FileDescription", DESCRIPTION),
-        ("CompanyName", "SpaceCorps"),
-        ("ProductVersion", &version.to_string()),
-    ] {
-        let (p, n) = query(&format!("\\StringFileInfo\\040904B0\\{k}"))
-            .or_else(|_| query(&format!("\\StringFileInfo\\040904E4\\{k}")))?;
-        if n == 0
-            || n > 256
-            || (p as usize) - (buf.as_ptr() as usize) + n as usize * 2 > len as usize
-        {
-            return Err(Error::Signature);
-        }
-        let val = unsafe { std::slice::from_raw_parts(p.cast::<u16>(), n as usize) };
-        if String::from_utf16(val.strip_suffix(&[0]).ok_or(Error::Signature)?)
-            .map_err(|_| Error::Signature)?
-            != expected
-        {
-            return Err(Error::Signature);
-        }
-    }
-    Ok(())
-}
 fn verify_pe32(file: &mut File) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     file.take(SETUP_MAX as u64 + 1)
@@ -365,7 +289,7 @@ pub fn verify_setup(path: &Path, version: &Version, expected: &[u8; 32]) -> Resu
         return Err(Error::Integrity);
     }
     verify_trust(path, &f)?;
-    query_version(path, version)
+    crate::pe_resource::validate_setup_metadata(&bytes, version)
 }
 fn local_appdata() -> Result<PathBuf> {
     let mut ptr = null_mut();
@@ -435,6 +359,7 @@ fn reg(name: &str) -> Result<String> {
 pub struct Installed {
     root: PathBuf,
     state: PathBuf,
+    current: Version,
 }
 impl Installed {
     pub fn detect(version: &Version) -> Result<Self> {
@@ -463,7 +388,11 @@ impl Installed {
         safe_ancestors(&state)?;
         fs::create_dir_all(&state).map_err(|_| Error::Io)?;
         safe_ancestors(&state)?;
-        Ok(Self { root, state })
+        Ok(Self {
+            root,
+            state,
+            current: version.clone(),
+        })
     }
     pub fn enabled(&self) -> bool {
         let path = self.state.join("enabled");
@@ -512,6 +441,10 @@ impl Installed {
         fs::rename(&tmp, &dst).map_err(|_| Error::Io)
     }
     pub fn stage(&self, release: Release, bytes: &[u8]) -> Result<Pending> {
+        release.validate(&self.current, crate::Channel::DeveloperPreview)?;
+        if Self::detect(&self.current)?.root != self.root {
+            return Err(Error::Install);
+        }
         if !self.enabled()
             || bytes.len() != release.setup.size
             || digest(bytes) != release.setup.sha256
@@ -614,7 +547,7 @@ impl Pending {
         }
         f.seek(SeekFrom::Start(0)).map_err(|_| Error::Io)?;
         verify_trust(&self.path, &f)?;
-        query_version(&self.path, &self.release.version)?;
+        crate::pe_resource::validate_setup_metadata(&bytes, &self.release.version)?;
         // Keep the read-only, deny-write/delete handle across CreateProcess. No shell, user-supplied path, elevation or arbitrary flags.
         let again = locked_file(&self.path)?;
         let mut a: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };

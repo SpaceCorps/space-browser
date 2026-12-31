@@ -9,6 +9,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: updater-verification-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   updater:
     runs-on: windows-latest

@@ -130,7 +130,7 @@ impl UpdateController {
                             let v = p.release.version.to_string();
                             self.pending = Some(p);
                             self.active = false;
-                            message = Some(format!("Update {v} ready — Ctrl+Shift+U"));
+                            message = Some(format!("Update {v} ready â€” Ctrl+Shift+U"));
                         }
                         Event::Done | Event::Failed => self.active = false,
                     }
@@ -162,7 +162,7 @@ impl UpdateController {
             if let Some(p) = self.pending.as_ref() {
                 let v = p.release.version.clone();
                 match space_browser_updater::windows::ask(&format!(
-                    "Space Browser {v} is ready and signature-verified.\n\nYes: install on next clean close and restart.\nNo: skip this version.\nCancel: turn automatic updates off."
+                    "Space Browser {v} is ready and signature-verified.\n\nYes: install on next clean close and restart.\nNo: skip this version.\nCancel: decide later."
                 )) {
                     6 => {
                         self.approved = true;
@@ -172,7 +172,7 @@ impl UpdateController {
                         let _ = i.skip(&v);
                     }
                     2 => {
-                        let _ = i.set_enabled(false);
+                        return Some("Update postponed; settings remain enabled.".into());
                     }
                     _ => return None,
                 }

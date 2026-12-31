@@ -105,3 +105,15 @@ fn malformed_tag() {
         assert!(parse_tag(t).is_err())
     }
 }
+
+#[test]
+fn forged_public_release_fields_refused_before_network_or_file_access() {
+    let mut r = pick(vec![make("0.1.1", true)], Channel::DeveloperPreview)
+        .unwrap()
+        .unwrap();
+    let current = Version::parse("0.1.0").unwrap();
+    assert!(r.validate(&current, Channel::DeveloperPreview).is_ok());
+    assert!(r.validate(&current, Channel::Stable).is_err());
+    r.setup.name = "../evil.exe".into();
+    assert!(r.validate(&current, Channel::DeveloperPreview).is_err());
+}

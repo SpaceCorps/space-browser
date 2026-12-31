@@ -32,6 +32,27 @@ pub struct Release {
     pub setup: Asset,
     pub manifest: Asset,
 }
+impl Release {
+    pub fn validate(&self, current: &Version, channel: Channel) -> Result<()> {
+        if parse_tag(&self.tag)? != self.version
+            || self.version <= *current
+            || (channel == Channel::Stable && self.preview)
+            || self.id == 0
+            || self.setup.id == 0
+            || self.manifest.id == 0
+            || self.setup.id == self.manifest.id
+            || self.setup.name != format!("space-browser-{}-windows-x64-setup.exe", self.tag)
+            || self.manifest.name != "SHA256SUMS"
+            || self.setup.size == 0
+            || self.setup.size > SETUP_MAX
+            || self.manifest.size == 0
+            || self.manifest.size > MANIFEST_MAX
+        {
+            return Err(Error::Policy);
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Network,
@@ -314,6 +335,7 @@ impl GitHub {
         current: &Version,
         channel: Channel,
     ) -> Result<Vec<u8>> {
+        rel.validate(current, channel)?;
         check_manifest(&self.fetch(rel, &rel.manifest).await?, rel)?;
         let setup = self.fetch(rel, &rel.setup).await?;
         // Re-read official release metadata to reject a mutated, replaced or stale release between lookup and download.
@@ -323,6 +345,7 @@ impl GitHub {
         Ok(setup)
     }
 }
+pub mod pe_resource;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
