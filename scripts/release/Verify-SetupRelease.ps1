@@ -76,7 +76,6 @@ if($Tag -ceq 'v0.1.1'){
        if($locked.ExitCode -eq 0 -or (Get-ItemProperty -LiteralPath $registry).DisplayVersion -cne '0.1.0' -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'){throw 'Upgrade failed to respect shared running lock.'}
     }finally{$held.Dispose()}
     'Actual signed v0.1.0 installed; unsafe upgrade refused and old binary, registry, user file and shared running lock preserved.'
-    'Actual signed v0.1.0 installed; unsafe upgrade refused and old binary, registration and user file preserved.'
 }
 $result=Invoke-CleanCandidate $setup @('/S') 120000
 if($result.ExitCode -ne 0){throw 'Installer exited unsuccessfully.'}
@@ -91,7 +90,7 @@ if($LASTEXITCODE -ne 0){throw 'Installed payload differs from attested browser.'
 Assert-ExePublisher $exe $signTool $Publisher
 Assert-ExePublisher $uninstaller $signTool $Publisher
 if((Get-FileHash -LiteralPath $uninstaller -Algorithm SHA256).Hash.ToLowerInvariant() -cne $SignedUninstallerSha256){throw 'Installed signed uninstaller differs from approved exact binary.'}
-if($profileCanary -and ((Get-Content -Raw -LiteralPath $profileCanary) -cne 'preserve-profile' -or (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs/Space Browser.previous')))){throw 'Upgrade profile or backup cleanup failed.'}
+if($profileCanary -and ((Get-Content -Raw -LiteralPath $profileCanary) -cne 'preserve-profile' -or (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs/Space Browser.previous')) -or (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs/Space Browser.next')))){throw 'Upgrade profile or backup cleanup failed.'}
 Assert-ExeVersion $exe $Tag $Commit
 Assert-Render $exe (Join-Path $WorkDirectory 'installed.ppm')
 $result=Invoke-CleanCandidate $link.TargetPath @('--smoke') 60000
@@ -104,6 +103,6 @@ foreach($p in @($install,$registry,$shortcut)){if(Test-Path -LiteralPath $p){thr
 if($profileCanary){
  if((Get-Content -Raw -LiteralPath $profileCanary) -cne 'preserve-profile'){throw 'Uninstaller modified user profile.'}
  [IO.File]::Delete($profileCanary)
- 'Actual previous signed v0.1.0 â†’ v0.1.1 upgrade, profile preservation and exact uninstall passed.'
+ 'Actual previous signed v0.1.0 to v0.1.1 upgrade, profile preservation and exact uninstall passed.'
 }
 'Per-user signed Setup installed exact attested payload; registration, native GUI launch, signed uninstaller and removal verified on clean hosted Windows.'
