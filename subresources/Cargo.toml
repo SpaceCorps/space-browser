@@ -1,0 +1,16 @@
+[package]
+name = "space-browser-subresources"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+space-browser = { path = ".." }
+space-browser-network = { path = "../network" }
+tokio = { version = "1.55", features = ["rt", "sync", "macros", "time", "net", "io-util"] }
+
+[dev-dependencies]
+space-browser-raster = { path = "../raster" }
