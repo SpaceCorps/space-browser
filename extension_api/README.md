@@ -17,7 +17,7 @@ Store compatibility claim.
   installation epoch. Retains data across runtime replacement and permission
   changes; uninstall/reinstall cannot resurrect old data. The registry does
   not yet persist authoritative installation epochs across process restarts,
-  so this does **not** claim durable restored browser-profile storage across
+  so this uses an OS-random process scope to reject snapshots from another process, even if numerical epochs repeat, and does **not** claim durable restored browser-profile storage across
   reconstruction of the installed registry. A future host persists both.
 - Extension ID comes only from the actual current approved registry key.
   Context tokens bind one runtime and trusted document generation, are not

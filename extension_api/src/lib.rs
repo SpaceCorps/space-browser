@@ -5,7 +5,10 @@
 use serde_json::{Map, Value, json};
 use space_browser_extensions::{ExtensionId, ExtensionKey, Permission, Registry};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 
 const MAX_CONTEXTS: usize = 32;
 const MAX_REQUESTS: usize = 128;
@@ -26,6 +29,22 @@ const STORAGE_MEMORY_CHARGE: usize = 64 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 40 * 1024 * 1024;
 const MESSAGE_TIMEOUT_MS: u64 = 10_000;
 static NEXT_HOST: AtomicU64 = AtomicU64::new(1);
+static PROCESS_SCOPE: OnceLock<String> = OnceLock::new();
+// Registry epochs currently have process-local authority. A fresh process
+// must reject old snapshots even if numerical epochs happen to repeat.
+// This is an opaque host persistence scope, not an extension credential.
+fn process_scope() -> Result<&'static str> {
+    if PROCESS_SCOPE.get().is_none() {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| ApiError::InvalidSnapshot)?;
+        let value = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let _ = PROCESS_SCOPE.set(value);
+    }
+    PROCESS_SCOPE
+        .get()
+        .map(String::as_str)
+        .ok_or(ApiError::InvalidSnapshot)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApiError {
@@ -970,8 +989,10 @@ impl Runtime {
     pub fn snapshot(&mut self, registry: &Registry) -> Result<Vec<u8>> {
         self.prune(registry);
         let rows=self.storage.iter().map(|(p,s)|json!({"id":p.id.as_str(),"epoch":p.epoch,"entries":s.values.iter().map(|(k,v)|json!([k,v.value])).collect::<Vec<_>>() })).collect::<Vec<_>>();
-        let bytes = serde_json::to_vec(&json!({"version":1,"partitions":rows}))
-            .map_err(|_| ApiError::InvalidSnapshot)?;
+        let bytes = serde_json::to_vec(
+            &json!({"version":1,"process_scope":process_scope()?,"partitions":rows}),
+        )
+        .map_err(|_| ApiError::InvalidSnapshot)?;
         if bytes.len() > MAX_SNAPSHOT_BYTES {
             return Err(ApiError::Quota);
         }
@@ -987,9 +1008,14 @@ impl Runtime {
             return Err(ApiError::InvalidSnapshot);
         }
         let raw: Value = serde_json::from_slice(bytes).map_err(|_| ApiError::InvalidSnapshot)?;
+        let scope = process_scope()?;
         let root = raw
             .as_object()
-            .filter(|o| o.len() == 2 && o.get("version").and_then(Value::as_u64) == Some(1))
+            .filter(|o| {
+                o.len() == 3
+                    && o.get("version").and_then(Value::as_u64) == Some(1)
+                    && o.get("process_scope").and_then(Value::as_str) == Some(scope)
+            })
             .ok_or(ApiError::InvalidSnapshot)?;
         let rows = root
             .get("partitions")
