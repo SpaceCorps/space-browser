@@ -54,7 +54,7 @@ try {
     if((Get-FileHash -LiteralPath $UnsignedMsix -Algorithm SHA256).Hash -cne $packageBefore -or (Get-FileHash -LiteralPath $SignedPortable -Algorithm SHA256).Hash -cne $portableBeforeHash){throw 'Verified release inputs changed before signing.'}
     # Exactly one signing request for the already validated Windows package, using the existing profile.
     # Do NOT invoke this for a PE or arbitrary file, and do not fall back to another signer.
-    Invoke-ApprovedPackageSigner $signTool @('sign','/fd','SHA256','/tr','https://timestamp.acs.microsoft.com','/td','SHA256','/dlib',$dlib,'/dmdf',$metadata,$UnsignedMsix)
+    Invoke-ApprovedPackageSigner $signTool @('sign','/debug','/fd','SHA256','/tr','https://timestamp.acs.microsoft.com','/td','SHA256','/dlib',$dlib,'/dmdf',$metadata,$UnsignedMsix)
 } finally { Remove-PrivateSigningDirectory $metadataDir $metadata }
 # After native signing, verify public trust/timestamp and actual exact package certificate publisher.
 Assert-Signature $UnsignedMsix $signTool

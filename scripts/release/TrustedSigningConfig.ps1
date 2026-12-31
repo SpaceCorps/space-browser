@@ -116,6 +116,45 @@ function Remove-PrivateSigningDirectory([string]$Directory,[string]$Metadata) {
     }
     [IO.Directory]::Delete($Directory,$false)
 }
+# Bound native output in memory and report only numeric HRESULTs and fixed categories.
+# The diagnostic stream may contain profile/auth details: never print or persist raw text.
+function Initialize-PrivateSignerDiagnostics {
+    if('SpaceBrowserSignerDiagnostics' -as [type]){return}
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Text;
+using System.Threading.Tasks;
+using System.Text.RegularExpressions;
+using System.Collections.Generic;
+public static class SpaceBrowserSignerDiagnostics {
+    public static async Task<string> Drain(Stream source) {
+        const int cap=32768;
+        byte[] chunk=new byte[4096], first=new byte[cap], tail=new byte[cap];
+        int used=0, tailUsed=0, tailAt=0, n;
+        while((n=await source.ReadAsync(chunk,0,chunk.Length).ConfigureAwait(false))>0) {
+            int take=Math.Min(n,cap-used);
+            if(take>0){Buffer.BlockCopy(chunk,0,first,used,take);used+=take;}
+            for(int i=0;i<n;i++){tail[tailAt]=chunk[i];tailAt=(tailAt+1)%cap;tailUsed=Math.Min(cap,tailUsed+1);}
+        }
+        byte[] ordered=new byte[tailUsed];int start=(tailAt-tailUsed+cap)%cap;
+        for(int i=0;i<tailUsed;i++)ordered[i]=tail[(start+i)%cap];
+        return Summarize(Encoding.UTF8.GetString(first,0,used)+"\n"+Encoding.UTF8.GetString(ordered));
+    }
+    public static string Summarize(string raw) {
+        var result=new SortedSet<string>(StringComparer.Ordinal);
+        foreach(Match m in Regex.Matches(raw,@"(?i)\b0x[0-9a-f]{8}\b")) {
+            if(result.Count>=12)break;
+            result.Add(m.Value.ToUpperInvariant());
+        }
+        string[] labels={"SignerSign","certificate","timestamp","publisher","block map","authentication","dlib","metadata","network","access denied","invalid argument"};
+        var groups=new List<string>();
+        foreach(string label in labels)if(raw.IndexOf(label,StringComparison.OrdinalIgnoreCase)>=0)groups.Add(label);
+        return "HRESULT="+(result.Count==0?"none":String.Join(",",result))+"; categories="+(groups.Count==0?"none":String.Join(",",groups));
+    }
+}
+"@
+}
 function Invoke-ApprovedPackageSigner([string]$Executable,[string[]]$Arguments) {
     $limit=240
     if($env:SPACECORPS_CODESIGN_LIMIT){if($env:SPACECORPS_CODESIGN_LIMIT -notmatch '^[1-9][0-9]{0,2}$' -or [int]$env:SPACECORPS_CODESIGN_LIMIT -gt 600){throw 'Approved signer timeout invalid.'};$limit=[int]$env:SPACECORPS_CODESIGN_LIMIT}
@@ -123,10 +162,12 @@ function Invoke-ApprovedPackageSigner([string]$Executable,[string[]]$Arguments) 
     # context; do not export tokens, copy credentials, use shell interpolation, or log native output.
     $info=[Diagnostics.ProcessStartInfo]::new();$info.FileName=$Executable;$info.UseShellExecute=$false;$info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
     foreach($arg in $Arguments){$info.ArgumentList.Add($arg)}
+    Initialize-PrivateSignerDiagnostics
     $process=[Diagnostics.Process]::Start($info)
     try {
-        $stdout=$process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null);$stderr=$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $stdout=[SpaceBrowserSignerDiagnostics]::Drain($process.StandardOutput.BaseStream);$stderr=[SpaceBrowserSignerDiagnostics]::Drain($process.StandardError.BaseStream)
         if(-not $process.WaitForExit($limit*1000)){try{$process.Kill($true)}catch{};[void]$process.WaitForExit(5000);throw 'Authorized package signing timed out; do not distribute.'}
-        if(-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),5000) -or $process.ExitCode -ne 0){throw 'Authorized package signing failed; do not distribute.'}
+        if(-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout,$stderr),5000)){throw 'Authorized package signing output drain timed out; do not distribute.'}
+        if($process.ExitCode -ne 0){throw ('Authorized package signing failed; do not distribute. Exit='+$process.ExitCode+'; stdout '+$stdout.Result+'; stderr '+$stderr.Result)}
     }finally{$process.Dispose()}
 }

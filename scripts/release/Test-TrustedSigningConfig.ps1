@@ -45,3 +45,14 @@ timestamp_url=https://timestamp.acs.microsoft.com
 }
 if(Test-Path -LiteralPath $dir){throw 'Temporary fixture cleanup failed.'}
 'All synthetic profile, metadata, publisher and cleanup tests passed (no real configuration, Azure CLI or SignTool invoked).'
+
+Initialize-PrivateSignerDiagnostics
+$synthetic='SENSITIVE-DO-NOT-PRINT endpoint example.invalid SignerSign() failed 0x8007000b timestamp token-secret'
+$summary=[SpaceBrowserSignerDiagnostics]::Summarize($synthetic)
+if($summary -notmatch '0X8007000B' -or $summary -notmatch 'SignerSign' -or $summary -match 'SENSITIVE|example.invalid|token-secret'){throw 'Diagnostic redaction failed.'}
+$fixtureStream=[IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes(('x'*100000)+$synthetic))
+try {
+ $summary=[SpaceBrowserSignerDiagnostics]::Drain($fixtureStream).GetAwaiter().GetResult()
+ if($summary -notmatch '0X8007000B' -or $summary -match 'SENSITIVE|token-secret'){throw 'Bounded diagnostic drain failed.'}
+}finally{$fixtureStream.Dispose()}
+'Bounded and redacted native diagnostic synthetic tests passed.'
