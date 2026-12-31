@@ -1,0 +1,822 @@
+//! Compact arena DOM and a conservative subset of HTML tree construction.
+use super::{Attribute, Doctype, Error, Limits, ScanMode, Stats, Token, Tokenizer};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct NodeId(std::num::NonZeroU32);
+impl NodeId {
+    pub const ROOT: Self = Self(std::num::NonZeroU32::MIN);
+    /// Numeric arena index; the internal one-based representation gives Option<NodeId>
+    /// a four-byte niche instead of a separate discriminant.
+    pub const fn index(self) -> u32 {
+        self.0.get() - 1
+    }
+    pub const fn from_index(index: u32) -> Option<Self> {
+        match index.checked_add(1) {
+            Some(n) => match std::num::NonZeroU32::new(n) {
+                Some(n) => Some(Self(n)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Document,
+    Doctype(Box<Doctype>),
+    Element {
+        name: String,
+        attributes: Vec<Attribute>,
+    },
+    Text(String),
+    Comment(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub kind: NodeKind,
+    pub parent: Option<NodeId>,
+    pub first_child: Option<NodeId>,
+    pub last_child: Option<NodeId>,
+    pub next_sibling: Option<NodeId>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Document {
+    nodes: Vec<Node>,
+    html: NodeId,
+    head: NodeId,
+    body: NodeId,
+    payload_bytes: usize,
+    stats: Stats,
+    tree_recoveries: u64,
+}
+impl Document {
+    pub fn root(&self) -> NodeId {
+        NodeId::ROOT
+    }
+    pub fn html(&self) -> NodeId {
+        self.html
+    }
+    pub fn head(&self) -> NodeId {
+        self.head
+    }
+    pub fn body(&self) -> NodeId {
+        self.body
+    }
+    pub fn nodes(&self) -> &[Node] {
+        &self.nodes
+    }
+    pub fn node(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(id.index() as usize)
+    }
+    pub fn payload_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+    pub fn tree_recoveries(&self) -> u64 {
+        self.tree_recoveries
+    }
+    pub fn children(&self, id: NodeId) -> Children<'_> {
+        Children {
+            document: self,
+            next: self.node(id).and_then(|n| n.first_child),
+        }
+    }
+    pub fn first_element(&self, name: &str) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .position(|n| matches!(&n.kind,NodeKind::Element{name:n,..} if n==name))
+            .map(|n| NodeId::from_index(n as u32).unwrap())
+    }
+    /// Iterative ordered descendant text; comments and element attributes do not contribute.
+    pub fn text_content(&self, id: NodeId) -> Option<String> {
+        self.node(id)?;
+        let mut result = String::new();
+        let mut current = Some(id);
+        while let Some(n) = current {
+            let node = self.node(n)?;
+            if let NodeKind::Text(s) = &node.kind {
+                result.push_str(s);
+            }
+            if let Some(child) = node.first_child {
+                current = Some(child);
+                continue;
+            }
+            let mut up = n;
+            loop {
+                if up == id {
+                    current = None;
+                    break;
+                }
+                let node = self.node(up)?;
+                if let Some(next) = node.next_sibling {
+                    current = Some(next);
+                    break;
+                }
+                up = node.parent?;
+            }
+        }
+        Some(result)
+    }
+    /// Tree links are checked independently of parser insertion logic; useful in fuzz/regression tests.
+    pub fn validate_links(&self) -> bool {
+        if self.nodes.is_empty() || self.nodes[0].parent.is_some() {
+            return false;
+        }
+        let mut seen = vec![false; self.nodes.len()];
+        seen[0] = true;
+        for (i, p) in self.nodes.iter().enumerate() {
+            let mut child = p.first_child;
+            let mut last = None;
+            while let Some(id) = child {
+                let Some(n) = self.node(id) else { return false };
+                let index = id.index() as usize;
+                if index <= i
+                    || seen[index]
+                    || n.parent != Some(NodeId::from_index(i as u32).unwrap())
+                {
+                    return false;
+                }
+                seen[index] = true;
+                last = Some(id);
+                child = n.next_sibling;
+            }
+            if last != p.last_child {
+                return false;
+            }
+            if matches!(
+                p.kind,
+                NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Doctype(_)
+            ) && p.first_child.is_some()
+            {
+                return false;
+            }
+        }
+        seen.into_iter().all(|v| v)
+            && matches!(self.node(self.html).map(|n|&n.kind),Some(NodeKind::Element{name,..}) if name=="html")
+            && matches!(self.node(self.head).map(|n|&n.kind),Some(NodeKind::Element{name,..}) if name=="head")
+            && matches!(self.node(self.body).map(|n|&n.kind),Some(NodeKind::Element{name,..}) if name=="body")
+    }
+}
+pub struct Children<'a> {
+    document: &'a Document,
+    next: Option<NodeId>,
+}
+impl Iterator for Children<'_> {
+    type Item = NodeId;
+    fn next(&mut self) -> Option<Self::Item> {
+        let id = self.next?;
+        self.next = self.document.node(id)?.next_sibling;
+        Some(id)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    BeforeHtml,
+    BeforeHead,
+    InHead,
+    AfterHead,
+    InBody,
+    AfterBody,
+}
+struct Builder {
+    limits: Limits,
+    nodes: Vec<Node>,
+    stack: Vec<NodeId>,
+    html: Option<NodeId>,
+    head: Option<NodeId>,
+    body: Option<NodeId>,
+    mode: Mode,
+    doctype_seen: bool,
+    strip_initial_lf: Option<NodeId>,
+    payload: usize,
+    recoveries: u64,
+}
+impl Builder {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            nodes: vec![Node {
+                kind: NodeKind::Document,
+                parent: None,
+                first_child: None,
+                last_child: None,
+                next_sibling: None,
+            }],
+            stack: vec![],
+            html: None,
+            head: None,
+            body: None,
+            mode: Mode::BeforeHtml,
+            doctype_seen: false,
+            strip_initial_lf: None,
+            payload: 0,
+            recoveries: 0,
+        }
+    }
+    fn error(&mut self) {
+        self.recoveries = self.recoveries.saturating_add(1);
+    }
+    fn current(&self) -> NodeId {
+        self.stack.last().copied().unwrap_or(NodeId::ROOT)
+    }
+    fn name(&self, id: NodeId) -> Option<&str> {
+        match &self.nodes[id.index() as usize].kind {
+            NodeKind::Element { name, .. } => Some(name),
+            _ => None,
+        }
+    }
+    fn charge(&mut self, n: usize) -> Result<(), Error> {
+        self.payload = self
+            .payload
+            .checked_add(n)
+            .filter(|&n| n <= self.limits.max_dom_bytes)
+            .ok_or(Error::Limit("DOM payload bytes"))?;
+        Ok(())
+    }
+    fn add(&mut self, parent: NodeId, kind: NodeKind) -> Result<NodeId, Error> {
+        if self.nodes.len() >= self.limits.max_nodes {
+            return Err(Error::Limit("DOM nodes"));
+        }
+        let charge = match &kind {
+            NodeKind::Document => 0,
+            NodeKind::Text(s) | NodeKind::Comment(s) => s.len(),
+            NodeKind::Doctype(d) => {
+                d.name.len()
+                    + d.public_id.as_ref().map_or(0, String::len)
+                    + d.system_id.as_ref().map_or(0, String::len)
+            }
+            NodeKind::Element { name, attributes } => {
+                name.len()
+                    + attributes
+                        .iter()
+                        .map(|a| a.name.len() + a.value.len())
+                        .sum::<usize>()
+            }
+        };
+        self.charge(charge)?;
+        let id = NodeId::from_index(self.nodes.len() as u32).unwrap();
+        let last = self.nodes[parent.index() as usize].last_child;
+        self.nodes.push(Node {
+            kind,
+            parent: Some(parent),
+            first_child: None,
+            last_child: None,
+            next_sibling: None,
+        });
+        if let Some(last) = last {
+            self.nodes[last.index() as usize].next_sibling = Some(id);
+        } else {
+            self.nodes[parent.index() as usize].first_child = Some(id);
+        }
+        self.nodes[parent.index() as usize].last_child = Some(id);
+        Ok(id)
+    }
+    fn text(&mut self, parent: NodeId, s: String) -> Result<(), Error> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        if let Some(last) = self.nodes[parent.index() as usize].last_child
+            && matches!(self.nodes[last.index() as usize].kind, NodeKind::Text(_))
+        {
+            self.charge(s.len())?;
+            if let NodeKind::Text(t) = &mut self.nodes[last.index() as usize].kind {
+                t.push_str(&s);
+            }
+            return Ok(());
+        }
+        self.add(parent, NodeKind::Text(s))?;
+        Ok(())
+    }
+    fn element(
+        &mut self,
+        name: String,
+        attributes: Vec<Attribute>,
+        push: bool,
+    ) -> Result<NodeId, Error> {
+        if push && self.stack.len() >= self.limits.max_depth {
+            return Err(Error::Limit("open element depth"));
+        }
+        let id = self.add(self.current(), NodeKind::Element { name, attributes })?;
+        if push {
+            self.stack.push(id);
+        }
+        Ok(id)
+    }
+    fn implied(&mut self, name: &str) -> Result<NodeId, Error> {
+        self.element(name.into(), vec![], true)
+    }
+    fn merge_attrs(&mut self, id: NodeId, attrs: Vec<Attribute>) -> Result<(), Error> {
+        for a in attrs {
+            let NodeKind::Element { attributes, .. } = &self.nodes[id.index() as usize].kind else {
+                unreachable!()
+            };
+            if attributes.iter().any(|old| old.name == a.name) {
+                continue;
+            }
+            if attributes.len() >= self.limits.max_attributes {
+                return Err(Error::Limit("attributes per element"));
+            }
+            self.charge(a.name.len() + a.value.len())?;
+            if let NodeKind::Element { attributes, .. } = &mut self.nodes[id.index() as usize].kind
+            {
+                attributes.push(a);
+            }
+        }
+        Ok(())
+    }
+    fn html(&mut self, attrs: Vec<Attribute>) -> Result<(), Error> {
+        if let Some(id) = self.html {
+            return self.merge_attrs(id, attrs);
+        }
+        let id = self.element("html".into(), attrs, true)?;
+        self.html = Some(id);
+        self.mode = Mode::BeforeHead;
+        Ok(())
+    }
+    fn head(&mut self, attrs: Vec<Attribute>) -> Result<(), Error> {
+        let id = self.element("head".into(), attrs, true)?;
+        self.head = Some(id);
+        self.mode = Mode::InHead;
+        Ok(())
+    }
+    fn leave_head(&mut self) {
+        self.stack.truncate(1);
+        self.mode = Mode::AfterHead;
+    }
+    fn body(&mut self, attrs: Vec<Attribute>) -> Result<(), Error> {
+        if let Some(id) = self.body {
+            return self.merge_attrs(id, attrs);
+        }
+        self.stack.truncate(1);
+        let id = self.element("body".into(), attrs, true)?;
+        self.body = Some(id);
+        self.mode = Mode::InBody;
+        Ok(())
+    }
+    fn close(&mut self, name: &str) -> bool {
+        if let Some(i) = self
+            .stack
+            .iter()
+            .rposition(|&id| self.name(id) == Some(name))
+        {
+            // HTML/body roots cannot be removed by ordinary close operations.
+            if i >= 2 {
+                self.stack.truncate(i);
+                return true;
+            }
+        }
+        false
+    }
+    fn close_in_scope(&mut self, names: &[&str], boundaries: &[&str]) -> bool {
+        for i in (2..self.stack.len()).rev() {
+            let name = self.name(self.stack[i]).unwrap_or("");
+            if names.contains(&name) {
+                self.stack.truncate(i);
+                return true;
+            }
+            if boundaries.contains(&name) {
+                break;
+            }
+        }
+        false
+    }
+    fn current_name(&self) -> &str {
+        self.name(self.current()).unwrap_or("")
+    }
+    fn insert_body_start(
+        &mut self,
+        name: String,
+        attrs: Vec<Attribute>,
+        slash: bool,
+    ) -> Result<(), Error> {
+        if name == "html" {
+            self.error();
+            return self.merge_attrs(self.html.unwrap(), attrs);
+        }
+        if name == "body" {
+            self.error();
+            return self.merge_attrs(self.body.unwrap(), attrs);
+        }
+        if name == "head" {
+            self.error();
+            return Ok(());
+        }
+        if name == "li" {
+            self.close_in_scope(&["li"], &["ol", "ul", "menu"]);
+            self.close_in_scope(&["p"], &["table", "td", "th"]);
+        }
+        if matches!(name.as_str(), "dt" | "dd") {
+            self.close_in_scope(&["dt", "dd"], &["dl"]);
+            self.close_in_scope(&["p"], &["table", "td", "th"]);
+        }
+        if name == "option" && self.current_name() == "option" {
+            self.close("option");
+        }
+        if name == "optgroup" {
+            if self.current_name() == "option" {
+                self.close("option");
+            }
+            if self.current_name() == "optgroup" {
+                self.close("optgroup");
+            }
+        }
+        if heading(&name) && heading(self.current_name()) {
+            let n = self.current_name().to_owned();
+            self.close(&n);
+        }
+        if closes_p(&name) {
+            self.close_in_scope(&["p"], &["table", "td", "th", "button"]);
+        }
+        match name.as_str() {
+            "thead" | "tbody" | "tfoot" => {
+                self.close_in_scope(&["td", "th"], &["table"]);
+                self.close_in_scope(&["tr"], &["table"]);
+                self.close_in_scope(&["thead", "tbody", "tfoot"], &["table"]);
+            }
+            "tr" => {
+                self.close_in_scope(&["td", "th"], &["table"]);
+                self.close_in_scope(&["tr"], &["table"]);
+                if self.current_name() == "table" {
+                    self.implied("tbody")?;
+                }
+            }
+            "td" | "th" => {
+                self.close_in_scope(&["td", "th"], &["tr", "table"]);
+                if self.current_name() == "table" {
+                    self.implied("tbody")?;
+                }
+                if matches!(self.current_name(), "thead" | "tbody" | "tfoot") {
+                    self.implied("tr")?;
+                }
+            }
+            _ => {}
+        }
+        let void = is_void(&name);
+        if slash && !void {
+            self.error();
+        }
+        let strip = matches!(name.as_str(), "pre" | "listing" | "textarea");
+        let id = self.element(name, attrs, !void)?;
+        if strip {
+            self.strip_initial_lf = Some(id);
+        }
+        Ok(())
+    }
+    fn consume(&mut self, mut token: Token) -> Result<(), Error> {
+        if let Some(id) = self.strip_initial_lf.take()
+            && self.current() == id
+            && let Token::Text(s) = &mut token
+            && s.starts_with('\n')
+        {
+            s.remove(0);
+            if s.is_empty() {
+                return Ok(());
+            }
+        }
+        loop {
+            if let Token::Text(s) = &mut token {
+                match self.mode {
+                    Mode::BeforeHtml | Mode::BeforeHead => {
+                        let n = s.len() - s.trim_start_matches(html_space).len();
+                        if n > 0 {
+                            s.drain(..n);
+                        }
+                        if s.is_empty() {
+                            return Ok(());
+                        }
+                    }
+                    Mode::InHead if self.current() == self.head.unwrap() => {
+                        let n = s.len() - s.trim_start_matches(html_space).len();
+                        if n > 0 && n < s.len() {
+                            let remainder = s.split_off(n);
+                            let prefix = std::mem::replace(s, remainder);
+                            self.text(self.current(), prefix)?;
+                        }
+                    }
+                    Mode::AfterHead => {
+                        let n = s.len() - s.trim_start_matches(html_space).len();
+                        if n > 0 && n < s.len() {
+                            let remainder = s.split_off(n);
+                            let prefix = std::mem::replace(s, remainder);
+                            self.text(self.current(), prefix)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match self.mode {
+                Mode::BeforeHtml => match token {
+                    Token::Doctype(d) => {
+                        if self.doctype_seen {
+                            self.error();
+                        } else {
+                            self.add(NodeId::ROOT, NodeKind::Doctype(Box::new(d)))?;
+                            self.doctype_seen = true;
+                        }
+                        return Ok(());
+                    }
+                    Token::Comment(s) => {
+                        self.add(NodeId::ROOT, NodeKind::Comment(s))?;
+                        return Ok(());
+                    }
+                    Token::Text(ref s) if whitespace(s) => return Ok(()),
+                    Token::StartTag {
+                        name, attributes, ..
+                    } if name == "html" => return self.html(attributes),
+                    _ => {
+                        self.html(vec![])?;
+                        continue;
+                    }
+                },
+                Mode::BeforeHead => match token {
+                    Token::Text(ref s) if whitespace(s) => return Ok(()),
+                    Token::Comment(s) => {
+                        self.add(self.current(), NodeKind::Comment(s))?;
+                        return Ok(());
+                    }
+                    Token::Doctype(_) => {
+                        self.error();
+                        return Ok(());
+                    }
+                    Token::StartTag {
+                        name, attributes, ..
+                    } if name == "head" => return self.head(attributes),
+                    Token::StartTag {
+                        name, attributes, ..
+                    } if name == "html" => return self.merge_attrs(self.html.unwrap(), attributes),
+                    _ => {
+                        self.head(vec![])?;
+                        continue;
+                    }
+                },
+                Mode::InHead => {
+                    if self.current() != self.head.unwrap() {
+                        match token {
+                            Token::Text(s) => return self.text(self.current(), s),
+                            Token::Comment(s) => {
+                                self.add(self.current(), NodeKind::Comment(s))?;
+                                return Ok(());
+                            }
+                            Token::EndTag { name } if self.name(self.current()) == Some(&name) => {
+                                self.stack.pop();
+                                return Ok(());
+                            }
+                            _ => {
+                                self.error();
+                                self.stack.truncate(2);
+                                continue;
+                            }
+                        }
+                    }
+                    match token {
+                        Token::Text(ref s) if whitespace(s) => {
+                            if let Token::Text(s) = token {
+                                return self.text(self.current(), s);
+                            } else {
+                                unreachable!()
+                            }
+                        }
+                        Token::Comment(s) => {
+                            self.add(self.current(), NodeKind::Comment(s))?;
+                            return Ok(());
+                        }
+                        Token::Doctype(_) => {
+                            self.error();
+                            return Ok(());
+                        }
+                        Token::StartTag {
+                            name, attributes, ..
+                        } if name == "html" => {
+                            return self.merge_attrs(self.html.unwrap(), attributes);
+                        }
+                        Token::StartTag {
+                            name, attributes, ..
+                        } if matches!(
+                            name.as_str(),
+                            "base" | "basefont" | "bgsound" | "link" | "meta"
+                        ) =>
+                        {
+                            self.element(name, attributes, false)?;
+                            return Ok(());
+                        }
+                        Token::StartTag {
+                            name, attributes, ..
+                        } if matches!(name.as_str(), "title" | "style" | "script" | "noframes") => {
+                            self.element(name, attributes, true)?;
+                            return Ok(());
+                        }
+                        Token::StartTag { name, .. } if name == "head" => {
+                            self.error();
+                            return Ok(());
+                        }
+                        Token::EndTag { name } if name == "head" => {
+                            self.leave_head();
+                            return Ok(());
+                        }
+                        _ => {
+                            self.leave_head();
+                            continue;
+                        }
+                    }
+                }
+                Mode::AfterHead => match token {
+                    Token::Text(ref s) if whitespace(s) => {
+                        if let Token::Text(s) = token {
+                            return self.text(self.current(), s);
+                        } else {
+                            unreachable!()
+                        }
+                    }
+                    Token::Comment(s) => {
+                        self.add(self.current(), NodeKind::Comment(s))?;
+                        return Ok(());
+                    }
+                    Token::Doctype(_) => {
+                        self.error();
+                        return Ok(());
+                    }
+                    Token::StartTag {
+                        name, attributes, ..
+                    } if name == "body" => return self.body(attributes),
+                    Token::StartTag {
+                        name, attributes, ..
+                    } if name == "html" => return self.merge_attrs(self.html.unwrap(), attributes),
+                    _ => {
+                        self.body(vec![])?;
+                        continue;
+                    }
+                },
+                Mode::InBody => match token {
+                    Token::Text(s) => return self.text(self.current(), s),
+                    Token::Comment(s) => {
+                        self.add(self.current(), NodeKind::Comment(s))?;
+                        return Ok(());
+                    }
+                    Token::Doctype(_) => {
+                        self.error();
+                        return Ok(());
+                    }
+                    Token::StartTag {
+                        name,
+                        attributes,
+                        self_closing,
+                    } => return self.insert_body_start(name, attributes, self_closing),
+                    Token::EndTag { name } => {
+                        if name == "body" || name == "html" {
+                            self.stack.truncate(2);
+                            self.mode = Mode::AfterBody;
+                        } else if name == "br" {
+                            self.error();
+                            self.element("br".into(), vec![], false)?;
+                        } else if name == "p"
+                            && !self.close_in_scope(&["p"], &["table", "td", "th", "button"])
+                        {
+                            self.error();
+                            self.element("p".into(), vec![], false)?;
+                        } else if name != "p" && !self.close(&name) {
+                            self.error();
+                        }
+                        return Ok(());
+                    }
+                },
+                Mode::AfterBody => match token {
+                    Token::Comment(s) => {
+                        self.add(self.html.unwrap(), NodeKind::Comment(s))?;
+                        return Ok(());
+                    }
+                    Token::EndTag { name } if name == "html" => return Ok(()),
+                    Token::Text(ref s) if whitespace(s) => {
+                        self.mode = Mode::InBody;
+                        let r = self.consume(token);
+                        self.mode = Mode::AfterBody;
+                        return r;
+                    }
+                    _ => {
+                        self.error();
+                        self.mode = Mode::InBody;
+                        continue;
+                    }
+                },
+            }
+        }
+    }
+    fn finish(mut self, stats: Stats) -> Result<Document, Error> {
+        if self.html.is_none() {
+            self.html(vec![])?;
+        }
+        if self.head.is_none() {
+            self.head(vec![])?;
+        }
+        if self.body.is_none() {
+            self.leave_head();
+            self.body(vec![])?;
+        }
+        let doc = Document {
+            nodes: self.nodes,
+            html: self.html.unwrap(),
+            head: self.head.unwrap(),
+            body: self.body.unwrap(),
+            payload_bytes: self.payload,
+            stats,
+            tree_recoveries: self.recoveries,
+        };
+        debug_assert!(doc.validate_links());
+        Ok(doc)
+    }
+}
+fn html_space(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
+}
+fn whitespace(s: &str) -> bool {
+    s.chars().all(html_space)
+}
+fn heading(s: &str) -> bool {
+    matches!(s, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+fn closes_p(s: &str) -> bool {
+    matches!(
+        s,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "listing"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+fn is_void(s: &str) -> bool {
+    matches!(
+        s,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+            | "basefont"
+            | "bgsound"
+            | "keygen"
+    )
+}
+
+/// Streaming document parser: tokens are consumed directly into the arena, never buffered as a Vec.
+pub struct Parser {
+    tokenizer: Tokenizer,
+    builder: Builder,
+}
+impl Parser {
+    pub fn new(limits: Limits, scan: ScanMode) -> Result<Self, Error> {
+        let limits = limits.validate()?;
+        Ok(Self {
+            tokenizer: Tokenizer::new(limits, scan)?,
+            builder: Builder::new(limits),
+        })
+    }
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let builder = &mut self.builder;
+        self.tokenizer.push(bytes, &mut |t| builder.consume(t))
+    }
+    pub fn finish(mut self) -> Result<Document, Error> {
+        let builder = &mut self.builder;
+        self.tokenizer.finish(&mut |t| builder.consume(t))?;
+        self.builder.finish(self.tokenizer.stats())
+    }
+}
+pub fn parse(bytes: &[u8], limits: Limits, scan: ScanMode) -> Result<Document, Error> {
+    let mut p = Parser::new(limits, scan)?;
+    p.push(bytes)?;
+    p.finish()
+}

@@ -12,16 +12,20 @@ A Rust-first web browser project focused on low latency, memory efficiency, and 
 4. Implement a measured memory budget: per-tab accounting, background throttling, tab suspension/discard, bounded caches, and content eviction under memory pressure. Avoid duplicated parser/DOM/renderer buffers; use shared immutable data and bounded pooling where profiling supports it.
 5. Produce a benchmark report against the current stable Strawberry Browser and a mainstream baseline on identical machines, settings, pages, and feature levels. See [benchmark plan](docs/benchmarks.md).
 
-## Initial Rust code
+## Native parsing foundation
 
-The dependency-free workspace contains an experimental, runtime-dispatched AVX2 scanner with a portable scalar fallback, as a small example of the optimization pattern intended for web parsing. This is not a full tokenizer or rendering engine. Run portable correctness tests with:
+The dependency-free workspace now includes a streaming UTF-8 HTML tokenizer and compact arena DOM, with runtime-dispatched AVX2/scalar scanning in actual parsing. It supports character references from all 2,231 official WHATWG names, markup/attributes, ordinary raw-text and RCDATA, malformed recovery, explicit memory/depth limits, and implied document structure in a conservative subset of HTML tree construction. See [parser design and compatibility limits](docs/parser.md).
+
+Run the actual native CLI:
 
 ```sh
 cargo test --locked
 cargo run --locked -- --capabilities
+cargo run --release --locked -- --parse fixtures/parser-pilot.html --chunk 7 --tree
+cargo run --release --locked -- --benchmark --iterations 9 --sections 2000
 ```
 
-The capability command reports CPU SIMD support, with no network access and no GUI. Real browser work starts with engine integration and compatibility tests.
+This is a local parser vertical, not a complete standards-conforming browser engine. Script source is inert; no rendering, JavaScript, UI, navigation or network access has been added. Parser-only timings must not be represented as Strawberry Browser or complete-browser comparisons.
 
 ## Project guardrails
 
