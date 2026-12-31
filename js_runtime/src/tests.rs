@@ -261,3 +261,128 @@ fn exact_retained_callback_honors_remaining_host_deadline() {
     );
     assert!(r.poisoned());
 }
+
+#[test]
+fn prepared_fixture_function_retains_actual_closure_and_exact_source() {
+    let k = DocumentKey::new(1, 1, Origin::fixture("compiled").unwrap()).unwrap();
+    let mut r = realm(&k);
+    let source = "(() => { let n = 0; return x => { n += x; return n; }; })()";
+    let f = r.prepare_fixture_function(&k, source).unwrap();
+    assert_eq!(f.source(), source);
+    assert!(f.preparation().engine_heap_after > 0);
+    assert_eq!(
+        r.invoke_fixture_function(&k, &f, &json!(3)).unwrap().0,
+        ResultValue::Json(json!(3))
+    );
+    assert_eq!(
+        r.invoke_fixture_function(&k, &f, &json!(4)).unwrap().0,
+        ResultValue::Json(json!(7))
+    );
+    // Preparing identical source again creates a fresh closure; no observable evaluation is skipped.
+    let other = r.prepare_fixture_function(&k, source).unwrap();
+    assert_eq!(
+        r.invoke_fixture_function(&k, &other, &json!(2)).unwrap().0,
+        ResultValue::Json(json!(2))
+    );
+    assert!(r.release_fixture_function(&k, f).unwrap());
+}
+
+#[test]
+fn prepared_function_refuses_foreign_realm_generation_web_and_overquota() {
+    let k = DocumentKey::new(1, 1, Origin::fixture("compiled").unwrap()).unwrap();
+    let next = DocumentKey::new(1, 2, Origin::fixture("compiled").unwrap()).unwrap();
+    let mut first = realm(&k);
+    let f = first.prepare_fixture_function(&k, "x => x + 1").unwrap();
+    let mut foreign = realm(&k);
+    assert_eq!(
+        foreign
+            .invoke_fixture_function(&k, &f, &json!(1))
+            .unwrap_err(),
+        Error::UnknownCallback
+    );
+    let mut replacement = realm(&next);
+    assert_eq!(
+        replacement
+            .invoke_fixture_function(&next, &f, &json!(1))
+            .unwrap_err(),
+        Error::StaleDocument
+    );
+    let web = key(3, "https://example.test");
+    assert_eq!(
+        realm(&web)
+            .prepare_fixture_function(&web, "x=>x")
+            .unwrap_err(),
+        Error::Identity
+    );
+    assert_eq!(
+        first
+            .prepare_fixture_function(&k, &"x".repeat(limits().source_bytes + 1))
+            .unwrap_err(),
+        Error::SourceQuota
+    );
+    assert!(first.release_fixture_function(&k, f).unwrap());
+}
+
+#[test]
+fn prepared_fixture_reuse_obeys_deadline_cancel_and_callback_quota() {
+    let k = DocumentKey::new(1, 1, Origin::fixture("compiled").unwrap()).unwrap();
+    let mut r = realm(&k);
+    let f = r.prepare_fixture_function(&k, "x=>x").unwrap();
+    r.cancellation().cancel();
+    assert_eq!(
+        r.invoke_fixture_function(&k, &f, &json!(1)).unwrap_err(),
+        Error::Cancelled
+    );
+    let mut timed = Realm::new_fixture(
+        k.clone(),
+        &doc("<p>fixture</p>"),
+        Limits {
+            turn: Duration::from_millis(20),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let f = timed
+        .prepare_fixture_function(&k, "x=>{while(true){}} ")
+        .unwrap();
+    assert_eq!(
+        timed
+            .invoke_fixture_function(&k, &f, &json!(0))
+            .unwrap_err(),
+        Error::Deadline
+    );
+    assert!(timed.poisoned());
+    let mut quota = realm(&k);
+    let mut handles = Vec::new();
+    for _ in 0..64 {
+        handles.push(quota.prepare_fixture_function(&k, "x=>x").unwrap());
+    }
+    assert!(
+        quota
+            .release_fixture_function(&k, handles.pop().unwrap())
+            .unwrap()
+    );
+    handles.push(quota.prepare_fixture_function(&k, "x=>x").unwrap());
+    assert_eq!(
+        quota.prepare_fixture_function(&k, "x=>x").unwrap_err(),
+        Error::CallbackQuota
+    );
+}
+
+#[test]
+fn trusted_fixture_script_discards_completion_but_preserves_state_and_limits() {
+    let k = DocumentKey::new(1, 1, Origin::fixture("script").unwrap()).unwrap();
+    let mut r = realm(&k);
+    r.evaluate_fixture_script(&k, "globalThis.counter=3; (()=>42)")
+        .unwrap();
+    assert_eq!(r.evaluate(&k, "counter"), value(json!(3)));
+    let web = key(2, "https://example.test");
+    assert_eq!(
+        realm(&web).evaluate_fixture_script(&web, "1"),
+        Err(Error::Identity)
+    );
+    assert_eq!(
+        r.evaluate_fixture_script(&k, &"x".repeat(limits().source_bytes + 1)),
+        Err(Error::SourceQuota)
+    );
+}
