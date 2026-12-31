@@ -128,3 +128,6 @@ mod tests {
 }
 
 pub mod html;
+
+/// Deterministic bounded normal-flow layout and local display list.
+pub mod layout;

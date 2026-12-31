@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Original Space Browser layout pilot</title>
+  <style>
+    body { margin: 16px; font-size: 16px; color: #23334d; background-color: #edf2f7; }
+    main { max-width: 720px; margin-left: auto; margin-right: auto; }
+    header { background-color: #123457; color: white; padding: 18px; margin-bottom: 12px; }
+    h1 { font-size: 24px; line-height: 30px; margin-bottom: 8px; }
+    h2 { font-size: 20px; margin-bottom: 8px; }
+    .panel { background-color: white; margin-bottom: 12px; padding: 12px; border: 2px solid #b5c5d8; }
+    .accent { color: #006a75; }
+    .preview { margin-top: 8px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <header><h1>Space Browser layout pilot</h1><p>Normal flow, bounded text runs, and local drawing.</p></header>
+    <article class="panel"><h2>One original document</h2><p>Each block follows the previous block. Words wrap, padding keeps text away from borders, and an inline <span class="accent">accent</span> uses the computed color.</p></article>
+    <article class="panel"><h2>Image placeholder</h2><p>The local display list does not fetch pictures. The rectangle below represents the requested image dimensions.</p><div class="preview"><img width="150" height="70" alt="Local image" src="https://example.invalid/never-loaded.png"></div></article>
+    <article class="panel"><h2>Scroll and clipping</h2><p>Scroll the viewport without regenerating the DOM. Only intersecting display commands are emitted by the SVG preview. This is measured geometry, not a full browser benchmark.</p></article>
+    <p class="hidden">This hidden line must not enter the display list.</p>
+  </main>
+</body>
+</html>

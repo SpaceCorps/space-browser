@@ -1,0 +1,25 @@
+# Native normal-flow layout and display list
+
+This is the first dependency-free CPU layout/paint vertical over the actual compact `html::Document`. It does not fetch URLs, decode images, execute scripts, shape real fonts, or create a desktop window. The display list and its SVG preview are test fixtures for geometry, resource bounds, and later native renderer integration, not a standards-complete browser engine.
+
+## Pipeline and memory
+
+1. Validate the existing arena links and reject over-budget node counts before layout. Visit in DOM order with a bounded recursion depth (default 128, hard maximum 256). Non-rendered elements are skipped without treating their content as executable.
+2. Obtain CSS values through `layout::StyleSource` (`NodeId`, CSS longhand property name). Layout does not parse CSS rules or cascade selectors itself. `Unstyled` provides documented defaults for isolated geometry tests; real computed-style tables can implement the adapter.
+3. Calculate deterministic integer CSS-pixel boxes. Block margins/padding/borders and content width (including min/max width, border-box sizing and simple auto horizontal margins) determine normal flow. Anonymous inline runs share line state; collapse ordinary CSS whitespace, wrap words, split an oversized word only at UTF-8 codepoint boundaries, respect basic `pre`/`pre-wrap`/`nowrap`, and align left/center/right. Text metrics are an explicit fixed-width approximation, not font measurement or Unicode shaping. Images create inert rectangles with optional escaped alt text, based on supported CSS/HTML dimensions; the image URL is not consumed.
+4. Store commands in one `Vec<DrawCommand>` and visible text in one `String` arena, referenced by compact offsets. Adjacent runs sharing node/style/line merge, so each word does not require an allocation. `DisplayList::stats()` reports retained capacities of these two output arenas, not DOM memory, CSS memory, allocator overhead, temporary validation bits or system RSS. Output limits bound node count, depth, command count, copied text bytes, retained output bytes and page extents; failures return errors, not a partially successful painting.
+5. Keep page-space coordinates, calculate page size separately from viewport size, clamp the scroll position, and yield intersecting translated commands and clip rectangles. The simple linear culling loop is deliberately a baseline. `write_svg` streams a silent local preview with escaped text and a viewport clip. No external resources or protected content are embedded. The geometry is deterministic; a viewer's installed fonts may affect how the placeholder text looks.
+
+## Compatibility limits
+
+The initial vertical supports a small, deliberately honest subset of normal-flow layout. It uses integer pixel values and a bounded subset of `px`, `%`, `em`/`rem`, absolute font keywords and supported colors. Negative lengths are ignored. Relative `font-size` values are not interpreted when computed inheritance provenance cannot distinguish a relative declaration from an inherited unresolved token. CSS height/min-height establish a minimum block size, percentage heights use the viewport basis, and content overflow remains visible. Border style presence affects geometry; painted borders are solid placeholders. Block margins do not collapse. Inline padding/borders, baseline alignment, floats, positioning, full inline-block, flex/grid/table layout, lists' markers, writing modes, bidi, font fallback/shaping, image decode, scrolling input/hit testing, GPU composition, fixed-position content, and animation are not yet implemented. Unsupported display containers fall back to ordinary block/inline flow; hidden content does not paint. No claim is made about complete browser performance or Strawberry Browser.
+
+## Run the native preview
+
+```sh
+cargo test --locked --all-targets
+cargo run --locked --example paint_page -- fixtures/layout-pilot.html 640 360 0 > preview.svg
+cargo run --locked --example paint_page -- fixtures/layout-pilot.html 640 360 220 > scrolled.svg
+```
+
+The example parses a bounded local file in streaming chunks and prints stage timings/geometry to stderr; SVG is stdout. The fixture is original and deliberately includes text, an inert image placeholder, backgrounds, margins, borders, a hidden element and enough content to scroll. A debug fixture is a geometry/memory measurement, not a speed ranking against another browser. This foundation is serial and deterministic; parallel layout and a real compositor should be considered only after correctness and controlled profiles identify suitable independent work.

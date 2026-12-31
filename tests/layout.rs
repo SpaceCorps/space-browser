@@ -1,0 +1,383 @@
+use space_browser::{
+    html::{self, Document, NodeId, ScanMode},
+    layout::{self, Color, DrawKind, Error, Limits, Rect, Scroll, StyleSource, Unstyled, Viewport},
+};
+use std::collections::BTreeMap;
+
+fn parse(input: &str) -> Document {
+    html::parse(input.as_bytes(), html::Limits::default(), ScanMode::Scalar).unwrap()
+}
+fn vp(width: u32, height: u32) -> Viewport {
+    Viewport { width, height }
+}
+#[derive(Default)]
+struct Styles(BTreeMap<(NodeId, &'static str), String>);
+impl StyleSource for Styles {
+    fn value(&self, node: NodeId, property: &'static str) -> Option<&str> {
+        self.0.get(&(node, property)).map(String::as_str)
+    }
+}
+impl Styles {
+    fn set(&mut self, doc: &Document, name: &str, values: &[(&'static str, &str)]) {
+        let id = doc.first_element(name).unwrap();
+        for (p, v) in values {
+            self.0.insert((id, *p), (*v).into());
+        }
+    }
+    fn no_body_margin(&mut self, doc: &Document) {
+        self.set(
+            doc,
+            "body",
+            &[
+                ("margin-top", "0"),
+                ("margin-right", "0"),
+                ("margin-bottom", "0"),
+                ("margin-left", "0"),
+            ],
+        );
+    }
+}
+fn text_runs(out: &layout::DisplayList) -> Vec<(&str, Rect)> {
+    out.commands()
+        .iter()
+        .filter_map(|c| match c.kind {
+            DrawKind::Text { content, .. } => Some((out.text(content).unwrap(), c.rect)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn wraps_words_and_reports_page_geometry_with_scrolling() {
+    let doc = parse("<p>ab cd ef</p>");
+    let out = layout::layout(&doc, &Unstyled, vp(66, 25), Limits::default()).unwrap();
+    let runs = text_runs(&out);
+    assert_eq!(
+        runs,
+        vec![
+            (
+                "ab cd",
+                Rect {
+                    x: 8,
+                    y: 8,
+                    width: 50,
+                    height: 20
+                }
+            ),
+            (
+                "ef",
+                Rect {
+                    x: 8,
+                    y: 28,
+                    width: 20,
+                    height: 20
+                }
+            )
+        ]
+    );
+    assert_eq!(out.page_size(), vp(66, 56));
+    assert_eq!(
+        out.clamp_scroll(Scroll {
+            x: u32::MAX,
+            y: u32::MAX
+        }),
+        Scroll { x: 0, y: 31 }
+    );
+    let visible: Vec<_> = out.visible(Scroll { x: 0, y: 31 }).collect();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(
+        visible[0].viewport_rect,
+        Rect {
+            x: 8,
+            y: -3,
+            width: 20,
+            height: 20
+        }
+    );
+    assert_eq!(
+        visible[0].clip,
+        Rect {
+            x: 8,
+            y: 0,
+            width: 20,
+            height: 17
+        }
+    );
+}
+#[test]
+fn block_margins_padding_border_and_background_geometry() {
+    let doc = parse("<div>x</div>");
+    let mut styles = Styles::default();
+    styles.no_body_margin(&doc);
+    styles.set(
+        &doc,
+        "div",
+        &[
+            ("width", "40px"),
+            ("padding-left", "3px"),
+            ("padding-right", "2px"),
+            ("padding-top", "4px"),
+            ("padding-bottom", "5px"),
+            ("margin-left", "7px"),
+            ("margin-top", "6px"),
+            ("margin-bottom", "8px"),
+            ("background-color", "#abc"),
+            ("border-top-style", "solid"),
+            ("border-top-width", "2px"),
+            ("border-top-color", "red"),
+        ],
+    );
+    let out = layout::layout(&doc, &styles, vp(100, 20), Limits::default()).unwrap();
+    assert_eq!(out.page_size(), vp(100, 45));
+    assert_eq!(
+        out.commands()[0].kind,
+        DrawKind::Fill(Color(170, 187, 204, 255))
+    );
+    assert_eq!(
+        out.commands()[0].rect,
+        Rect {
+            x: 7,
+            y: 6,
+            width: 45,
+            height: 31
+        }
+    );
+    assert_eq!(
+        out.commands()[1].kind,
+        DrawKind::Fill(Color(255, 0, 0, 255))
+    );
+    assert_eq!(
+        out.commands()[1].rect,
+        Rect {
+            x: 7,
+            y: 6,
+            width: 45,
+            height: 2
+        }
+    );
+    assert_eq!(
+        text_runs(&out),
+        vec![(
+            "x",
+            Rect {
+                x: 10,
+                y: 12,
+                width: 10,
+                height: 20
+            }
+        )]
+    );
+}
+#[test]
+fn border_box_auto_margins_center_and_inline_style() {
+    let doc = parse("<div><span>ab</span> cd</div>");
+    let mut styles = Styles::default();
+    styles.no_body_margin(&doc);
+    styles.set(
+        &doc,
+        "div",
+        &[
+            ("width", "50px"),
+            ("box-sizing", "border-box"),
+            ("padding-left", "5px"),
+            ("padding-right", "5px"),
+            ("margin-left", "auto"),
+            ("margin-right", "auto"),
+            ("background-color", "white"),
+            ("text-align", "center"),
+        ],
+    );
+    styles.set(
+        &doc,
+        "span",
+        &[
+            ("color", "#123456"),
+            ("font-size", "10px"),
+            ("line-height", "12px"),
+        ],
+    );
+    let out = layout::layout(&doc, &styles, vp(100, 100), Limits::default()).unwrap();
+    assert_eq!(
+        out.commands()[0].rect,
+        Rect {
+            x: 25,
+            y: 0,
+            width: 50,
+            height: 40
+        }
+    );
+    let runs = text_runs(&out);
+    assert_eq!(
+        runs[0],
+        (
+            "ab",
+            Rect {
+                x: 44,
+                y: 0,
+                width: 12,
+                height: 12
+            }
+        )
+    );
+    assert_eq!(
+        runs[1],
+        (
+            "cd",
+            Rect {
+                x: 40,
+                y: 20,
+                width: 20,
+                height: 20
+            }
+        )
+    );
+    let DrawKind::Text { color, .. } = out.commands()[1].kind else {
+        panic!("expected text")
+    };
+    assert_eq!(color, Color(18, 52, 86, 255));
+}
+#[test]
+fn hidden_elements_and_non_rendered_script_do_not_paint() {
+    let doc = parse(
+        "<head><style>body{}</style><title>ignore</title></head><div>hidden</div><p>visible<span hidden>no</span></p><script>bad</script><img src='http://invalid.example/a' alt='local'>",
+    );
+    let mut styles = Styles::default();
+    styles.set(&doc, "div", &[("display", "none")]);
+    let out = layout::layout(&doc, &styles, vp(200, 100), Limits::default()).unwrap();
+    assert_eq!(
+        text_runs(&out).iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+        vec!["visible"]
+    );
+    let image = out
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
+        .unwrap();
+    let DrawKind::ImagePlaceholder { alt } = image.kind else {
+        unreachable!()
+    };
+    assert_eq!(out.text(alt), Some("local"));
+}
+#[test]
+fn inline_spaces_collapse_across_distinct_text_nodes() {
+    let doc = parse("<p>a   <span> b </span> c</p>");
+    let out = layout::layout(&doc, &Unstyled, vp(200, 100), Limits::default()).unwrap();
+    let runs = text_runs(&out);
+    assert_eq!(runs.iter().map(|(t, _)| *t).collect::<String>(), "a b c");
+    let width: u32 = runs.iter().map(|(_, r)| r.width).sum();
+    assert_eq!(width, 50);
+}
+#[test]
+fn preformatted_newlines_tabs_and_unicode_word_chunks() {
+    let doc = parse("<pre>a\tb\nc</pre><p>å漢🙂</p>");
+    let mut styles = Styles::default();
+    styles.no_body_margin(&doc);
+    styles.set(&doc, "p", &[("width", "25px")]);
+    let out = layout::layout(&doc, &styles, vp(80, 100), Limits::default()).unwrap();
+    let runs = text_runs(&out);
+    assert_eq!(runs[0].0, "a   b");
+    assert_eq!(runs[1].0, "c");
+    assert_eq!(runs[2].0, "å漢");
+    assert_eq!(runs[3].0, "🙂");
+    assert_eq!(runs[3].1.y, runs[2].1.y + 20);
+}
+#[test]
+fn image_dimensions_and_svg_escaping_without_urls() {
+    let doc = parse(
+        "<p>&lt;script&gt;&amp;</p><img width='40' height='25' alt='&lt;label&gt;' src='https://invalid.example/image.png'>",
+    );
+    let out = layout::layout(&doc, &Unstyled, vp(220, 100), Limits::default()).unwrap();
+    let image = out
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
+        .unwrap();
+    assert_eq!((image.rect.width, image.rect.height), (40, 25));
+    let mut svg = Vec::new();
+    out.write_svg(&mut svg, Scroll::default()).unwrap();
+    let svg = String::from_utf8(svg).unwrap();
+    assert!(svg.contains("&lt;script&gt;&amp;"));
+    assert!(svg.contains("&lt;label&gt;"));
+    assert!(!svg.contains("invalid.example"));
+    assert!(!svg.contains("<script>"));
+}
+#[test]
+fn bounded_geometry_and_output_memory_fail_closed() {
+    let doc = parse("<p>abcde</p><p>abcde</p><p>abcde</p>");
+    let limits = Limits {
+        max_text_bytes: 4,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        layout::layout(&doc, &Unstyled, vp(100, 100), limits),
+        Err(Error::Limit("text bytes"))
+    ));
+    let limits = Limits {
+        max_draw_items: 1,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        layout::layout(&doc, &Unstyled, vp(100, 100), limits),
+        Err(Error::Limit("draw items"))
+    ));
+    let limits = Limits {
+        max_retained_bytes: std::mem::size_of::<layout::DrawCommand>(),
+        ..Limits::default()
+    };
+    assert!(matches!(
+        layout::layout(&doc, &Unstyled, vp(100, 100), limits),
+        Err(Error::Limit("retained bytes"))
+    ));
+    let limits = Limits {
+        max_extent: 32,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        layout::layout(&doc, &Unstyled, vp(20, 20), limits),
+        Err(Error::Limit("page extent"))
+    ));
+    let limits = Limits {
+        max_nodes: 2,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        layout::layout(&doc, &Unstyled, vp(100, 100), limits),
+        Err(Error::Limit("DOM nodes"))
+    ));
+    assert!(matches!(
+        layout::layout(&doc, &Unstyled, vp(0, 100), Limits::default()),
+        Err(Error::InvalidViewport)
+    ));
+}
+#[test]
+fn malformed_markup_and_deep_tree_are_bounded() {
+    let doc = parse("<div><p><span>hello</div><bogus title='unfinished'><img><p>tail");
+    assert!(doc.validate_links());
+    let out = layout::layout(&doc, &Unstyled, vp(160, 60), Limits::default()).unwrap();
+    assert!(out.stats().draw_items > 0);
+    let doc = parse(&format!("{}x{}", "<div>".repeat(60), "</div>".repeat(60)));
+    let limits = Limits {
+        max_depth: 32,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        layout::layout(&doc, &Unstyled, vp(100, 100), limits),
+        Err(Error::Limit("layout depth"))
+    ));
+}
+#[test]
+fn deterministic_retained_memory_and_compact_text_runs() {
+    let input = format!(
+        "<section>{}</section>",
+        "<p>One two three four five.</p>".repeat(100)
+    );
+    let doc = parse(&input);
+    let a = layout::layout(&doc, &Unstyled, vp(320, 200), Limits::default()).unwrap();
+    let b = layout::layout(&doc, &Unstyled, vp(320, 200), Limits::default()).unwrap();
+    assert_eq!(a.page_size(), b.page_size());
+    assert_eq!(a.commands(), b.commands());
+    assert_eq!(a.stats(), b.stats());
+    assert_eq!(a.stats().draw_items, 100);
+    assert!(a.stats().retained_bytes < 32 * 1024);
+    assert_eq!(a.stats().text_bytes, "One two three four five.".len() * 100);
+}

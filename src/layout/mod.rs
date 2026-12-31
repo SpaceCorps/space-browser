@@ -1,0 +1,1291 @@
+//! Bounded, deterministic normal-flow layout and display-list foundation.
+//! This deliberately is not a full CSS layout engine or a font shaper.
+use crate::html::{Document, NodeId, NodeKind};
+use std::{
+    fmt,
+    io::{self, Write},
+    mem::size_of,
+};
+
+/// Adapter for an independently computed cascade. Values are CSS tokens, not trusted numbers.
+pub trait StyleSource {
+    fn value(&self, node: NodeId, property: &'static str) -> Option<&str>;
+}
+#[derive(Default)]
+pub struct Unstyled;
+impl StyleSource for Unstyled {
+    fn value(&self, _: NodeId, _: &'static str) -> Option<&str> {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scroll {
+    pub x: u32,
+    pub y: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+impl Rect {
+    fn right(self) -> i32 {
+        self.x + self.width as i32
+    }
+    fn bottom(self) -> i32 {
+        self.y + self.height as i32
+    }
+    fn intersect(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let r = self.right().min(other.right());
+        let b = self.bottom().min(other.bottom());
+        (r > x && b > y).then_some(Self {
+            x,
+            y,
+            width: (r - x).max(0) as u32,
+            height: (b - y).max(0) as u32,
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color(pub u8, pub u8, pub u8, pub u8);
+impl Color {
+    pub const BLACK: Self = Self(0, 0, 0, 255);
+    pub const WHITE: Self = Self(255, 255, 255, 255);
+    pub const TRANSPARENT: Self = Self(0, 0, 0, 0);
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextRange {
+    pub start: u32,
+    pub len: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawKind {
+    Fill(Color),
+    Text {
+        content: TextRange,
+        color: Color,
+        font_px: u32,
+    },
+    ImagePlaceholder {
+        alt: TextRange,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawCommand {
+    pub node: NodeId,
+    pub rect: Rect,
+    pub kind: DrawKind,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisibleCommand<'a> {
+    pub command: &'a DrawCommand,
+    /// Original rectangle translated by the clamped scroll, before clipping.
+    pub viewport_rect: Rect,
+    pub clip: Rect,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub visited_nodes: usize,
+    pub blocks: usize,
+    pub lines: usize,
+    pub draw_items: usize,
+    pub text_bytes: usize,
+    /// Retained capacities of this layout's two output arenas, not DOM or process RSS.
+    pub retained_bytes: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_nodes: usize,
+    pub max_depth: usize,
+    pub max_draw_items: usize,
+    pub max_text_bytes: usize,
+    pub max_retained_bytes: usize,
+    pub max_extent: u32,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_nodes: 250_000,
+            max_depth: 128,
+            max_draw_items: 200_000,
+            max_text_bytes: 8 * 1024 * 1024,
+            max_retained_bytes: 32 * 1024 * 1024,
+            max_extent: 1_000_000,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidLimits,
+    InvalidViewport,
+    InvalidDom,
+    Limit(&'static str),
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLimits => write!(f, "invalid layout limits"),
+            Self::InvalidViewport => write!(f, "invalid viewport"),
+            Self::InvalidDom => write!(f, "invalid DOM links"),
+            Self::Limit(kind) => write!(f, "layout resource limit: {kind}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+#[derive(Debug)]
+pub struct DisplayList {
+    viewport: Viewport,
+    page: Viewport,
+    commands: Vec<DrawCommand>,
+    text: String,
+    stats: Stats,
+}
+impl DisplayList {
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+    pub fn page_size(&self) -> Viewport {
+        self.page
+    }
+    pub fn commands(&self) -> &[DrawCommand] {
+        &self.commands
+    }
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+    pub fn text(&self, range: TextRange) -> Option<&str> {
+        let start = range.start as usize;
+        let end = start.checked_add(range.len as usize)?;
+        self.text.get(start..end)
+    }
+    pub fn clamp_scroll(&self, scroll: Scroll) -> Scroll {
+        Scroll {
+            x: scroll
+                .x
+                .min(self.page.width.saturating_sub(self.viewport.width)),
+            y: scroll
+                .y
+                .min(self.page.height.saturating_sub(self.viewport.height)),
+        }
+    }
+    pub fn visible(&self, scroll: Scroll) -> impl Iterator<Item = VisibleCommand<'_>> {
+        let scroll = self.clamp_scroll(scroll);
+        let vp = Rect {
+            x: 0,
+            y: 0,
+            width: self.viewport.width,
+            height: self.viewport.height,
+        };
+        self.commands.iter().filter_map(move |command| {
+            let viewport_rect = Rect {
+                x: command.rect.x - scroll.x as i32,
+                y: command.rect.y - scroll.y as i32,
+                ..command.rect
+            };
+            Some(VisibleCommand {
+                command,
+                viewport_rect,
+                clip: viewport_rect.intersect(vp)?,
+            })
+        })
+    }
+    /// Silent local geometry preview: no URLs, script, font or image loading.
+    pub fn write_svg(&self, mut out: impl Write, scroll: Scroll) -> io::Result<()> {
+        writeln!(
+            out,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}">"#,
+            self.viewport.width, self.viewport.height, self.viewport.width, self.viewport.height
+        )?;
+        writeln!(
+            out,
+            r#"<rect width="100%" height="100%" fill="white"/><defs><clipPath id="viewport"><rect width="100%" height="100%"/></clipPath></defs><g clip-path="url(#viewport)">"#
+        )?;
+        for item in self.visible(scroll) {
+            let r = item.viewport_rect;
+            match item.command.kind {
+                DrawKind::Fill(c) => svg_rect(&mut out, r, c)?,
+                DrawKind::Text {
+                    content,
+                    color,
+                    font_px,
+                } => {
+                    if let Some(text) = self.text(content) {
+                        svg_text(&mut out, r, text, color, font_px)?;
+                    }
+                }
+                DrawKind::ImagePlaceholder { alt } => {
+                    svg_rect(&mut out, r, Color(225, 229, 235, 255))?;
+                    writeln!(
+                        out,
+                        r##"<path d="M {} {} L {} {} M {} {} L {} {}" stroke="#8795a7" fill="none"/>"##,
+                        r.x,
+                        r.y,
+                        r.right(),
+                        r.bottom(),
+                        r.right(),
+                        r.y,
+                        r.x,
+                        r.bottom()
+                    )?;
+                    if let Some(text) = self.text(alt) {
+                        svg_text(
+                            &mut out,
+                            Rect {
+                                x: r.x + 3,
+                                y: r.y + 2,
+                                ..r
+                            },
+                            text,
+                            Color(30, 40, 55, 255),
+                            12,
+                        )?;
+                    }
+                }
+            }
+        }
+        writeln!(out, "</g></svg>")
+    }
+}
+fn svg_rect(out: &mut impl Write, r: Rect, c: Color) -> io::Result<()> {
+    writeln!(
+        out,
+        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="rgb({},{},{})" fill-opacity="{:.3}"/>"#,
+        r.x,
+        r.y,
+        r.width,
+        r.height,
+        c.0,
+        c.1,
+        c.2,
+        c.3 as f64 / 255.0
+    )
+}
+fn svg_text(out: &mut impl Write, r: Rect, text: &str, c: Color, font: u32) -> io::Result<()> {
+    write!(
+        out,
+        r#"<text x="{}" y="{}" font-family="monospace" font-size="{}" textLength="{}" lengthAdjust="spacingAndGlyphs" fill="rgb({},{},{})" fill-opacity="{:.3}" xml:space="preserve">"#,
+        r.x,
+        r.y + font as i32,
+        font,
+        r.width,
+        c.0,
+        c.1,
+        c.2,
+        c.3 as f64 / 255.0
+    )?;
+    for ch in text.chars() {
+        match ch {
+            '&' => write!(out, "&amp;")?,
+            '<' => write!(out, "&lt;")?,
+            '>' => write!(out, "&gt;")?,
+            '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{fffe}'
+            | '\u{ffff}' => write!(out, "\u{fffd}")?,
+            _ => write!(out, "{ch}")?,
+        }
+    }
+    writeln!(out, "</text>")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Display {
+    None,
+    Inline,
+    Block,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhiteSpace {
+    Normal,
+    Pre,
+    PreWrap,
+    NoWrap,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+#[derive(Clone, Copy)]
+struct TextStyle {
+    font: u32,
+    line: u32,
+    color: Color,
+    visible: bool,
+    whitespace: WhiteSpace,
+    align: Align,
+}
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font: 16,
+            line: 20,
+            color: Color::BLACK,
+            visible: true,
+            whitespace: WhiteSpace::Normal,
+            align: Align::Left,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Edges {
+    top: u32,
+    right: u32,
+    bottom: u32,
+    left: u32,
+}
+#[derive(Clone, Copy)]
+struct Flow {
+    x: i32,
+    y: i32,
+    width: u32,
+    used: u32,
+    line_height: u32,
+    pending_space: bool,
+    line_start: usize,
+    base_line: u32,
+    align: Align,
+}
+impl Flow {
+    fn new(x: i32, y: i32, width: u32, style: TextStyle, start: usize) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            used: 0,
+            line_height: 0,
+            pending_space: false,
+            line_start: start,
+            base_line: style.line,
+            align: style.align,
+        }
+    }
+}
+
+fn hidden_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "head" | "script" | "style" | "meta" | "title" | "link" | "template" | "noscript" | "base"
+    )
+}
+fn block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "html"
+            | "body"
+            | "div"
+            | "p"
+            | "main"
+            | "article"
+            | "section"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "pre"
+            | "blockquote"
+            | "figure"
+            | "figcaption"
+            | "form"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "hr"
+            | "details"
+            | "summary"
+            | "address"
+            | "dl"
+            | "dt"
+            | "dd"
+    )
+}
+fn css_space(c: char) -> bool {
+    matches!(c, ' ' | '\n' | '\r' | '\t' | '\u{c}')
+}
+fn number(s: &str) -> Option<f64> {
+    if s.len() > 32 {
+        return None;
+    };
+    s.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+}
+fn length(s: &str, basis: u32, font: u32, max: u32) -> Option<u32> {
+    let t = s.trim();
+    let n = if let Some(v) = t.strip_suffix("px") {
+        number(v)?
+    } else if let Some(v) = t.strip_suffix('%') {
+        number(v)? * basis as f64 / 100.0
+    } else if let Some(v) = t.strip_suffix("rem") {
+        number(v)? * 16.0
+    } else if let Some(v) = t.strip_suffix("em") {
+        number(v)? * font as f64
+    } else if t == "0" {
+        0.0
+    } else {
+        return None;
+    };
+    (n <= max as f64).then_some(n.round() as u32)
+}
+fn color(s: &str) -> Option<Color> {
+    match s.trim() {
+        "transparent" => Some(Color::TRANSPARENT),
+        "black" => Some(Color::BLACK),
+        "white" => Some(Color::WHITE),
+        "red" => Some(Color(255, 0, 0, 255)),
+        "green" => Some(Color(0, 128, 0, 255)),
+        "blue" => Some(Color(0, 0, 255, 255)),
+        "gray" | "grey" => Some(Color(128, 128, 128, 255)),
+        "yellow" => Some(Color(255, 255, 0, 255)),
+        _ => {
+            let h = s.trim().strip_prefix('#')?;
+            let n = |a: &str| u8::from_str_radix(a, 16).ok();
+            if !h.is_ascii() {
+                return None;
+            }
+            match h.len() {
+                3 | 4 => Some(Color(
+                    n(&h[0..1])? * 17,
+                    n(&h[1..2])? * 17,
+                    n(&h[2..3])? * 17,
+                    if h.len() == 4 { n(&h[3..4])? * 17 } else { 255 },
+                )),
+                6 | 8 => Some(Color(
+                    n(&h[0..2])?,
+                    n(&h[2..4])?,
+                    n(&h[4..6])?,
+                    if h.len() == 8 { n(&h[6..8])? } else { 255 },
+                )),
+                _ => None,
+            }
+        }
+    }
+}
+
+struct Engine<'a> {
+    doc: &'a Document,
+    styles: &'a dyn StyleSource,
+    limits: Limits,
+    out: DisplayList,
+}
+impl Engine<'_> {
+    fn retained(&self) -> usize {
+        self.out.commands.capacity() * size_of::<DrawCommand>() + self.out.text.capacity()
+    }
+    fn reserve_item(&mut self) -> Result<(), Error> {
+        if self.out.commands.len() >= self.limits.max_draw_items {
+            return Err(Error::Limit("draw items"));
+        }
+        if self.out.commands.len() == self.out.commands.capacity() {
+            let cap = self.out.commands.capacity();
+            let next = cap
+                .max(16)
+                .saturating_mul(2)
+                .min(self.limits.max_draw_items)
+                .max(cap + 1);
+            let available = self
+                .limits
+                .max_retained_bytes
+                .saturating_sub(self.out.text.capacity())
+                / size_of::<DrawCommand>();
+            let next = next.min(available);
+            if next <= cap {
+                return Err(Error::Limit("retained bytes"));
+            }
+            self.out
+                .commands
+                .try_reserve_exact(next - cap)
+                .map_err(|_| Error::Limit("draw allocation"))?;
+            if self.retained() > self.limits.max_retained_bytes {
+                return Err(Error::Limit("retained bytes"));
+            }
+        }
+        Ok(())
+    }
+    fn text_range(&mut self, text: &str) -> Result<TextRange, Error> {
+        let len = self
+            .out
+            .text
+            .len()
+            .checked_add(text.len())
+            .filter(|n| *n <= self.limits.max_text_bytes)
+            .ok_or(Error::Limit("text bytes"))?;
+        if len > self.out.text.capacity() {
+            let cap = self.out.text.capacity();
+            let available = self
+                .limits
+                .max_retained_bytes
+                .saturating_sub(self.out.commands.capacity() * size_of::<DrawCommand>());
+            let next = cap
+                .max(128)
+                .saturating_mul(2)
+                .max(len)
+                .min(self.limits.max_text_bytes)
+                .min(available);
+            if next < len {
+                return Err(Error::Limit("retained bytes"));
+            }
+            self.out
+                .text
+                .try_reserve_exact(next - self.out.text.len())
+                .map_err(|_| Error::Limit("text allocation"))?;
+            if self.retained() > self.limits.max_retained_bytes {
+                return Err(Error::Limit("retained bytes"));
+            }
+        }
+        let range = TextRange {
+            start: self.out.text.len() as u32,
+            len: text.len() as u32,
+        };
+        self.out.text.push_str(text);
+        Ok(range)
+    }
+    fn bound(&mut self, r: Rect) -> Result<(), Error> {
+        let max = self.limits.max_extent as i64;
+        let right = r.x as i64 + r.width as i64;
+        let bottom = r.y as i64 + r.height as i64;
+        if r.x < 0 || r.y < 0 || right > max || bottom > max {
+            return Err(Error::Limit("page extent"));
+        }
+        self.out.page.width = self.out.page.width.max(right as u32);
+        self.out.page.height = self.out.page.height.max(bottom as u32);
+        Ok(())
+    }
+    fn push(&mut self, cmd: DrawCommand) -> Result<usize, Error> {
+        self.bound(cmd.rect)?;
+        self.reserve_item()?;
+        let at = self.out.commands.len();
+        self.out.commands.push(cmd);
+        Ok(at)
+    }
+    fn get(&self, id: NodeId, p: &'static str) -> Option<&str> {
+        self.styles.value(id, p)
+    }
+    fn text_style(&self, id: NodeId, parent: TextStyle) -> TextStyle {
+        let mut s = parent;
+        // Relative font-size from an unresolved inherited cascade is ambiguous. Only absolute px/keywords/rem are interpreted here.
+        if let Some(v) = self.get(id, "font-size") {
+            let f = match v.trim() {
+                "xx-small" => Some(9),
+                "x-small" => Some(11),
+                "small" => Some(13),
+                "medium" => Some(16),
+                "large" => Some(18),
+                "x-large" => Some(24),
+                "xx-large" => Some(32),
+                x if x == "0" || x.ends_with("px") || x.ends_with("rem") => length(x, 16, 16, 256),
+                _ => None,
+            };
+            if let Some(f) = f {
+                s.font = f;
+            }
+        }
+        if s.font != parent.font {
+            s.line = (s.font * 5).div_ceil(4);
+        }
+        if let Some(v) = self.get(id, "line-height") {
+            if v == "normal" {
+                s.line = (s.font * 5).div_ceil(4);
+            }
+            let lh = length(v, s.font, s.font, 1024).or_else(|| {
+                number(v)
+                    .filter(|n| *n <= 64.0)
+                    .map(|n| (n * s.font as f64).round() as u32)
+            });
+            if let Some(lh) = lh.filter(|lh| *lh > 0) {
+                s.line = lh.max(s.font);
+            }
+        }
+        if let Some(c) = self.get(id, "color").and_then(color) {
+            s.color = c;
+        }
+        if let Some(v) = self.get(id, "visibility") {
+            s.visible = match v {
+                "hidden" | "collapse" => false,
+                "visible" => true,
+                _ => s.visible,
+            };
+        }
+        if let Some(v) = self.get(id, "white-space") {
+            s.whitespace = match v {
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" => WhiteSpace::PreWrap,
+                "nowrap" => WhiteSpace::NoWrap,
+                "normal" | "pre-line" => WhiteSpace::Normal,
+                _ => s.whitespace,
+            };
+        }
+        if let Some(v) = self.get(id, "text-align") {
+            s.align = match v {
+                "center" => Align::Center,
+                "right" | "end" => Align::Right,
+                "left" | "start" => Align::Left,
+                _ => s.align,
+            };
+        }
+        s
+    }
+    fn display(&self, id: NodeId, tag: &str) -> Display {
+        if hidden_tag(tag) {
+            return Display::None;
+        }
+        match self.get(id, "display") {
+            Some("none") => Display::None,
+            Some("inline" | "inline-block" | "contents") => Display::Inline,
+            Some(
+                "block" | "list-item" | "table" | "table-row" | "table-cell" | "flex" | "grid",
+            ) => Display::Block,
+            _ => {
+                if block_tag(tag) {
+                    Display::Block
+                } else {
+                    Display::Inline
+                }
+            }
+        }
+    }
+    fn len(&self, id: NodeId, prop: &'static str, basis: u32, font: u32) -> Option<u32> {
+        self.get(id, prop)
+            .and_then(|v| length(v, basis, font, self.limits.max_extent))
+    }
+    fn edges(
+        &self,
+        id: NodeId,
+        props: [&'static str; 4],
+        basis: u32,
+        font: u32,
+        default: u32,
+    ) -> Edges {
+        let a = props.map(|p| {
+            if self.get(id, p) == Some("auto") {
+                0
+            } else {
+                self.len(id, p, basis, font).unwrap_or(default)
+            }
+        });
+        Edges {
+            top: a[0],
+            right: a[1],
+            bottom: a[2],
+            left: a[3],
+        }
+    }
+    fn borders(&self, id: NodeId, style: TextStyle) -> ([u32; 4], [Color; 4]) {
+        let widths = [
+            "border-top-width",
+            "border-right-width",
+            "border-bottom-width",
+            "border-left-width",
+        ];
+        let kinds = [
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+        ];
+        let colors = [
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ];
+        let mut w = [0; 4];
+        let mut c = [style.color; 4];
+        for i in 0..4 {
+            if !matches!(self.get(id, kinds[i]), Some("none" | "hidden") | None) {
+                w[i] = match self.get(id, widths[i]) {
+                    Some("thin") => 1,
+                    Some("thick") => 5,
+                    Some("medium") | None => 3,
+                    Some(v) => length(v, 0, style.font, self.limits.max_extent).unwrap_or(0),
+                };
+                c[i] = self
+                    .get(id, colors[i])
+                    .and_then(color)
+                    .unwrap_or(style.color);
+            }
+        }
+        (w, c)
+    }
+    fn flush(&mut self, f: &mut Flow, force: bool) -> Result<(), Error> {
+        if f.used > 0 || f.line_height > 0 || force {
+            let h = f.line_height.max(f.base_line);
+            let spare = f.width.saturating_sub(f.used);
+            let offset = match f.align {
+                Align::Left => 0,
+                Align::Center => spare / 2,
+                Align::Right => spare,
+            };
+            if offset > 0 {
+                for cmd in &mut self.out.commands[f.line_start..] {
+                    cmd.rect.x += offset as i32;
+                }
+            }
+            self.bound(Rect {
+                x: f.x,
+                y: f.y,
+                width: f.used,
+                height: h,
+            })?;
+            f.y += h as i32;
+            f.used = 0;
+            f.line_height = 0;
+            self.out.stats.lines += 1;
+        }
+        f.pending_space = false;
+        f.line_start = self.out.commands.len();
+        Ok(())
+    }
+    fn advance(&mut self, f: &mut Flow, w: u32, h: u32) -> Result<Rect, Error> {
+        let r = Rect {
+            x: f.x + f.used as i32,
+            y: f.y,
+            width: w,
+            height: h,
+        };
+        self.bound(r)?;
+        f.used += w;
+        f.line_height = f.line_height.max(h);
+        Ok(r)
+    }
+    fn emit_text(
+        &mut self,
+        id: NodeId,
+        txt: &str,
+        w: u32,
+        s: TextStyle,
+        f: &mut Flow,
+    ) -> Result<(), Error> {
+        let r = self.advance(f, w, s.line)?;
+        if !s.visible || s.color.3 == 0 || txt.is_empty() {
+            return Ok(());
+        }
+        let content = self.text_range(txt)?;
+        if let Some(last) = self.out.commands.last_mut() {
+            if last.node == id
+                && last.rect.y == r.y
+                && last.rect.right() == r.x
+                && last.rect.height == r.height
+            {
+                if let DrawKind::Text {
+                    content: old,
+                    color,
+                    font_px,
+                } = &mut last.kind
+                {
+                    if *color == s.color
+                        && *font_px == s.font
+                        && old.start + old.len == content.start
+                    {
+                        old.len += content.len;
+                        last.rect.width += r.width;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.push(DrawCommand {
+            node: id,
+            rect: r,
+            kind: DrawKind::Text {
+                content,
+                color: s.color,
+                font_px: s.font,
+            },
+        })?;
+        Ok(())
+    }
+    fn word(
+        &mut self,
+        id: NodeId,
+        word: &str,
+        s: TextStyle,
+        f: &mut Flow,
+        wrap: bool,
+        advance: u32,
+    ) -> Result<(), Error> {
+        let count = word.chars().count();
+        let total = (count as u64) * (advance as u64);
+        if f.pending_space && f.used > 0 {
+            if wrap && total + advance as u64 + f.used as u64 > f.width as u64 {
+                self.flush(f, false)?;
+            } else {
+                self.emit_text(id, " ", advance, s, f)?;
+            }
+        }
+        f.pending_space = false;
+        if wrap && f.used > 0 && total + f.used as u64 > f.width as u64 {
+            self.flush(f, false)?;
+        }
+        if !wrap || total <= f.width as u64 {
+            if total > self.limits.max_extent as u64 {
+                return Err(Error::Limit("text advance"));
+            }
+            return self.emit_text(id, word, total as u32, s, f);
+        }
+        // Single pass over a long token; split at codepoint boundaries rather than allocate substrings.
+        let per_line = (f.width / advance).max(1) as usize;
+        let mut at = 0;
+        let mut n = 0;
+        for (i, _) in word.char_indices() {
+            if n == per_line {
+                self.emit_text(id, &word[at..i], advance * n as u32, s, f)?;
+                self.flush(f, false)?;
+                at = i;
+                n = 0;
+            }
+            n += 1;
+        }
+        if n > 0 {
+            self.emit_text(id, &word[at..], advance * n as u32, s, f)?;
+        }
+        Ok(())
+    }
+    fn text(&mut self, id: NodeId, t: &str, s: TextStyle, f: &mut Flow) -> Result<(), Error> {
+        if s.font == 0 {
+            return Ok(());
+        }
+        let advance = (s.font * 3).div_ceil(5).max(1);
+        match s.whitespace {
+            WhiteSpace::Normal | WhiteSpace::NoWrap => {
+                let wrap = s.whitespace == WhiteSpace::Normal;
+                let mut start = None;
+                for (i, c) in t.char_indices() {
+                    if css_space(c) {
+                        if let Some(a) = start.take() {
+                            self.word(id, &t[a..i], s, f, wrap, advance)?;
+                        }
+                        f.pending_space = true;
+                    } else if start.is_none() {
+                        start = Some(i);
+                    }
+                }
+                if let Some(a) = start {
+                    self.word(id, &t[a..], s, f, wrap, advance)?;
+                }
+            }
+            WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                let wrap = s.whitespace == WhiteSpace::PreWrap;
+                let mut cr = false;
+                for c in t.chars() {
+                    if c == '\n' && cr {
+                        cr = false;
+                        continue;
+                    }
+                    cr = c == '\r';
+                    if c == '\n' || c == '\r' {
+                        self.flush(f, true)?;
+                        continue;
+                    }
+                    if c == '\t' {
+                        let n = 4 - (f.used / advance) % 4;
+                        for _ in 0..n {
+                            if wrap && f.used > 0 && f.used + advance > f.width {
+                                self.flush(f, false)?;
+                            }
+                            self.emit_text(id, " ", advance, s, f)?;
+                        }
+                        continue;
+                    }
+                    if wrap && f.used > 0 && f.used + advance > f.width {
+                        self.flush(f, false)?;
+                    }
+                    self.emit_text(id, c.encode_utf8(&mut [0; 4]), advance, s, f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn image(
+        &mut self,
+        id: NodeId,
+        attributes: &[crate::html::Attribute],
+        s: TextStyle,
+        f: &mut Flow,
+    ) -> Result<(), Error> {
+        let attr = |name: &str| {
+            attributes
+                .iter()
+                .find(|a| a.name == name)
+                .map(|a| a.value.as_str())
+        };
+        let dimension = |p: &'static str, default: u32| {
+            self.len(id, p, f.width, s.font)
+                .or_else(|| {
+                    attr(p)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|n| *n <= self.limits.max_extent)
+                })
+                .unwrap_or(default)
+        };
+        let w = dimension("width", 96);
+        let h = dimension("height", 64);
+        if f.pending_space && f.used > 0 {
+            let a = (s.font * 3).div_ceil(5).max(1);
+            if f.used + a + w > f.width {
+                self.flush(f, false)?;
+            } else {
+                self.emit_text(id, " ", a, s, f)?;
+            }
+        }
+        f.pending_space = false;
+        if f.used > 0 && f.used + w > f.width {
+            self.flush(f, false)?;
+        }
+        let r = self.advance(f, w, h)?;
+        if s.visible && w > 0 && h > 0 {
+            let alt = attr("alt").unwrap_or("image");
+            let end = alt
+                .char_indices()
+                .map(|(i, _)| i)
+                .take_while(|i| *i <= 256)
+                .last()
+                .unwrap_or(0);
+            let alt = if alt.len() <= 256 { alt } else { &alt[..end] };
+            let range = self.text_range(alt)?;
+            self.push(DrawCommand {
+                node: id,
+                rect: r,
+                kind: DrawKind::ImagePlaceholder { alt: range },
+            })?;
+        }
+        Ok(())
+    }
+    fn children(
+        &mut self,
+        id: NodeId,
+        style: TextStyle,
+        f: &mut Flow,
+        depth: usize,
+    ) -> Result<(), Error> {
+        for child in self.doc.children(id) {
+            self.node(child, style, f, depth + 1)?;
+        }
+        Ok(())
+    }
+    fn node(
+        &mut self,
+        id: NodeId,
+        parent: TextStyle,
+        f: &mut Flow,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if depth > self.limits.max_depth {
+            return Err(Error::Limit("layout depth"));
+        }
+        self.out.stats.visited_nodes += 1;
+        if self.out.stats.visited_nodes > self.limits.max_nodes {
+            return Err(Error::Limit("layout nodes"));
+        }
+        let node = self.doc.node(id).ok_or(Error::InvalidDom)?;
+        // Text inherits its owner's resolved layout style, not a separately re-applied relative size.
+        match &node.kind {
+            NodeKind::Text(t) => self.text(id, t, parent, f),
+            NodeKind::Element { name, attributes } => {
+                let d = self.display(id, name);
+                if d == Display::None || attributes.iter().any(|a| a.name == "hidden") {
+                    return Ok(());
+                }
+                let mut s = self.text_style(id, parent);
+                if name == "pre" && self.get(id, "white-space").is_none() {
+                    s.whitespace = WhiteSpace::Pre;
+                }
+                if name == "br" {
+                    return self.flush(f, true);
+                }
+                if name == "img" {
+                    if d == Display::Block {
+                        self.flush(f, false)?;
+                    }
+                    self.image(id, attributes, s, f)?;
+                    if d == Display::Block {
+                        self.flush(f, false)?;
+                    }
+                    return Ok(());
+                }
+                if d == Display::Block {
+                    self.block(id, name, s, f, depth)
+                } else {
+                    self.children(id, s, f, depth)
+                }
+            }
+            NodeKind::Document => self.children(id, parent, f, depth),
+            _ => Ok(()),
+        }
+    }
+    fn block(
+        &mut self,
+        id: NodeId,
+        tag: &str,
+        s: TextStyle,
+        parent: &mut Flow,
+        depth: usize,
+    ) -> Result<(), Error> {
+        self.flush(parent, false)?;
+        self.out.stats.blocks += 1;
+        let m = self.edges(
+            id,
+            ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+            parent.width,
+            s.font,
+            if tag == "body" { 8 } else { 0 },
+        );
+        let p = self.edges(
+            id,
+            [
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+                "padding-left",
+            ],
+            parent.width,
+            s.font,
+            0,
+        );
+        let (border, border_colors) = self.borders(id, s);
+        let horizontal = p
+            .left
+            .saturating_add(p.right)
+            .saturating_add(border[1])
+            .saturating_add(border[3]);
+        let available = parent.width.saturating_sub(m.left.saturating_add(m.right));
+        let requested = self.len(id, "width", parent.width, s.font);
+        let border_box = self.get(id, "box-sizing") == Some("border-box");
+        let content = requested
+            .map(|w| {
+                if border_box {
+                    w.saturating_sub(horizontal)
+                } else {
+                    w
+                }
+            })
+            .unwrap_or(available.saturating_sub(horizontal));
+        let mut content = content;
+        if let Some(max) = self.len(id, "max-width", parent.width, s.font) {
+            content = content.min(if border_box {
+                max.saturating_sub(horizontal)
+            } else {
+                max
+            });
+        }
+        if let Some(min) = self.len(id, "min-width", parent.width, s.font) {
+            content = content.max(if border_box {
+                min.saturating_sub(horizontal)
+            } else {
+                min
+            });
+        }
+        let outer = horizontal.saturating_add(content);
+        let auto_left = self.get(id, "margin-left") == Some("auto");
+        let auto_right = self.get(id, "margin-right") == Some("auto");
+        let spare = available.saturating_sub(outer);
+        let x = parent.x
+            + m.left as i32
+            + if auto_left {
+                if auto_right {
+                    spare as i32 / 2
+                } else {
+                    spare as i32
+                }
+            } else {
+                0
+            };
+        let y = parent.y + m.top as i32;
+        self.bound(Rect {
+            x,
+            y,
+            width: outer,
+            height: 0,
+        })?;
+        let bg = self
+            .get(id, "background-color")
+            .and_then(color)
+            .unwrap_or(Color::TRANSPARENT);
+        let fill = if s.visible && bg.3 > 0 {
+            Some(self.push(DrawCommand {
+                node: id,
+                rect: Rect {
+                    x,
+                    y,
+                    width: outer,
+                    height: 0,
+                },
+                kind: DrawKind::Fill(bg),
+            })?)
+        } else {
+            None
+        };
+        let mut border_draw = [None; 4];
+        for i in 0..4 {
+            if border[i] > 0 && border_colors[i].3 > 0 && s.visible {
+                border_draw[i] = Some(self.push(DrawCommand {
+                    node: id,
+                    rect: Rect {
+                        x,
+                        y,
+                        width: 0,
+                        height: 0,
+                    },
+                    kind: DrawKind::Fill(border_colors[i]),
+                })?);
+            }
+        }
+        let inner_y = y + p.top as i32 + border[0] as i32;
+        let mut inner = Flow::new(
+            x + p.left as i32 + border[3] as i32,
+            inner_y,
+            content,
+            s,
+            self.out.commands.len(),
+        );
+        self.children(id, s, &mut inner, depth)?;
+        self.flush(&mut inner, false)?;
+        let actual = (inner.y - inner_y).max(0) as u32;
+        let specified = self
+            .len(id, "height", self.out.viewport.height, s.font)
+            .unwrap_or(0);
+        let min = self
+            .len(id, "min-height", self.out.viewport.height, s.font)
+            .unwrap_or(0);
+        // In this pilot explicit heights establish a minimum; children always remain visible unless display:none.
+        let height = actual
+            .max(specified.max(min).saturating_sub(if border_box {
+                p.top + p.bottom + border[0] + border[2]
+            } else {
+                0
+            }))
+            .saturating_add(p.top)
+            .saturating_add(p.bottom)
+            .saturating_add(border[0])
+            .saturating_add(border[2]);
+        let r = Rect {
+            x,
+            y,
+            width: outer,
+            height,
+        };
+        self.bound(r)?;
+        if let Some(i) = fill {
+            self.out.commands[i].rect = r;
+        }
+        let border_rects = [
+            Rect {
+                x,
+                y,
+                width: outer,
+                height: border[0],
+            },
+            Rect {
+                x: x + outer as i32 - border[1] as i32,
+                y,
+                width: border[1],
+                height,
+            },
+            Rect {
+                x,
+                y: y + height as i32 - border[2] as i32,
+                width: outer,
+                height: border[2],
+            },
+            Rect {
+                x,
+                y,
+                width: border[3],
+                height,
+            },
+        ];
+        for i in 0..4 {
+            if let Some(index) = border_draw[i] {
+                self.out.commands[index].rect = border_rects[i];
+            }
+        }
+        parent.y = y + height as i32 + m.bottom as i32;
+        self.bound(Rect {
+            x: parent.x,
+            y: parent.y,
+            width: 0,
+            height: 0,
+        })?;
+        parent.line_start = self.out.commands.len();
+        Ok(())
+    }
+}
+
+pub fn layout(
+    doc: &Document,
+    styles: &dyn StyleSource,
+    viewport: Viewport,
+    limits: Limits,
+) -> Result<DisplayList, Error> {
+    if limits.max_nodes == 0
+        || limits.max_depth == 0
+        || limits.max_depth > 256
+        || limits.max_draw_items == 0
+        || limits.max_draw_items > 1_000_000
+        || limits.max_text_bytes == 0
+        || limits.max_text_bytes > 64 * 1024 * 1024
+        || limits.max_retained_bytes < size_of::<DrawCommand>()
+        || limits.max_extent == 0
+        || limits.max_extent > 16_000_000
+    {
+        return Err(Error::InvalidLimits);
+    }
+    if viewport.width == 0
+        || viewport.height == 0
+        || viewport.width > limits.max_extent
+        || viewport.height > limits.max_extent
+    {
+        return Err(Error::InvalidViewport);
+    }
+    if doc.nodes().len() > limits.max_nodes {
+        return Err(Error::Limit("DOM nodes"));
+    }
+    if !doc.validate_links() {
+        return Err(Error::InvalidDom);
+    }
+    let mut engine = Engine {
+        doc,
+        styles,
+        limits,
+        out: DisplayList {
+            viewport,
+            page: viewport,
+            commands: Vec::new(),
+            text: String::new(),
+            stats: Stats::default(),
+        },
+    };
+    let style = TextStyle::default();
+    let mut flow = Flow::new(0, 0, viewport.width, style, 0);
+    engine.node(doc.root(), style, &mut flow, 0)?;
+    engine.flush(&mut flow, false)?;
+    engine.out.stats.draw_items = engine.out.commands.len();
+    engine.out.stats.text_bytes = engine.out.text.len();
+    engine.out.stats.retained_bytes = engine.retained();
+    Ok(engine.out)
+}
