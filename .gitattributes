@@ -1,0 +1,4 @@
+# Preserve the downloaded WHATWG JSON byte-for-byte across Windows and Unix.
+data/whatwg-entities.json -text
+scripts/generate_entities.py text eol=lf
+src/html/entities.rs text eol=lf

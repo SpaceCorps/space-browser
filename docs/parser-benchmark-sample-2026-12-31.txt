@@ -1,0 +1,13 @@
+benchmark=synthetic_streaming_html_parse_dom iterations=9 sections=2000 chunk_bytes=16384
+architecture=x86_64
+avx2=true
+avx512f=true
+scanner=avx2
+html_parser=streaming-subset
+input_bytes=642186 nodes=28011 tokens=38016 payload_bytes=496113 node_metadata_bytes=1792704 tokenizer_recoveries=0 tree_recoveries=0 invalid_utf8=0
+auto_samples_ms=13.030,59.284,9.398,29.925,9.515,10.252,10.526,15.125,11.100
+scalar_samples_ms=12.138,12.632,31.167,42.396,34.247,10.443,10.961,10.205,12.708
+auto_median_ms=11.100 auto_mib_per_second=55.18
+scalar_median_ms=12.632 scalar_mib_per_second=48.48
+scalar_over_auto_ratio=1.138 identical_dom=true
+Measurement covers UTF-8 preprocessing, tokenization and DOM allocation; logical payload/metadata are not RSS. No rendering, networking, scripting or complete-browser comparison.

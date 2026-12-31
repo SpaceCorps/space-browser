@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Space Browser &amp; native parser</title>
+  <style>body { color: #172030; } /* raw: &amp; */</style>
+</head>
+<body>
+  <h1>Streaming parser demo</h1>
+  <p>The tokenizer accepts UTF-8 bytes: Москва, 東京, 🛰️ and &NotEqualTilde;.
+  <div class="summary" class="ignored">
+    <ul><li>Tokenizer<li>Compact arena DOM<li>Portable scan with AVX2 runtime detection</ul>
+    <table><tr><td>Document<td>Local file</table>
+  </div>
+  <a href="?q=rust&amp;mode=local">Character references</a>
+  <!-- source comments become DOM nodes -->
+  <script>if (a < 3 && b > 2) { /* source only; never executed */ }</script>
+</body>
+</html>

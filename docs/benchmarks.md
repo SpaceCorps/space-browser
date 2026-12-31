@@ -28,3 +28,17 @@ On the same machine and OS, pin browser and benchmark versions, CPU power mode a
 
 Store the raw measurements and scripts beside any results. For every comparison show version, feature parity, hardware, median, dispersion, and limitations; no fabricated numbers or speed-up claims. Report percentages only when the workload is equivalent. Treat failures or missing APIs as failures/skips, not faster scores. Define release budgets from the first valid baseline and alert on regressions.
 
+
+## 2026-12-31 parser-only engineering sample
+
+A release build of the new dependency-free local parser was exercised on an AMD Ryzen 9 7950X3D 16-core processor, Windows NT 10.0.26300, rustc 1.101.0 (4fe83d837). The session exposed 24 logical processors and AVX2/AVX512F support; this implementation uses AVX2, not AVX-512. Other development/build processes were active, power mode was not controlled, and individual iterations show large scheduling outliers. This is an engineering sample, **not** a controlled product speed comparison.
+
+Command:
+
+```sh
+cargo run --release --locked -- --benchmark --iterations 9 --sections 2000 --chunk 16384
+```
+
+Actual fixture: 642,186 UTF-8 bytes, 28,011 arena nodes, 38,016 tokens, 496,113 decoded payload bytes. The auto and scalar outputs were structurally identical. The initial (pre-compaction) run allocated 112 bytes of initialized node-record storage per node (3,137,232 bytes for this node count). The final arena uses 64 bytes per node (1,792,704 bytes), a structural record reduction of 42.86%. This excludes backing-vector spare capacity, heap allocations for strings/attributes/rare doctype, allocator overhead and all other memory. It is not a measurement of browser RSS.
+
+Final sample median: automatic 11.100 ms (55.18 MiB/s), scalar 12.632 ms (48.48 MiB/s). Individual sample measurements and the exact fixture/configuration are recorded in [raw CLI output](parser-benchmark-sample-2026-12-31.txt). A prior run on this busy machine had the opposite auto/scalar ordering, so no stable speedup is established. Use controlled exclusive runs, dispersion and a conforming feature-equivalent reference for future optimization decisions. **No Strawberry Browser or full browser comparison has been attempted.**
