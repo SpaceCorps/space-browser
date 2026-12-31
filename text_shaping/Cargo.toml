@@ -1,0 +1,13 @@
+[package]
+name = "space-browser-text-shaping"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+[dependencies]
+harfrust = "0.15.0"
+unicode-bidi = "0.3.18"
+unicode-script = "0.5.9"
+unicode-segmentation = "1.14.0"

@@ -1,0 +1,41 @@
+name: Text shaping core
+on:
+  pull_request:
+    paths:
+      - 'text_shaping/**'
+      - '.github/workflows/text-shaping.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'text_shaping/**'
+      - '.github/workflows/text-shaping.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shaping:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - name: Resolve approved open-licensed system test font
+        run: |
+          FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          COPYRIGHT=/usr/share/doc/fonts-dejavu-core/copyright
+          if ! dpkg-query -W -f='${Status}' fonts-dejavu-core 2>/dev/null | grep -q '^install ok installed$' || ! test -r "$FONT"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          fi
+          test -r "$FONT" && test -r "$COPYRIGHT"
+          dpkg-query -W -f='${Package} ${Version}\n' fonts-dejavu-core
+          dpkg-query -S "$FONT" | grep -q '^fonts-dejavu-core:'
+          grep -qi 'Bitstream Vera' "$COPYRIGHT"
+          sha256sum "$FONT"
+          echo "SHAPING_TEST_FONT=$FONT" >> "$GITHUB_ENV"
+      - run: cargo fmt --manifest-path text_shaping/Cargo.toml --check
+      - run: cargo test --manifest-path text_shaping/Cargo.toml --locked -j 2
