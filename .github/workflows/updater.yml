@@ -36,13 +36,19 @@ jobs:
           if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $sha) { throw 'Official fixture changed.' }
           cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $path 0.1.0 $sha
           if ($LASTEXITCODE -ne 0) { throw 'Actual native Windows publisher/timestamp validation failed.' }
-          cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $path 0.1.1 $sha
-          if ($LASTEXITCODE -eq 0) { throw 'Wrong signed Setup version accepted.' }
+          $wrong = & cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $path 0.1.1 $sha 2>&1
+          $wrongExit = $LASTEXITCODE
+          $wrong | ForEach-Object { Write-Host $_ }
+          if ($wrongExit -ne 1 -or ($wrong -join "`n") -notmatch '(?m)^Update refused: Metadata\s*$') { throw 'Wrong signed Setup version did not produce the expected refusal.' }
           $tampered=Join-Path $env:RUNNER_TEMP 'tampered-fixture.exe'
           $data=[IO.File]::ReadAllBytes($path);$data[4096]=$data[4096] -bxor 1;[IO.File]::WriteAllBytes($tampered,$data)
           $tamperSha=(Get-FileHash -LiteralPath $tampered -Algorithm SHA256).Hash.ToLowerInvariant()
-          cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $tampered 0.1.0 $tamperSha
-          if ($LASTEXITCODE -eq 0) { throw 'Tampered signed Setup accepted.' }
+          $bad = & cargo run --locked --manifest-path updater/Cargo.toml --example verify_setup -- $tampered 0.1.0 $tamperSha 2>&1
+          $badExit = $LASTEXITCODE
+          $bad | ForEach-Object { Write-Host $_ }
+          if ($badExit -ne 1 -or ($bad -join "`n") -notmatch '(?m)^Update refused: Trust\(-2146869232\)\s*$') { throw 'Tampered signed Setup did not produce the expected bad-digest refusal.' }
+          # Both negative cases must fail; their final native exit must not fail the successful step.
+          exit 0
       - name: Actual official public update discovery and byte download (no install)
         shell: pwsh
         run: cargo run --locked --manifest-path updater/Cargo.toml --example probe_release
