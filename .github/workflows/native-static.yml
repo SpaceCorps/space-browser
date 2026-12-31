@@ -1,0 +1,25 @@
+name: Native static navigation
+on:
+  pull_request:
+    paths:
+      - 'native_shell/**'
+      - '.github/workflows/native-static.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-native-static:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: rustup default stable
+      - run: cargo fmt --manifest-path native_shell/Cargo.toml --check
+      # Actual scoped loopback HTTP bytes, exact static source validation,
+      # parser/style/layout/pixel rendering and navigation lifecycle tests.
+      - run: cargo test --locked --manifest-path native_shell/Cargo.toml -j 2
+      - run: cargo clippy --locked --manifest-path native_shell/Cargo.toml --all-targets -j 2 -- -D warnings
+      - run: cargo run --locked --manifest-path native_shell/Cargo.toml --bin space-browser -j 2 -- --render-ppm preview.ppm

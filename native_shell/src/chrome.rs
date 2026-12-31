@@ -296,7 +296,8 @@ impl BrowserShell {
             Some(ChromeTarget::Address) => CursorHint::Text,
             Some(t) if self.target_enabled(t) => CursorHint::Pointer,
             _ => {
-                if let Some((vx, vy)) = self.geometry().content_point(x, y)
+                if !self.is_remote()
+                    && let Some((vx, vy)) = self.geometry().content_point(x, y)
                     && layout::local_anchor_at(
                         self.document(),
                         self.display(),
@@ -493,21 +494,21 @@ mod tests {
         assert!(b.can_back());
         assert_eq!(b.geometry().zoom_percent, 125);
         b.select_tab(0).unwrap();
-        assert_eq!(b.page_id(), PageId::Home);
+        assert_eq!(b.page_id(), Some(PageId::Home));
         assert_eq!(b.geometry().zoom_percent, 100);
         assert!(!b.can_back());
         assert_eq!(b.scroll().y, 0);
         b.select_tab(1).unwrap();
-        assert_eq!(b.page_id(), PageId::Guide);
+        assert_eq!(b.page_id(), Some(PageId::Guide));
         assert_eq!(b.scroll().y, y);
         assert_eq!(b.geometry().zoom_percent, 125);
         b.back().unwrap();
-        assert_eq!(b.page_id(), PageId::Home);
+        assert_eq!(b.page_id(), Some(PageId::Home));
         b.forward().unwrap();
         assert_eq!(b.scroll().y, y);
         b.close_active().unwrap();
         assert_eq!(b.tab_count(), 1);
-        assert_eq!(b.page_id(), PageId::Home);
+        assert_eq!(b.page_id(), Some(PageId::Home));
         assert_eq!(b.geometry().zoom_percent, 100);
     }
     #[test]
@@ -527,7 +528,7 @@ mod tests {
         let (x, y) = center(c.tabs[0].label);
         b.click(x, y).unwrap();
         assert_eq!(b.active_index(), 0);
-        assert_eq!(b.page_id(), PageId::Home);
+        assert_eq!(b.page_id(), Some(PageId::Home));
         let c = b.chrome();
         let (x, y) = center(c.tabs[1].close.unwrap());
         b.click(x, y).unwrap();
@@ -582,7 +583,7 @@ mod tests {
         assert_eq!(b.keyboard_focus(), Some(ChromeTarget::Home));
         assert!(!b.address.focused);
         assert!(b.activate_focus().unwrap());
-        assert_eq!(b.page_id(), PageId::Home);
+        assert_eq!(b.page_id(), Some(PageId::Home));
         b.clear_keyboard_focus();
         b.focus_next(false);
         assert_eq!(b.keyboard_focus(), Some(ChromeTarget::Tab(0)));

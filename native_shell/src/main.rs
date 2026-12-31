@@ -1,9 +1,12 @@
-//! Native winit + softbuffer window for the local-only developer preview.
+//! Native winit + softbuffer window for the static developer preview.
+mod static_fetch;
 use softbuffer::{Context, Surface};
+use space_browser_native_shell::static_page::is_typed_web_address;
 use space_browser_native_shell::{
     BrowserShell, CursorHint, Dpi, Error as ShellError, PageId, SurfaceSize,
     paint::{Canvas, Painter},
 };
+use static_fetch::{FetchResult, Worker};
 use std::{
     num::NonZeroU32,
     path::Path,
@@ -14,7 +17,7 @@ use winit::{
     application::ApplicationHandler,
     dpi::{LogicalSize, PhysicalSize},
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     keyboard::{Key, ModifiersState, NamedKey},
     window::{CursorIcon, Window, WindowId},
 };
@@ -22,7 +25,7 @@ const INITIAL: SurfaceSize = SurfaceSize {
     width: 1180,
     height: 760,
 };
-const TITLE: &str = "Space Browser - Developer Preview (local only)";
+const TITLE: &str = "Space Browser - Static Developer Preview";
 fn version_for(commit: Option<&str>) -> String {
     let revision = commit
         .filter(|s| s.len() >= 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -65,9 +68,10 @@ struct NativeWindow {
     painter: Painter,
     cursor: (i32, i32),
     modifiers: ModifiersState,
+    worker: Worker,
 }
 impl NativeWindow {
-    fn create(loop_: &ActiveEventLoop) -> Result<Self, String> {
+    fn create(loop_: &ActiveEventLoop, proxy: EventLoopProxy<FetchResult>) -> Result<Self, String> {
         let attrs = Window::default_attributes()
             .with_title(TITLE)
             .with_inner_size(LogicalSize::new(1180.0, 760.0))
@@ -107,6 +111,7 @@ impl NativeWindow {
             painter,
             cursor: (0, 0),
             modifiers: ModifiersState::empty(),
+            worker: Worker::spawn(proxy)?,
         })
     }
     fn resize(&mut self, inner: PhysicalSize<u32>) -> Result<(), String> {
@@ -173,10 +178,38 @@ impl NativeWindow {
     }
     fn status_error(&mut self, e: ShellError) {
         if e != ShellError::UnknownAddress {
-            self.shell.status = format!("Local navigation/layout failed: {e}")
+            self.shell.status = format!("Navigation/layout failed: {e}")
+        }
+    }
+    fn cancel_navigation(&mut self) {
+        if self.worker.cancel() {
+            self.shell.escape_address();
+            self.shell.status = "Static navigation cancelled".into();
+        }
+    }
+    fn submit_typed_address(&mut self) {
+        let address = self.shell.address.draft.clone();
+        if is_typed_web_address(&address) {
+            match self.worker.start(address) {
+                Ok(()) => {
+                    self.shell.clear_keyboard_focus();
+                    self.shell.status =
+                        "Loading static public page / cancel with any key or click".into();
+                }
+                Err(e) => {
+                    self.shell.escape_address();
+                    self.shell.status = e;
+                }
+            }
+        } else if let Err(e) = self.shell.submit_address() {
+            self.status_error(e);
         }
     }
     fn key(&mut self, key: &Key, text: Option<&str>) {
+        // Any actual new interaction supersedes the global pending navigation.
+        // This includes tab changes, history, editing and Escape. Scroll/resize
+        // do not navigate and can continue while loading.
+        self.cancel_navigation();
         let shortcut = self.modifiers.control_key() || self.modifiers.super_key();
         if shortcut {
             let action = match key {
@@ -258,9 +291,7 @@ impl NativeWindow {
         if self.shell.address.focused {
             match key {
                 Key::Named(NamedKey::Enter) => {
-                    if let Err(e) = self.shell.submit_address() {
-                        self.status_error(e)
-                    }
+                    self.submit_typed_address();
                 }
                 Key::Named(NamedKey::Escape) => self.shell.escape_address(),
                 Key::Named(NamedKey::Backspace) => self.shell.address.backspace(),
@@ -309,9 +340,10 @@ struct App {
     frames: u32,
     started: Instant,
     smoke_scroll: u32,
+    proxy: EventLoopProxy<FetchResult>,
 }
 impl App {
-    fn new(smoke: bool) -> Self {
+    fn new(smoke: bool, proxy: EventLoopProxy<FetchResult>) -> Self {
         Self {
             native: None,
             error: None,
@@ -319,6 +351,7 @@ impl App {
             frames: 0,
             started: Instant::now(),
             smoke_scroll: 0,
+            proxy,
         }
     }
     fn fail(&mut self, event_loop: &ActiveEventLoop, e: String) {
@@ -326,10 +359,31 @@ impl App {
         event_loop.exit()
     }
 }
-impl ApplicationHandler for App {
+impl ApplicationHandler<FetchResult> for App {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: FetchResult) {
+        let Some(n) = self.native.as_mut() else {
+            return;
+        };
+        if !n.worker.accept(event.id) {
+            return;
+        }
+        match event.result {
+            Ok(snapshot) => {
+                if let Err(e) = n.shell.commit_static(snapshot) {
+                    n.shell.escape_address();
+                    n.status_error(e)
+                }
+            }
+            Err(e) => {
+                n.shell.escape_address();
+                n.shell.status = e;
+            }
+        }
+        n.window.request_redraw();
+    }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.native.is_none() {
-            match NativeWindow::create(event_loop) {
+            match NativeWindow::create(event_loop, self.proxy.clone()) {
                 Ok(n) => self.native = Some(n),
                 Err(e) => self.fail(event_loop, e),
             }
@@ -380,6 +434,7 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                n.cancel_navigation();
                 if let Err(e) = n.shell.click(n.cursor.0, n.cursor.1) {
                     n.status_error(e)
                 }
@@ -438,7 +493,7 @@ impl ApplicationHandler for App {
                     println!(
                         "native-present frame={} page={} scroll={} visible_commands={} framebuffer={digest:016x} width={} height={} css_width={} css_height={} scale={:.3} tabs={} active_tab={} zoom={}",
                         self.frames,
-                        n.shell.page_id().address(),
+                        n.shell.committed_address(),
                         n.shell.scroll().y,
                         commands,
                         geom.size.width,
@@ -469,7 +524,7 @@ impl ApplicationHandler for App {
                         })(),
                         3 => n.shell.select_tab(1).map(|_| ()),
                         _ => {
-                            if n.shell.page_id() != PageId::Guide
+                            if n.shell.page_id() != Some(PageId::Guide)
                                 || self.smoke_scroll == 0
                                 || n.shell.scroll().y != self.smoke_scroll
                                 || n.shell.tab_count() != 2
@@ -482,7 +537,7 @@ impl ApplicationHandler for App {
                             }
                             if n.shell.close_active().is_err()
                                 || n.shell.tab_count() != 1
-                                || n.shell.page_id() != PageId::Home
+                                || n.shell.page_id() != Some(PageId::Home)
                                 || n.shell.geometry().zoom_percent != 100
                             {
                                 self.fail(
@@ -527,13 +582,15 @@ impl ApplicationHandler for App {
     }
 }
 fn run_native(smoke: bool) -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("native event loop: {e}"))?;
+    let event_loop = EventLoop::<FetchResult>::with_user_event()
+        .build()
+        .map_err(|e| format!("native event loop: {e}"))?;
     event_loop.set_control_flow(if smoke {
         ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(32))
     } else {
         ControlFlow::Wait
     });
-    let mut app = App::new(smoke);
+    let mut app = App::new(smoke, event_loop.create_proxy());
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("native event loop: {e}"))?;
@@ -558,7 +615,7 @@ fn run() -> Result<(), String> {
         [x, path] if x == "--render-tabs-ppm" => headless(Path::new(path), true),
         [x] if x == "--help" => {
             println!(
-                "Space Browser developer preview (approved bundled local documents only)\n  space-browser [--version | --smoke | --render-ppm PATH | --render-tabs-ppm PATH]\n  Ctrl+L address, Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+plus/minus/0 zoom, Alt+Left/Right history, wheel/page scroll.\n  Addresses: local:home, local:layout, local:guide. No external browsing or logins."
+                "Space Browser static developer preview (no remote script execution)\n  space-browser [--version | --smoke | --render-ppm PATH | --render-tabs-ppm PATH]\n  Ctrl+L address, Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+plus/minus/0 zoom, Alt+Left/Right history, wheel/page scroll.\n  Addresses: approved local fixtures or explicitly typed HTTP(S) public URLs. No personal logins, scripts, external resources or download handling."
             );
             Ok(())
         }
