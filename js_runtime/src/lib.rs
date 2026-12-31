@@ -14,7 +14,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod compiled;
 mod dom;
+pub use compiled::{FixtureFunction, TurnSample};
 // Trusted provider adapter can install explicitly reviewed JS bindings, not arbitrary modules.
 pub use rquickjs as engine;
 
