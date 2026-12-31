@@ -2,6 +2,10 @@
 //! live browsing injection, full DOM/CSP implementation, or public network execution permission.
 #![forbid(unsafe_code)]
 use space_browser::html::{self, Document, ScanMode};
+use space_browser_extension_api::{
+    ApiError, ContextKind, DocumentIdentity,
+    trusted_fixture::{Binding, BindingError, FixtureRegistry, FixtureRuntime},
+};
 use space_browser_extensions::{
     ExtensionKey, PackageDigest, Permission, Registry, RegistryIdentity, RunAt,
 };
@@ -9,6 +13,7 @@ use space_browser_js::{DocumentKey, Limits, Origin, Realm, ResultValue};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -38,10 +43,23 @@ pub enum Error {
     InvalidPackageScript,
     Limit,
     Engine(space_browser_js::Error),
+    RuntimeUnavailable,
+    RuntimeApi(ApiError),
+    RuntimeBinding(BindingError),
 }
 impl From<space_browser_js::Error> for Error {
     fn from(value: space_browser_js::Error) -> Self {
         Self::Engine(value)
+    }
+}
+impl From<ApiError> for Error {
+    fn from(e: ApiError) -> Self {
+        Self::RuntimeApi(e)
+    }
+}
+impl From<BindingError> for Error {
+    fn from(e: BindingError) -> Self {
+        Self::RuntimeBinding(e)
     }
 }
 impl std::fmt::Display for Error {
@@ -104,6 +122,7 @@ pub struct FixtureExecutionApproval {
 }
 struct World {
     handle: WorldHandle,
+    binding: Option<Binding>,
     realm: Realm,
 }
 struct Frame {
@@ -113,13 +132,32 @@ struct Frame {
     page: Realm,
     extensions: BTreeMap<ExtensionKey, World>,
 }
+struct RuntimeConnection {
+    registry: FixtureRegistry,
+    runtime: FixtureRuntime,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeDispatchFailure {
+    pub world: WorldHandle,
+    pub error: BindingError,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimePumpReport {
+    pub processed_requests: usize,
+    pub delivered_events: usize,
+    pub retired_worlds: usize,
+    /// Failed callbacks retire their whole fixture realm; never report success.
+    pub failures: Vec<RuntimeDispatchFailure>,
+}
 /// One trusted host manages bounded document lifetime and isolated JS runtimes.
 /// No raw realm/context, arbitrary package source, filesystem, network or storage object is exposed.
-/// An eventual typed runtime adapter must use the live `WorldHandle` plus `authorize` on every
-/// privileged request; it must not grant capabilities on the basis of logical origin text alone.
+/// Optional admitted original-fixture runtime uses the exact world lifetime,
+/// host namespace, registry key and actual permission; a logical origin string alone
+/// never grants authority.
 pub struct Worlds {
     host: u64,
     registry: RegistryIdentity,
+    runtime: Option<RuntimeConnection>,
     frames: BTreeMap<u64, Frame>,
     last_navigation: BTreeMap<u64, u64>,
 }
@@ -131,10 +169,27 @@ impl Worlds {
         Ok(Self {
             host,
             registry: registry.identity(),
+            runtime: None,
             frames: BTreeMap::new(),
             last_navigation: BTreeMap::new(),
         })
     }
+    /// Opt-in integration for original local fixtures only. Registry identity
+    /// is shared exactly with the authoritative extension runtime; no raw
+    /// Realm/Context or generic JS binding is exposed by Worlds.
+    pub fn with_runtime(registry: FixtureRegistry, runtime: FixtureRuntime) -> Result<Self, Error> {
+        let mut worlds = {
+            let reg = registry.try_borrow().map_err(|_| ApiError::Busy)?;
+            let h = runtime.try_borrow().map_err(|_| ApiError::Busy)?;
+            if h.registry_identity() != reg.identity() {
+                return Err(Error::ForeignRegistry);
+            }
+            Self::new(&reg)?
+        };
+        worlds.runtime = Some(RuntimeConnection { registry, runtime });
+        Ok(worlds)
+    }
+
     fn verify_registry(&self, registry: &Registry) -> Result<(), Error> {
         if self.registry != registry.identity() {
             return Err(Error::ForeignRegistry);
@@ -247,9 +302,11 @@ impl Worlds {
         let mut removed = 0;
         for frame in self.frames.values_mut() {
             let before = frame.extensions.len();
-            frame
-                .extensions
-                .retain(|key, world| registry.is_current(key) && !world.realm.poisoned());
+            frame.extensions.retain(|key, world| {
+                registry.is_current(key)
+                    && !world.realm.poisoned()
+                    && world.binding.as_ref().is_none_or(Binding::alive)
+            });
             removed += before - frame.extensions.len();
         }
         Ok(removed)
@@ -329,12 +386,65 @@ impl Worlds {
         if scripts.is_empty() {
             return Err(Error::UnsupportedDeclaration);
         }
-        let identity = format!("ext_{}_{}", extension.id().as_str(), extension.generation());
-        let key = DocumentKey::new(handle.frame, handle.navigation, Origin::fixture(&identity)?)?;
+        let realm_identity = format!(
+            "ext_{}_{}_{}",
+            extension.id().as_str(),
+            extension.generation(),
+            self.host
+        );
+        let key = DocumentKey::new(
+            handle.frame,
+            handle.navigation,
+            Origin::fixture(&realm_identity)?,
+        )?;
         let mut realm = Realm::new_fixture(key.clone(), &frame.document, Limits::default())?;
-        // No API objects are installed here. This minimal defense removes obvious dynamic code
-        // paths for local extension fixtures, but is NOT full Chrome CSP or hostile-site safety.
+        // Preserve the existing original-fixture dynamic-code restriction,
+        // never treating it as an OS/browser security sandbox.
         realm.install_binding(&key, |ctx, _| ctx.eval::<(), _>(DISABLE_DYNAMIC_CODE))?;
+        let binding = if let Some(connection) = &self.runtime {
+            let identity = DocumentIdentity {
+                host: self.host,
+                frame: handle.frame,
+                navigation: handle.navigation,
+                kind: ContextKind::ContentScript,
+            };
+            // Actual World approval and immutable matching scripts have just
+            // been verified above. Runtime independently validates current
+            // registry identity/digest/top-level idle declaration again.
+            let token = connection
+                .runtime
+                .try_borrow_mut()
+                .map_err(|_| ApiError::Busy)?
+                .attach_admitted_content_script(
+                    registry,
+                    extension,
+                    identity,
+                    approval.digest,
+                    frame.url.as_str(),
+                    true,
+                )?;
+            match Binding::install(
+                &mut realm,
+                &key,
+                identity,
+                connection.runtime.clone(),
+                connection.registry.clone(),
+                token,
+            ) {
+                Ok(binding) => Some(binding),
+                Err(e) => {
+                    if let Ok(mut h) = connection.runtime.try_borrow_mut() {
+                        h.detach(token);
+                    }
+                    return Err(e.into());
+                }
+            }
+        } else {
+            None
+        };
+        // API is already installed in this exact isolated Realm before any
+        // original approved script executes. If any later script fails, Drop
+        // retires the binding and cancels every unprocessed request.
         for script in &scripts {
             realm.evaluate_fixture_script(&key, script)?;
         }
@@ -347,6 +457,7 @@ impl Worlds {
             extension.clone(),
             World {
                 handle: world.clone(),
+                binding,
                 realm,
             },
         );
@@ -359,13 +470,15 @@ impl Worlds {
         self.verify_registry(registry).is_ok()
             && registry.is_current(&world.extension)
             && self.frame(&world.document).is_ok_and(|f| {
-                f.extensions
-                    .get(&world.extension)
-                    .is_some_and(|w| &w.handle == world && !w.realm.poisoned())
+                f.extensions.get(&world.extension).is_some_and(|w| {
+                    &w.handle == world
+                        && !w.realm.poisoned()
+                        && w.binding.as_ref().is_none_or(Binding::alive)
+                })
             })
     }
-    /// Real registry permission, not a fabricated `chrome.storage` implementation. A separately
-    /// audited typed runtime adapter may consume this check; this module exposes no raw data access.
+    /// Real registry permission for this live admitted world; the optional
+    /// typed fixture runtime also rechecks permission on each operation.
     pub fn authorize(
         &self,
         registry: &Registry,
@@ -374,6 +487,93 @@ impl Worlds {
     ) -> bool {
         self.is_live(registry, world) && registry.has_permission(&world.extension, permission)
     }
+    /// Explicit bounded host turn: apply requests and deliver their actual
+    /// callback events only to current admitted Worlds. No JS microtasks,
+    /// background worker scheduling or synchronous fake response.
+    pub fn pump_runtime(
+        &mut self,
+        registry: &Registry,
+        now_ms: u64,
+        max_requests: usize,
+        max_events: usize,
+        budget: Duration,
+    ) -> Result<RuntimePumpReport, Error> {
+        self.verify_registry(registry)?;
+        if self.runtime.is_none() {
+            return Err(Error::RuntimeUnavailable);
+        }
+        let mut report = RuntimePumpReport {
+            processed_requests: 0,
+            delivered_events: 0,
+            retired_worlds: self.synchronize_registry(registry)?,
+            failures: Vec::new(),
+        };
+        let deadline = Instant::now()
+            .checked_add(budget.min(Duration::from_millis(100)))
+            .ok_or(Error::Limit)?;
+        if budget.is_zero() {
+            return Ok(report);
+        }
+        let connection = self.runtime.as_ref().ok_or(Error::RuntimeUnavailable)?;
+        report.processed_requests = connection
+            .runtime
+            .try_borrow_mut()
+            .map_err(|_| ApiError::Busy)?
+            .pump(registry, now_ms, max_requests.min(32))?;
+        let max_events = max_events.min(64);
+        // One event per world per round, bounded by deadline and count.
+        while report.delivered_events < max_events && Instant::now() < deadline {
+            let mut progress = false;
+            let mut failed = Vec::new();
+            for frame in self.frames.values_mut() {
+                for (key, world) in &mut frame.extensions {
+                    if report.delivered_events >= max_events || Instant::now() >= deadline {
+                        break;
+                    }
+                    let Some(binding) = world.binding.as_mut() else {
+                        continue;
+                    };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match binding.dispatch_one(&mut world.realm, remaining) {
+                        Ok(true) => {
+                            report.delivered_events += 1;
+                            progress = true;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            failed.push((
+                                frame.handle.frame,
+                                key.clone(),
+                                RuntimeDispatchFailure {
+                                    world: world.handle.clone(),
+                                    error,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            for (frame, key, failure) in failed {
+                if self
+                    .frames
+                    .get_mut(&frame)
+                    .and_then(|f| f.extensions.remove(&key))
+                    .is_some()
+                {
+                    report.retired_worlds += 1;
+                }
+                report.failures.push(failure);
+            }
+            if !progress {
+                break;
+            }
+        }
+        Ok(report)
+    }
+
     pub fn close(&mut self, handle: &DocumentHandle) -> Result<(), Error> {
         self.frame(handle)?;
         self.frames.remove(&handle.frame);

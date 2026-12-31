@@ -7,12 +7,16 @@ publish = false
 [workspace]
 resolver = "3"
 
+[features]
+trusted-fixture = ["dep:space-browser-js", "dep:rquickjs"]
+
 [dependencies]
 space-browser-extensions = { path = "../extensions" }
 serde_json = "1"
 getrandom = "0.3.4"
 
+space-browser-js = { path = "../js_runtime", optional = true }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"], optional = true }
+
 [dev-dependencies]
 space-browser = { path = ".." }
-space-browser-js = { path = "../js_runtime" }
-rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }

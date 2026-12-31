@@ -27,6 +27,7 @@ fn install(registry: &mut Registry, name: &str, grant_optional: bool) -> Extensi
 }
 fn context(frame: u64, kind: ContextKind) -> DocumentIdentity {
     DocumentIdentity {
+        host: 1,
         frame,
         navigation: 1,
         kind,
@@ -412,27 +413,17 @@ fn actual_foreign_registry_cannot_prune_storage_or_advance_clock() {
     );
 }
 
-// Actual QuickJS integration of checked-in trusted fixtures only. The existing
-// production JS realm deliberately rejects pending Promise jobs. We preserve
-// that policy: traditional callback APIs settle via explicit host event drain.
+// The same production-like closed fixture bridge used by admitted Worlds;
+// no duplicate JS bootstrap/host adapter implementation in test source.
+#[cfg(feature = "trusted-fixture")]
 mod fixture_js {
     use super::*;
-    use rquickjs::{Ctx, Exception, Function, Object, function::Func};
     use space_browser::html;
-    use space_browser_js::{CallbackId, DocumentKey, Limits, Origin, Realm, ResultValue};
-    use std::{
-        cell::{Cell, RefCell},
-        rc::Rc,
+    use space_browser_extension_api::trusted_fixture::{
+        Binding, FixtureRegistry as Authority, FixtureRuntime as Host,
     };
-    type Host = Rc<RefCell<Runtime>>;
-    type Authority = Rc<RefCell<Registry>>;
-    fn reply(res: std::result::Result<Value, ApiError>) -> String {
-        match res {
-            Ok(v) => json!({"ok":true,"request":v["request"],"accepted":v["accepted"]}),
-            Err(e) => json!({"ok":false,"error":e.code()}),
-        }
-        .to_string()
-    }
+    use space_browser_js::{DocumentKey, Limits, Origin, Realm, ResultValue};
+    use std::{cell::RefCell, rc::Rc, time::Duration};
     fn with_host<T>(
         host: &Host,
         registry: &Authority,
@@ -445,10 +436,7 @@ mod fixture_js {
     struct Fixture {
         realm: Realm,
         key: DocumentKey,
-        token: ContextToken,
-        callback: CallbackId,
-        host: Host,
-        registry: Authority,
+        binding: Binding,
     }
     impl Fixture {
         fn new(
@@ -475,154 +463,12 @@ mod fixture_js {
             )
             .unwrap();
             let mut realm = Realm::new_fixture(key.clone(), &doc, Limits::default()).unwrap();
-            let id = host
-                .borrow()
-                .extension_id(&registry.borrow(), token)
-                .unwrap()
-                .as_str()
-                .to_owned();
-            let callback = Rc::new(Cell::new(None));
-            let out = callback.clone();
-            let h = host.clone();
-            let r = registry.clone();
-            realm
-                .install_binding(&key, move |ctx, registrar| {
-                    let obj = Object::new(ctx.clone())?;
-                    obj.set("id", id)?;
-                    let hh = h.clone();
-                    let rr = r.clone();
-                    let charge = registrar.clone();
-                    obj.set(
-                        "submit",
-                        Func::from(
-                            move |ctx: Ctx<'_>, raw: String| -> rquickjs::Result<String> {
-                                charge.charge(&ctx).map_err(|_| {
-                                    Exception::throw_message(
-                                        &ctx,
-                                        "fixture callback budget exhausted",
-                                    )
-                                })?;
-                                Ok(reply(Operation::from_wire(&raw).and_then(|op| {
-                                    with_host(&hh, &rr, |h, r| {
-                                        h.submit(r, token, op)
-                                            .map(|id| json!({"request":id.wire()}))
-                                    })
-                                })))
-                            },
-                        ),
-                    )?;
-                    let hh = h.clone();
-                    let rr = r.clone();
-                    let charge = registrar.clone();
-                    obj.set(
-                        "listen",
-                        Func::from(
-                            move |ctx: Ctx<'_>,
-                                  kind: String,
-                                  enabled: bool|
-                                  -> rquickjs::Result<String> {
-                                charge.charge(&ctx).map_err(|_| {
-                                    Exception::throw_message(
-                                        &ctx,
-                                        "fixture callback budget exhausted",
-                                    )
-                                })?;
-                                let listener = match kind.as_str() {
-                                    "message" => Ok(Listener::Message),
-                                    "storageChanged" => Ok(Listener::StorageChanged),
-                                    _ => Err(ApiError::InvalidRequest),
-                                };
-                                Ok(reply(listener.and_then(|l| {
-                                    with_host(&hh, &rr, |h, r| {
-                                        h.listen(r, token, l, enabled).map(|_| json!({}))
-                                    })
-                                })))
-                            },
-                        ),
-                    )?;
-                    let hh = h.clone();
-                    let rr = r.clone();
-                    let charge = registrar.clone();
-                    obj.set(
-                        "respond",
-                        Func::from(
-                            move |ctx: Ctx<'_>,
-                                  id: String,
-                                  raw: String|
-                                  -> rquickjs::Result<String> {
-                                charge.charge(&ctx).map_err(|_| {
-                                    Exception::throw_message(
-                                        &ctx,
-                                        "fixture callback budget exhausted",
-                                    )
-                                })?;
-                                let parsed = if raw.len() > 64 * 1024 {
-                                    Err(ApiError::Quota)
-                                } else {
-                                    serde_json::from_str::<Value>(&raw)
-                                        .map_err(|_| ApiError::InvalidRequest)
-                                };
-                                Ok(reply(RequestId::parse_wire(&id).and_then(|id| {
-                                    parsed.and_then(|v| {
-                                        with_host(&hh, &rr, |h, r| {
-                                            h.respond(r, token, id, v)
-                                                .map(|x| json!({"accepted":x}))
-                                        })
-                                    })
-                                })))
-                            },
-                        ),
-                    )?;
-                    let hh = h.clone();
-                    let rr = r.clone();
-                    let charge = registrar.clone();
-                    obj.set(
-                        "decline",
-                        Func::from(
-                            move |ctx: Ctx<'_>, id: String| -> rquickjs::Result<String> {
-                                charge.charge(&ctx).map_err(|_| {
-                                    Exception::throw_message(
-                                        &ctx,
-                                        "fixture callback budget exhausted",
-                                    )
-                                })?;
-                                Ok(reply(RequestId::parse_wire(&id).and_then(|id| {
-                                    with_host(&hh, &rr, |h, r| {
-                                        h.decline(r, token, id).map(|x| json!({"accepted":x}))
-                                    })
-                                })))
-                            },
-                        ),
-                    )?;
-                    obj.set(
-                        "register",
-                        Func::from(move |function: Function<'_>| -> rquickjs::Result<bool> {
-                            let owner = function.ctx().clone();
-                            if out.get().is_some() {
-                                return Err(Exception::throw_message(&owner, "already registered"));
-                            }
-                            let id = registrar.retain(&owner, function).map_err(|_| {
-                                Exception::throw_message(
-                                    &owner,
-                                    "fixture callback retention rejected",
-                                )
-                            })?;
-                            out.set(Some(id));
-                            Ok(true)
-                        }),
-                    )?;
-                    ctx.globals().set("__spaceExtensionFixtureHost", obj)?;
-                    ctx.eval::<(), _>(include_str!("../fixtures/bootstrap.js"))?;
-                    Ok(())
-                })
-                .unwrap();
+            let binding =
+                Binding::install(&mut realm, &key, identity, host, registry, token).unwrap();
             Self {
                 realm,
                 key,
-                token,
-                callback: callback.get().unwrap(),
-                host,
-                registry,
+                binding,
             }
         }
         fn eval(&mut self, source: &str) -> ResultValue {
@@ -636,17 +482,13 @@ mod fixture_js {
         }
         fn drain(&mut self) {
             for _ in 0..64 {
-                let event =
-                    with_host(&self.host, &self.registry, |h, r| h.poll(r, self.token)).unwrap();
-                let Some(event) = event else {
+                if !self
+                    .binding
+                    .dispatch_one(&mut self.realm, Duration::from_millis(100))
+                    .unwrap()
+                {
                     return;
-                };
-                assert_eq!(
-                    self.realm
-                        .invoke_callback(&self.key, self.callback, &event.wire())
-                        .unwrap(),
-                    ResultValue::Json(json!(true))
-                );
+                }
             }
             panic!("fixture bounded event drain exhausted");
         }

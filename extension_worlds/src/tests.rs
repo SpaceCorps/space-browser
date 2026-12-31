@@ -377,3 +377,306 @@ fn exact_registry_and_original_fixture_execution_approval_are_required() {
     registry.uninstall(&key).unwrap();
     assert_eq!(host.inject(&registry, old), Err(Error::StaleExtension));
 }
+
+fn read_fixture_world(
+    worlds: &mut Worlds,
+    handle: &WorldHandle,
+    source: &str,
+) -> serde_json::Value {
+    // Unit-test access only; no public arbitrary extension evaluation API.
+    let world = worlds
+        .frame_mut(handle.document())
+        .unwrap()
+        .extensions
+        .get_mut(handle.extension())
+        .unwrap();
+    let key = world.realm.key().clone();
+    match world.realm.evaluate(&key, source).unwrap() {
+        ResultValue::Json(v) => v,
+        other => panic!("expected fixture JSON result: {other:?}"),
+    }
+}
+
+#[test]
+fn actual_admitted_content_scripts_receive_live_storage_callbacks_in_isolated_worlds() {
+    use space_browser_extension_api::Runtime;
+    use std::{cell::RefCell, rc::Rc};
+    let mut reg = Registry::new();
+    let source = |value: &str| {
+        format!(
+            r#"
+        globalThis.bridgeState={{id:chrome.runtime.id, value:null,wrote:false,changes:[],error:null}};
+        chrome.storage.onChanged.addListener((changes,area)=>bridgeState.changes.push([changes,area]));
+        chrome.storage.local.set({{value:{}}},()=>{{
+            bridgeState.wrote=true;
+            chrome.storage.local.get("value",items=>{{bridgeState.value=items.value;}});
+        }});
+        chrome.runtime.sendMessage({{ping:1}},()=>{{bridgeState.error=chrome.runtime.lastError.message;}});
+        undefined
+    "#,
+            serde_json::to_string(value).unwrap()
+        )
+    };
+    let sa = source("alpha");
+    let sb = source("beta");
+    let a = Fixture::new(
+        &[("a.js", &sa)],
+        "https://example.com/*",
+        None,
+        "document_idle",
+        true,
+        false,
+    );
+    let b = Fixture::new(
+        &[("b.js", &sb)],
+        "https://example.com/*",
+        None,
+        "document_idle",
+        true,
+        false,
+    );
+    let denied = Fixture::new(
+        &[(
+            "d.js",
+            "globalThis.noStorage=[typeof chrome.storage,chrome.runtime.id,typeof __spaceExtensionFixtureHost]; undefined",
+        )],
+        "https://example.com/*",
+        None,
+        "document_idle",
+        false,
+        false,
+    );
+    let ka = a.install(&mut reg);
+    let kb = b.install(&mut reg);
+    let kd = denied.install(&mut reg);
+    let authority = Rc::new(RefCell::new(reg));
+    let host = Rc::new(RefCell::new(Runtime::new(&authority.borrow()).unwrap()));
+    let mut first = Worlds::with_runtime(authority.clone(), host.clone()).unwrap();
+    let mut second = Worlds::with_runtime(authority.clone(), host.clone()).unwrap();
+    let p1 = page(&mut first, 1);
+    let p2 = page(&mut second, 1);
+    let wa = inject(&mut first, &authority.borrow(), &p1, &ka)
+        .unwrap()
+        .world;
+    let wb = inject(&mut first, &authority.borrow(), &p1, &kb)
+        .unwrap()
+        .world;
+    let wd = inject(&mut first, &authority.borrow(), &p1, &kd)
+        .unwrap()
+        .world;
+    // Same extension, same numerical frame/navigation, distinct trusted Worlds
+    // namespace; both real contexts are independently live.
+    let wa2 = inject(&mut second, &authority.borrow(), &p2, &ka)
+        .unwrap()
+        .world;
+    assert!(first.is_live(&authority.borrow(), &wa));
+    assert!(second.is_live(&authority.borrow(), &wa2));
+    assert!(!first.is_live(&authority.borrow(), &wa2));
+    assert_eq!(
+        read_fixture_world(&mut first, &wa, "bridgeState.wrote"),
+        json!(false)
+    );
+    assert_eq!(
+        read_fixture_world(&mut second, &wa2, "bridgeState.value"),
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        first.evaluate_page_fixture(&p1, "typeof chrome").unwrap(),
+        ResultValue::Json(json!("undefined"))
+    );
+    assert_eq!(
+        read_fixture_world(&mut first, &wd, "noStorage"),
+        json!(["undefined", kd.id().as_str(), "undefined"])
+    );
+    let mut delivered = 0;
+    let mut processed = 0;
+    for now in 1..=8 {
+        for worlds in [&mut first, &mut second] {
+            let report = worlds
+                .pump_runtime(&authority.borrow(), now, 32, 64, Duration::from_millis(100))
+                .unwrap();
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+            delivered += report.delivered_events;
+            processed += report.processed_requests;
+        }
+    }
+    assert!(delivered >= 9 && processed >= 9);
+    for (world, key, value) in [(&wa, &ka, "alpha"), (&wb, &kb, "beta")] {
+        let state = read_fixture_world(&mut first, world, "bridgeState");
+        assert_eq!(state["id"], json!(key.id().as_str()));
+        assert_eq!(state["value"], json!(value));
+        assert_eq!(state["wrote"], json!(true));
+        assert_eq!(state["error"], json!("no_receiver"));
+        assert_eq!(
+            state["changes"][0],
+            json!([{"value":{"newValue":value}},"local"])
+        );
+    }
+    assert_eq!(
+        read_fixture_world(&mut second, &wa2, "bridgeState.value"),
+        json!("alpha")
+    );
+    assert_eq!(
+        read_fixture_world(&mut second, &wa2, "typeof chrome.runtime.lastError"),
+        json!("undefined")
+    );
+    assert_eq!(
+        first
+            .evaluate_page_fixture(&p1, "typeof bridgeState")
+            .unwrap(),
+        ResultValue::Json(json!("undefined"))
+    );
+}
+
+#[test]
+fn actual_fixture_retirement_and_failed_injection_cancel_unprocessed_storage_requests() {
+    use space_browser_extension_api::Runtime;
+    use std::{cell::RefCell, rc::Rc};
+    let mut reg = Registry::new();
+    let pending = Fixture::new(
+        &[(
+            "a.js",
+            "chrome.storage.local.set({mustNotCommit:1},()=>{}); undefined",
+        )],
+        "https://example.com/*",
+        None,
+        "document_idle",
+        true,
+        false,
+    );
+    let bad = Fixture::new(
+        &[(
+            "b.js",
+            "chrome.storage.local.set({mustNotCommit:2},()=>{}); throw new Error('fixture failure')",
+        )],
+        "https://example.com/*",
+        None,
+        "document_idle",
+        true,
+        false,
+    );
+    let key = pending.install(&mut reg);
+    let bad_key = bad.install(&mut reg);
+    let authority = Rc::new(RefCell::new(reg));
+    let host = Rc::new(RefCell::new(Runtime::new(&authority.borrow()).unwrap()));
+    let mut worlds = Worlds::with_runtime(authority.clone(), host.clone()).unwrap();
+    let doc = page(&mut worlds, 1);
+    let world = inject(&mut worlds, &authority.borrow(), &doc, &key)
+        .unwrap()
+        .world;
+    // Hold actual host mutable borrow during close, forcing Binding Drop to
+    // use its independent lifetime bit rather than immediate detach.
+    let held = host.borrow_mut();
+    worlds.close(&doc).unwrap();
+    drop(held);
+    assert!(!worlds.is_live(&authority.borrow(), &world));
+    let report = worlds
+        .pump_runtime(&authority.borrow(), 1, 32, 64, Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(report.processed_requests, 0);
+    assert_eq!(report.delivered_events, 0);
+    let snap: serde_json::Value =
+        serde_json::from_slice(&host.borrow_mut().snapshot(&authority.borrow()).unwrap()).unwrap();
+    assert_eq!(snap["partitions"], json!([]));
+    let doc = page(&mut worlds, 2);
+    assert!(matches!(
+        inject(&mut worlds, &authority.borrow(), &doc, &bad_key),
+        Err(Error::Engine(_))
+    ));
+    assert_eq!(worlds.realm_count(), 1);
+    let report = worlds
+        .pump_runtime(&authority.borrow(), 2, 32, 64, Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(report.processed_requests, 0);
+    let snap: serde_json::Value =
+        serde_json::from_slice(&host.borrow_mut().snapshot(&authority.borrow()).unwrap()).unwrap();
+    assert_eq!(snap["partitions"], json!([]));
+}
+
+#[test]
+fn actual_runtime_world_permission_rotation_retires_binding_before_queue_commit() {
+    use space_browser_extension_api::Runtime;
+    use std::{cell::RefCell, rc::Rc};
+    let mut reg = Registry::new();
+    let fixture = Fixture::new(
+        &[(
+            "a.js",
+            "chrome.storage.local.set({mustNotCommit:3},()=>{}); undefined",
+        )],
+        "https://example.com/*",
+        None,
+        "document_idle",
+        true,
+        false,
+    );
+    let key = fixture.install(&mut reg);
+    let authority = Rc::new(RefCell::new(reg));
+    let host = Rc::new(RefCell::new(Runtime::new(&authority.borrow()).unwrap()));
+    let foreign = Rc::new(RefCell::new(Registry::new()));
+    assert!(matches!(
+        Worlds::with_runtime(foreign, host.clone()),
+        Err(Error::ForeignRegistry)
+    ));
+    let mut worlds = Worlds::with_runtime(authority.clone(), host.clone()).unwrap();
+    let doc = page(&mut worlds, 1);
+    let world = inject(&mut worlds, &authority.borrow(), &doc, &key)
+        .unwrap()
+        .world;
+    let newkey = authority
+        .borrow_mut()
+        .revoke_permission(&key, &Permission::Storage)
+        .unwrap();
+    assert_ne!(key, newkey);
+    assert!(!worlds.authorize(&authority.borrow(), &world, Permission::Storage));
+    let report = worlds
+        .pump_runtime(&authority.borrow(), 1, 32, 64, Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(report.retired_worlds, 1);
+    assert_eq!(report.processed_requests, 0);
+    assert!(!worlds.is_live(&authority.borrow(), &world));
+    let snap: serde_json::Value =
+        serde_json::from_slice(&host.borrow_mut().snapshot(&authority.borrow()).unwrap()).unwrap();
+    assert_eq!(snap["partitions"], json!([]));
+}
+
+#[test]
+fn actual_failed_event_callback_retires_world_and_cancels_nested_request() {
+    use space_browser_extension_api::Runtime;
+    use std::{cell::RefCell, rc::Rc};
+    let mut reg = Registry::new();
+    let fixture = Fixture::new(
+        &[(
+            "a.js",
+            "chrome.storage.local.get(null,()=>{chrome.storage.local.set({mustNotCommit:4},()=>{}); throw new Error('fixture callback failure');}); undefined",
+        )],
+        "https://example.com/*",
+        None,
+        "document_idle",
+        true,
+        false,
+    );
+    let key = fixture.install(&mut reg);
+    let authority = Rc::new(RefCell::new(reg));
+    let host = Rc::new(RefCell::new(Runtime::new(&authority.borrow()).unwrap()));
+    let mut worlds = Worlds::with_runtime(authority.clone(), host.clone()).unwrap();
+    let doc = page(&mut worlds, 1);
+    let world = inject(&mut worlds, &authority.borrow(), &doc, &key)
+        .unwrap()
+        .world;
+    let report = worlds
+        .pump_runtime(&authority.borrow(), 1, 32, 64, Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(report.processed_requests, 1);
+    assert_eq!(report.delivered_events, 0);
+    assert_eq!(report.retired_worlds, 1);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].world, world);
+    assert!(!worlds.is_live(&authority.borrow(), &world));
+    let report = worlds
+        .pump_runtime(&authority.borrow(), 2, 32, 64, Duration::from_millis(100))
+        .unwrap();
+    assert_eq!(report.processed_requests, 0);
+    let snap: serde_json::Value =
+        serde_json::from_slice(&host.borrow_mut().snapshot(&authority.borrow()).unwrap()).unwrap();
+    assert_eq!(snap["partitions"], json!([]));
+}
