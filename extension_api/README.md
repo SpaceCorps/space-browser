@@ -22,7 +22,7 @@ Store compatibility claim.
 - Extension ID comes only from the actual current approved registry key.
   Context tokens bind one runtime and trusted document generation, are not
   serialized to JS, and stale/foreign contexts cannot access storage or
-  settle another namespace's request. No external messages, native messaging,
+  settle another namespace's request. Content-script realm attachment remains disabled until the separate authenticated origin binding is reviewed; service worker contexts require the manifest declaration. No external messages, native messaging,
   cookies, browser credentials, host files, page network, tabs API or broad
   extension permissions are provided. No internet access or downloaded code.
 - Static checked-in MV3 test fixture packages only. The actual existing

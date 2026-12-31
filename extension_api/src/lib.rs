@@ -425,6 +425,18 @@ impl Runtime {
             .installation_epoch(key)
             .filter(|_| registry.is_current(key))
             .ok_or(ApiError::StaleContext)?;
+        // A content-script realm must additionally prove its matched document
+        // origin and isolation. That separately audited host adapter is not
+        // enabled here. The declared worker must exist in the approved MV3.
+        if identity.kind == ContextKind::ContentScript
+            || (identity.kind == ContextKind::Worker
+                && registry
+                    .package(key)
+                    .and_then(|p| p.manifest().background())
+                    .is_none())
+        {
+            return Err(ApiError::PermissionDenied);
+        }
         if identity.frame == 0
             || identity.navigation == 0
             || self

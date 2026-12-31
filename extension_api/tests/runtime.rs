@@ -57,6 +57,10 @@ fn actual_storage_isolated_transactional_permission_and_event_dispatch() {
     let denied = install(&mut reg, "optional", false);
     assert_ne!(a.id(), b.id());
     let mut r = Runtime::new().unwrap();
+    assert_eq!(
+        r.attach(&reg, &a, context(100, ContextKind::ContentScript)),
+        Err(ApiError::PermissionDenied)
+    );
     let a1 = r.attach(&reg, &a, context(1, ContextKind::Worker)).unwrap();
     let a2 = r
         .attach(&reg, &a, context(2, ContextKind::ExtensionPage))
