@@ -1,0 +1,8 @@
+benchmark=synthetic_css_author_cascade iterations=9 sections=2000 irrelevant_selectors=1000
+input_bytes=642186 nodes=28011 tokens=38016 payload_bytes=496113 node_metadata_bytes=1792704 tokenizer_recoveries=0 tree_recoveries=0 invalid_utf8=0
+css_source_bytes=27183 css_tokens=11124 css_rules=1007 indexed_selectors=1007 declarations=1014 inline_styles=0 ignored_rules=0 ignored_declarations=0 skipped_at_rules=0 skipped_style_elements=0 syntax_recoveries=0
+styled_elements=14006 candidate_checks=16000 matched_selectors=16000 naive_all_selector_pairs=14104042 match_work=1668381 unique_styles=8 unique_values=27 style_properties=55
+style_record_bytes=1760 unshared_style_record_bytes=3081320 node_style_index_bytes=112044 value_payload_bytes=140
+style_samples_ms=15.590,12.723,10.120,10.488,25.191,14.437,23.001,10.617,7.655
+style_median_ms=12.723 identical_styles=true
+Measurement covers CSS lexing, parsing, matching, cascade and interned records over a prebuilt DOM. Structural bytes are not RSS; no layout, paint or browser comparison.
