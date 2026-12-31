@@ -51,3 +51,25 @@ function Assert-UnsignedAttestation([string]$Archive,[string]$Tag,[string]$Commi
     if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Sha256) { throw 'Unsigned build archive hash mismatch.' }
     Invoke-Checked 'gh' @('attestation','verify',$Archive,'--repo','SpaceCorps/space-browser','--cert-identity',(Get-ArchiveIdentity $Tag),'--source-digest',$Commit) 'Official unsigned build attestation verification failed.'
 }
+# Windows official package activation (AUMID) is distinct from executing a file path.
+# This interop is compiled on demand; only the disposable hosted InstallSmoke path invokes COM.
+function Initialize-ActivationInterop {
+    if ('SpaceBrowserRelease.Activation' -as [type]) { return }
+    Add-Type -Path (Join-Path $PSScriptRoot 'PackageActivation.cs')
+}
+function Assert-RegisteredActivation([string]$Family,[string]$Output) {
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows') { throw 'Packaged activation smoke permitted only on disposable hosted Windows CI.' }
+    if ($Family -notmatch '^SpaceCorps\.SpaceBrowser_[a-z0-9]+$' -or $Output.Contains('"') -or (Test-Path -LiteralPath $Output)) { throw 'Unexpected app family or activation output.' }
+    $aumid="$Family!Browser"
+    if (@(Get-StartApps | Where-Object { $_.AppID -ceq $aumid }).Count -ne 1) { throw 'Windows Start application identity is not registered.' }
+    Initialize-ActivationInterop
+    $pidActivated=[SpaceBrowserRelease.Activation]::Start($aumid, ('--render-ppm "{0}"' -f $Output))
+    $process=Get-Process -Id $pidActivated -ErrorAction SilentlyContinue
+    if ($process) {
+        if (-not $process.WaitForExit(30000)) { throw 'Registered app activation did not exit in time.' }
+        if ($process.ExitCode -ne 0) { throw 'Registered packaged app reported failure.' }
+    }
+    # The process may already have exited before Get-Process; require the actual new framebuffer.
+    & python (Join-Path $PSScriptRoot 'verify_ppm.py') $Output
+    if ($LASTEXITCODE -ne 0) { throw 'Packaged AUMID entrypoint did not render.' }
+}

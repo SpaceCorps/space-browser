@@ -41,6 +41,7 @@ if ($InstallSmoke) {
         Assert-ExePublisher $installedExe $SignTool $Publisher
         Assert-ExeVersion $installedExe $Tag $Commit
         Assert-Render $installedExe (Join-Path $WorkDirectory 'installed.ppm')
+        Assert-RegisteredActivation $installed[0].PackageFamilyName (Join-Path $WorkDirectory 'registered-app.ppm')
     } finally {
         # Only the exact package just installed on a clean disposable runner; never all users.
         $candidate=@(Get-AppxPackage -Name $name | Where-Object { $_.Publisher -ceq $Publisher -and $_.Version.ToString() -ceq $expectedVersion })
