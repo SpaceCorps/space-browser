@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
+<rect width="100%" height="100%" fill="white"/><defs><clipPath id="viewport"><rect width="100%" height="100%"/></clipPath></defs><g clip-path="url(#viewport)">
+<rect x="16" y="16" width="608" height="583" fill="rgb(237,242,247)" fill-opacity="1.000"/>
+<rect x="16" y="16" width="608" height="94" fill="rgb(18,52,87)" fill-opacity="1.000"/>
+<text x="34" y="58" font-family="monospace" font-size="24" textLength="390" lengthAdjust="spacingAndGlyphs" fill="rgb(255,255,255)" fill-opacity="1.000" xml:space="preserve">Space Browser layout pilot</text>
+<text x="34" y="88" font-family="monospace" font-size="16" textLength="500" lengthAdjust="spacingAndGlyphs" fill="rgb(255,255,255)" fill-opacity="1.000" xml:space="preserve">Normal flow, bounded text runs, and local drawing.</text>
+<rect x="16" y="122" width="608" height="121" fill="rgb(255,255,255)" fill-opacity="1.000"/>
+<rect x="16" y="122" width="608" height="2" fill="rgb(181,197,216)" fill-opacity="1.000"/>
+<rect x="622" y="122" width="2" height="121" fill="rgb(181,197,216)" fill-opacity="1.000"/>
+<rect x="16" y="241" width="608" height="2" fill="rgb(181,197,216)" fill-opacity="1.000"/>
+<rect x="16" y="122" width="2" height="121" fill="rgb(181,197,216)" fill-opacity="1.000"/>
+<text x="30" y="156" font-family="monospace" font-size="20" textLength="252" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve">One original document</text>
+<text x="30" y="185" font-family="monospace" font-size="16" textLength="580" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve">Each block follows the previous block. Words wrap, padding</text>
+<text x="30" y="205" font-family="monospace" font-size="16" textLength="430" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve">keeps text away from borders, and an inline</text>
+<text x="460" y="205" font-family="monospace" font-size="16" textLength="70" lengthAdjust="spacingAndGlyphs" fill="rgb(0,106,117)" fill-opacity="1.000" xml:space="preserve"> accent</text>
+<text x="530" y="205" font-family="monospace" font-size="16" textLength="50" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve"> uses</text>
+<text x="30" y="225" font-family="monospace" font-size="16" textLength="190" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve">the computed color.</text>
+<rect x="16" y="255" width="608" height="179" fill="rgb(255,255,255)" fill-opacity="1.000"/>
+<rect x="16" y="255" width="608" height="2" fill="rgb(181,197,216)" fill-opacity="1.000"/>
+<rect x="622" y="255" width="2" height="179" fill="rgb(181,197,216)" fill-opacity="1.000"/>
+<rect x="16" y="255" width="2" height="179" fill="rgb(181,197,216)" fill-opacity="1.000"/>
+<text x="30" y="289" font-family="monospace" font-size="20" textLength="204" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve">Image placeholder</text>
+<text x="30" y="318" font-family="monospace" font-size="16" textLength="510" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve">The local display list does not fetch pictures. The</text>
+<text x="30" y="338" font-family="monospace" font-size="16" textLength="580" lengthAdjust="spacingAndGlyphs" fill="rgb(35,51,77)" fill-opacity="1.000" xml:space="preserve">rectangle below represents the requested image dimensions.</text>
+<rect x="30" y="350" width="150" height="70" fill="rgb(225,229,235)" fill-opacity="1.000"/>
+<path d="M 30 350 L 180 420 M 180 350 L 30 420" stroke="#8795a7" fill="none"/>
+<text x="33" y="364" font-family="monospace" font-size="12" textLength="150" lengthAdjust="spacingAndGlyphs" fill="rgb(30,40,55)" fill-opacity="1.000" xml:space="preserve">Local image</text>
+</g></svg>

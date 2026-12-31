@@ -25,7 +25,7 @@ cargo run --release --locked -- --parse fixtures/parser-pilot.html --chunk 7 --t
 cargo run --release --locked -- --benchmark --iterations 9 --sections 2000
 ```
 
-This is a local parser vertical, not a complete standards-conforming browser engine. Script source is inert; no rendering, JavaScript, UI, navigation or network access has been added. Parser-only timings must not be represented as Strawberry Browser or complete-browser comparisons.
+This is a local parser vertical, not a complete standards-conforming browser engine. Script source is inert; this parser does not execute JavaScript, navigate or access the network. The CPU layout preview below is a separate stage, not a full renderer. Parser-only timings must not be represented as Strawberry Browser or complete-browser comparisons.
 
 ## Native CSS author cascade
 
@@ -34,6 +34,15 @@ The compact DOM now supports a bounded author CSS subset with indexed type/class
 ```sh
 cargo run --release --locked -- --style fixtures/css-pilot.html --css fixtures/css-pilot.css
 cargo run --release --locked -- --style-benchmark --iterations 9 --sections 2000 --irrelevant 1000
+```
+
+## Native layout and local paint preview
+
+The actual DOM and CSS cascade now feed bounded normal-flow layout (block margins/padding/borders, approximate text wrapping, inert image placeholders) into a compact display list with viewport clipping, scrolling and paint-geometry hit testing. The original fixture can be rendered as an SVG locally. No network, script runtime, real font shaping, image decoding, desktop window or GPU renderer is implied. See [layout design, limits and measurement](docs/layout.md).
+
+```sh
+cargo run --locked --example paint_page -- fixtures/layout-pilot.html 640 360 0 > preview.svg
+cargo run --locked --example paint_page -- fixtures/layout-pilot.html 640 360 220 > scrolled.svg
 ```
 
 ## Project guardrails
