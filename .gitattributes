@@ -2,3 +2,7 @@
 data/whatwg-entities.json -text
 scripts/generate_entities.py text eol=lf
 src/html/entities.rs text eol=lf
+# Deterministic generated release-notice bytes (review hash independent of checkout line endings).
+THIRD_PARTY_NOTICES.md text eol=lf
+scripts/generate_third_party_notices.py text eol=lf
+scripts/test_generate_third_party_notices.py text eol=lf
