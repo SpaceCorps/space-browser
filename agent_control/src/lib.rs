@@ -1,4 +1,5 @@
 //! Local approved-file document session. No network, script, browser credentials or public listener.
+mod webmcp;
 use serde_json::{Map, Value, json};
 use space_browser::{
     css,
@@ -8,9 +9,22 @@ use space_browser::{
 use std::{
     collections::BTreeMap,
     io::{self, Write},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use webmcp::Review;
 
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+fn mint_session() -> Result<u64, &'static str> {
+    let mut n = NEXT_SESSION.load(Ordering::Relaxed);
+    loop {
+        let next = n.checked_add(1).ok_or("session ID exhausted")?;
+        match NEXT_SESSION.compare_exchange_weak(n, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(n),
+            Err(actual) => n = actual,
+        }
+    }
+}
 pub const PAGE_CAP: usize = 2 * 1024 * 1024;
 const PAGE_COUNT: usize = 8;
 const TOTAL_CAP: usize = 8 * 1024 * 1024;
@@ -34,6 +48,8 @@ pub struct Session {
     paint: DisplayList,
     scroll: Scroll,
     scopes: Scopes,
+    webmcp_pages: BTreeMap<String, String>,
+    webmcp: Option<webmcp::Bridge>,
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -159,7 +175,7 @@ impl Session {
             .map_err(|_| "invalid clock")?
             .as_nanos();
         Ok(Self {
-            id: format!("{}-{nonce}", std::process::id()),
+            id: format!("{}-{nonce}-{}", std::process::id(), mint_session()?),
             pages,
             page: start.into(),
             generation: 1,
@@ -169,7 +185,49 @@ impl Session {
             paint,
             scroll: Scroll::default(),
             scopes,
+            webmcp_pages: BTreeMap::new(),
+            webmcp: None,
         })
+    }
+    /// Trusted host only. Enable the real fixture provider on one approved local page.
+    /// No client RPC can register providers or enable this capability.
+    pub fn enable_webmcp_fixture(&mut self, page: &str, note: String) -> Result<(), &'static str> {
+        if !self.pages.contains_key(page)
+            || self.webmcp_pages.contains_key(page)
+            || note.len() > 4096
+        {
+            return Err("unapproved or duplicate fixture");
+        }
+        if page == self.page {
+            self.webmcp = Some(webmcp::Bridge::new(page, note.clone())?);
+        }
+        self.webmcp_pages.insert(page.to_owned(), note);
+        Ok(())
+    }
+    /// Obtain the authoritative request for trusted UI presentation. Does not execute it.
+    pub fn review_webmcp(&mut self, context: &Value, request: u64) -> Result<Review, &'static str> {
+        if *context != self.context() {
+            return Err("stale or foreign context");
+        }
+        self.webmcp
+            .as_mut()
+            .ok_or("fixture not authorized")?
+            .review(context.clone(), request)
+    }
+    /// Only call from a trusted host after presenting the exact Review and receiving consent.
+    /// Not dispatched through any agent-facing tool. A stale UI review cannot authorize navigation.
+    pub fn decide_webmcp(
+        &mut self,
+        review: &Review,
+        approved: bool,
+    ) -> Result<Value, &'static str> {
+        if review.context != self.context() {
+            return Err("stale or foreign context");
+        }
+        self.webmcp
+            .as_mut()
+            .ok_or("fixture not authorized")?
+            .decide(review, approved)
     }
     fn context(&self) -> Value {
         json!({"session":self.id,"origin":format!("local:{}",self.page),"generation":self.generation,"view_revision":self.revision})
@@ -279,6 +337,29 @@ impl Session {
                 true,
             ));
         }
+        if !self.webmcp_pages.is_empty() {
+            tools.push(tool(
+                "webmcp.discover",
+                "Discover real registered native fixture tools with their declared schemas.",
+                vec![],
+                true,
+            ));
+            tools.push(tool(
+                "webmcp.prepare",
+                "Validate exact fixture input and request trusted host approval. Does not invoke.",
+                vec![
+                    ("name", json!({"type":"string","maxLength":96})),
+                    ("input", json!({"type":"object"})),
+                ],
+                true,
+            ));
+            tools.push(tool(
+                "webmcp.status",
+                "Read a pending or host-approved fixture result. No approval or execution RPC.",
+                vec![("request", num(1, u64::MAX))],
+                true,
+            ));
+        }
         tools
     }
     fn visible_item(&self, item: VisibleCommand<'_>) -> Value {
@@ -301,11 +382,47 @@ impl Session {
         if name == "browser.session" {
             keys(a, &[])?;
             return Ok(
-                json!({"context":self.context(),"approved_pages":self.pages.keys().collect::<Vec<_>>(),"scopes":{"inspect":true,"scroll":self.scopes.scroll,"viewport":self.scopes.viewport,"navigate":self.scopes.navigate},"limitations":["approved local fixtures only","no network, script, credential storage, click, input or pixel screenshot"]}),
+                json!({"context":self.context(),"approved_pages":self.pages.keys().collect::<Vec<_>>(),"scopes":{"inspect":true,"scroll":self.scopes.scroll,"viewport":self.scopes.viewport,"navigate":self.scopes.navigate,"webmcp_fixture":self.webmcp.is_some()},"limitations":["approved local fixtures only","no network, script, credential storage, click, input or pixel screenshot"]}),
             );
         }
         self.verify(a)?;
         match name {
+            "webmcp.discover" => {
+                keys(a, &["context"])?;
+                let mut output = self
+                    .webmcp
+                    .as_ref()
+                    .ok_or("fixture not authorized")?
+                    .discover()?;
+                output["context"] = self.context();
+                Ok(output)
+            }
+            "webmcp.prepare" => {
+                keys(a, &["context", "name", "input"])?;
+                let name = str_arg(a, "name")?;
+                let input = a.get("input").ok_or("missing fixture input")?;
+                if !input.is_object() {
+                    return Err("fixture input must be object");
+                }
+                let mut output = self
+                    .webmcp
+                    .as_mut()
+                    .ok_or("fixture not authorized")?
+                    .prepare(name, input.clone())?;
+                output["context"] = self.context();
+                Ok(output)
+            }
+            "webmcp.status" => {
+                keys(a, &["context", "request"])?;
+                let request = uint(a, "request", 1, u64::MAX)?;
+                let mut output = self
+                    .webmcp
+                    .as_mut()
+                    .ok_or("fixture not authorized")?
+                    .status(request)?;
+                output["context"] = self.context();
+                Ok(output)
+            }
             "browser.viewport" => {
                 keys(a, &["context"])?;
                 Ok(self.viewport())
@@ -406,6 +523,13 @@ impl Session {
                 let bytes = self.pages.get(page).ok_or("page not approved")?;
                 let (doc, style, paint) = build(bytes, self.paint.viewport())?;
                 let generation = self.generation.checked_add(1).ok_or("generation limit")?;
+                // Atomically invalidate old registry/requests before committing document generation.
+                let bridge = self
+                    .webmcp_pages
+                    .get(page)
+                    .map(|note| webmcp::Bridge::new(page, note.clone()))
+                    .transpose()?;
+                self.webmcp = bridge;
                 self.page = page.into();
                 self.doc = doc;
                 self.style = style;

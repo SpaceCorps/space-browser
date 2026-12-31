@@ -11,6 +11,9 @@ struct Pipe {
 }
 impl Pipe {
     fn new(writes: bool) -> Self {
+        Self::with_fixture(writes, false)
+    }
+    fn with_fixture(writes: bool, fixture_tools: bool) -> Self {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
         let mut command = Command::new(env!("CARGO_BIN_EXE_space-browser-agent-control"));
         command
@@ -21,6 +24,9 @@ impl Pipe {
             .args(["--start", "first", "--viewport", "160x90"]);
         if writes {
             command.args(["--allow-scroll", "--allow-viewport", "--allow-navigation"]);
+        }
+        if fixture_tools {
+            command.args(["--webmcp-fixture", "first"]);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -192,4 +198,41 @@ fn legacy_version_requires_initialize_and_never_accepts_arbitrary_eval() {
     assert!(!list.to_string().contains("eval"));
     let call=p.raw(br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser.eval","arguments":{"code":"1+1"}}}"#);
     assert_eq!(call["result"]["isError"], true);
+}
+
+#[test]
+fn standalone_stdio_discovers_and_prepares_but_cannot_approve_native_tools() {
+    let mut p = Pipe::with_fixture(true, true);
+    let c = p.info()["context"].clone();
+    let list = p.rpc("tools/list", json!({}));
+    assert!(list.to_string().contains("webmcp.prepare"));
+    assert!(!list.to_string().contains("webmcp.approve"));
+    let discovered = p.call("webmcp.discover", json!({"context":c}));
+    assert_eq!(
+        discovered["structuredContent"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let prep = p.call(
+        "webmcp.prepare",
+        json!({"context":c,"name":"replace_note","input":{"note":"proposed only"}}),
+    );
+    assert_eq!(prep["structuredContent"]["status"], "pending_host_approval");
+    let request = prep["structuredContent"]["request"].clone();
+    assert_eq!(
+        p.call("webmcp.approve", json!({"context":c,"request":request}))["isError"],
+        true
+    );
+    assert_eq!(
+        p.call("webmcp.status", json!({"context":c,"request":request}))["structuredContent"]["status"],
+        "pending_host_approval"
+    );
+    let nav = p.call("browser.navigate", json!({"context":c,"page":"second"}));
+    let nc = nav["structuredContent"]["context"].clone();
+    assert_eq!(
+        p.call("webmcp.discover", json!({"context":nc}))["isError"],
+        true
+    );
 }
