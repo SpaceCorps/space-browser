@@ -1,0 +1,137 @@
+# Alternative packaging verification for immutable release source and a separately reviewed Setup recipe.
+# Does not publish the existing draft. Neither job receives signing credentials.
+name: Seal signed Windows Setup draft
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag: { required: true, type: string }
+      expected_commit: { required: true, type: string }
+      recipe_commit: { required: true, type: string }
+      build_run_id: { required: true, type: string }
+      unsigned_archive_sha256: { required: true, type: string }
+      manifest_sha256: { required: true, type: string }
+      signed_uninstaller_sha256: { required: true, type: string }
+      publisher: { required: true, type: string }
+permissions:
+  contents: read
+concurrency:
+  group: space-browser-release-setup-${{ inputs.release_tag }}
+  cancel-in-progress: false
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions: { contents: read, actions: read, attestations: read }
+    env:
+      TAG: ${{ inputs.release_tag }}
+      EXPECTED: ${{ inputs.expected_commit }}
+      RECIPE: ${{ inputs.recipe_commit }}
+      BUILD_RUN: ${{ inputs.build_run_id }}
+      UNSIGNED_SHA: ${{ inputs.unsigned_archive_sha256 }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+      UNINSTALL_SHA: ${{ inputs.signed_uninstaller_sha256 }}
+      PUBLISHER: ${{ inputs.publisher }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Download exact candidate and offline evidence (API token scoped only here)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          if ($env:RECIPE -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_SHA -cne $env:RECIPE -or (git rev-parse HEAD).Trim() -cne $env:RECIPE -or $env:TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $env:EXPECTED -cnotmatch '^[0-9a-f]{40}$' -or (git rev-parse "$env:TAG^{commit}").Trim() -cne $env:EXPECTED) { throw 'Exact immutable recipe and release tag required.' }
+          $source=Join-Path $env:RUNNER_TEMP 'release-source'
+          git worktree add --detach $source $env:EXPECTED
+          if ($LASTEXITCODE -ne 0) { throw 'Exact release checkout refused.' }
+          . (Join-Path $source 'scripts/release/WindowsReleaseCommon.ps1')
+          Assert-ReleaseIdentity $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
+          if ($env:BUILD_RUN -cnotmatch '^[1-9][0-9]*$' -or $env:MANIFEST_SHA -cnotmatch '^[0-9a-f]{64}$' -or $env:UNINSTALL_SHA -cnotmatch '^[0-9a-f]{64}$') { throw 'Exact candidate digests required.' }
+          $runJson=gh run view $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --json headSha,workflowName,event,conclusion
+          if ($LASTEXITCODE -ne 0) { throw 'Official build run not accessible.' }
+          $run=$runJson | ConvertFrom-Json
+          if ($run.headSha -cne $env:EXPECTED -or $run.workflowName -cne 'Build desktop release candidate' -or $run.event -cne 'workflow_dispatch' -or $run.conclusion -cne 'success') { throw 'Official build run mismatch.' }
+          $draftJson=gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,assets
+          if ($LASTEXITCODE -ne 0) { throw 'Existing draft required.' }
+          $draft=$draftJson | ConvertFrom-Json
+          $windowsZip="space-browser-$env:TAG-windows-x64.zip"; $setup="space-browser-$env:TAG-windows-x64-setup.exe"
+          if (-not $draft.isDraft -or $draft.tagName -cne $env:TAG -or @($draft.assets).Count -ne 2 -or $windowsZip -cnotin @($draft.assets.name) -or $setup -cnotin @($draft.assets.name)) { throw 'Exactly two signed native assets required.' }
+          $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft';$evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
+          $null=New-Item -ItemType Directory -Path $buildDir,$assets,$evidence
+          gh run download $env:BUILD_RUN --repo $env:GITHUB_REPOSITORY --name space-browser-unsigned-windows-x64 --dir $buildDir
+          if ($LASTEXITCODE -ne 0) { throw 'Official unsigned archive missing.' }
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --pattern $windowsZip --pattern $setup --dir $assets
+          if ($LASTEXITCODE -ne 0) { throw 'Signed release candidate download failed.' }
+          $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
+          Assert-UnsignedAttestation $unsigned $env:TAG $env:EXPECTED $env:UNSIGNED_SHA
+          Push-Location $evidence
+          try {
+            gh attestation download $unsigned --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "sha256-$env:UNSIGNED_SHA.jsonl" -PathType Leaf)) { throw 'Exact public attestation bundle missing.' }
+            $roots=@(gh attestation trusted-root)
+            if ($LASTEXITCODE -ne 0 -or $roots.Count -eq 0) { throw 'Trusted roots unavailable.' }
+            [IO.File]::WriteAllText((Join-Path $evidence 'trusted-root.jsonl'),($roots -join "`n")+"`n",[Text.UTF8Encoding]::new($false))
+          } finally { Pop-Location }
+      - name: Offline reverify and perform actual disposable installation and launch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $source=Join-Path $env:RUNNER_TEMP 'release-source'
+          pwsh -NoLogo -NoProfile -File (Join-Path $source 'scripts/release/Test-CandidateEnvironment.ps1')
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate environment regression failed.' }
+          $buildDir=Join-Path $env:RUNNER_TEMP 'verified-build';$assets=Join-Path $env:RUNNER_TEMP 'verified-draft';$evidence=Join-Path $env:RUNNER_TEMP 'public-attestation-evidence'
+          $unsigned=Join-Path $buildDir "space-browser-$env:TAG-windows-x64-unsigned.zip"
+          ./scripts/release/Verify-SetupRelease.ps1 -ReleaseSourceDirectory $source -Tag $env:TAG -Commit $env:EXPECTED -UnsignedArchive $unsigned -UnsignedSha256 $env:UNSIGNED_SHA -Publisher $env:PUBLISHER -AssetDirectory $assets -ManifestSha256 $env:MANIFEST_SHA -WorkDirectory (Join-Path $env:RUNNER_TEMP 'setup-disposable-smoke') -AttestationBundle (Join-Path $evidence "sha256-$env:UNSIGNED_SHA.jsonl") -TrustedRoot (Join-Path $evidence 'trusted-root.jsonl') -SignedUninstallerSha256 $env:UNINSTALL_SHA
+  seal:
+    needs: verify-windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: { contents: write, id-token: write, attestations: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag }}
+      EXPECTED: ${{ inputs.expected_commit }}
+      RECIPE: ${{ inputs.recipe_commit }}
+      MANIFEST_SHA: ${{ inputs.manifest_sha256 }}
+      BUILD_RUN: ${{ inputs.build_run_id }}
+      UNSIGNED_SHA: ${{ inputs.unsigned_archive_sha256 }}
+      UNINSTALL_SHA: ${{ inputs.signed_uninstaller_sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - name: Re-download verified exact assets and bind source/recipe/compiler provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ && "$EXPECTED" =~ ^[0-9a-f]{40}$ && "$RECIPE" =~ ^[0-9a-f]{40}$ && "$MANIFEST_SHA" =~ ^[0-9a-f]{64}$ && "$UNSIGNED_SHA" =~ ^[0-9a-f]{64}$ && "$UNINSTALL_SHA" =~ ^[0-9a-f]{64}$ && "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]]
+          test "$GITHUB_SHA" = "$RECIPE"; test "$(git rev-parse HEAD)" = "$RECIPE"; test "$(git rev-parse "$TAG^{commit}")" = "$EXPECTED"
+          zip="space-browser-$TAG-windows-x64.zip"; setup="space-browser-$TAG-windows-x64-setup.exe"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets | jq -e --arg tag "$TAG" --arg zip "$zip" --arg setup "$setup" '.tagName==$tag and .isDraft and ([.assets[].name]|sort)==([$zip,$setup]|sort)' >/dev/null
+          mkdir draft-verified
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$zip" --pattern "$setup" --dir draft-verified
+          python3 scripts/release/setup_support.py manifest --tag "$TAG" --assets draft-verified --out SHA256SUMS --expected "$MANIFEST_SHA"
+          mv "draft-verified/$zip" "draft-verified/$setup" .
+          sha256sum --check SHA256SUMS
+          jq -n --arg release "$TAG" --arg source "$EXPECTED" --arg recipe "$RECIPE" --arg unsigned "$UNSIGNED_SHA" --arg manifest "$MANIFEST_SHA" --arg uninstaller "$UNINSTALL_SHA" --arg run "$BUILD_RUN" --arg compiler "ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8" '{release:$release,release_source_commit:$source,setup_recipe_commit:$recipe,original_build_run_id:$run,unsigned_archive_sha256:$unsigned,signed_uninstaller_sha256:$uninstaller,verified_manifest_sha256:$manifest,nsis_version:"3.13",nsis_archive_sha256:$compiler,verification:"Hosted disposable Windows installation, native launch and uninstallation; installer built and signed externally."}' > RELEASE-PROVENANCE.json
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with: { cosign-release: v3.1.7 }
+      - name: Attest the independently verified final native files
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with: { subject-checksums: SHA256SUMS }
+      - name: Sign and verify exact manifest and provenance; attach only evidence
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release-seal-setup.yml@$GITHUB_REF"
+          for file in SHA256SUMS RELEASE-PROVENANCE.json; do
+            cosign sign-blob --yes --bundle "$file.sigstore.json" "$file"
+            cosign verify-blob --bundle "$file.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
+          done
+          while read -r _ file; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --bundle "$BUNDLE" --cert-identity "$identity" --source-digest "$RECIPE"
+          done < SHA256SUMS
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release upload "$TAG" SHA256SUMS SHA256SUMS.sigstore.json RELEASE-PROVENANCE.json RELEASE-PROVENANCE.json.sigstore.json --repo "$GITHUB_REPOSITORY"

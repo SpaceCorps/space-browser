@@ -76,3 +76,41 @@ After successful verification, double-click MSIX to install from supported Windo
 Linux and macOS binaries are not release assets in this lane. macOS distribution requires a real tested GUI `.app` bundle, verified Developer ID Application signature with hardened runtime and secure timestamp, successful notarization and stapling where supported, verification on a clean compatible macOS device, and a separately reviewed release manifest. No macOS signing or notarization credentials are requested or copied. See [Apple notarization guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/). Linux requires native functional window/backend tests and reviewed packaging. Do not signal these lanes as supported just because Rust libraries can build on other OSes.
 
 Run `python -m unittest discover -s scripts/release -p 'test_*.py' -v` to exercise the exact release helpers using synthetic fixtures. These tests are not evidence of real code-signing or installation; the actual sealing workflow and user-approved interactive native smoke are required. No paid runners or credential grants are requested by this design.
+
+### Optional signed PE installer lane (NSIS, no MSIX substitution)
+
+If the MSIX signing tooling is unavailable, an installer alternative is a
+real per-user Setup.exe. NSIS 3.13 is pinned to the official publisher's
+portable ZIP digest `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`
+(see https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download).
+The compiler is unpacked in a fresh staging directory, not installed.
+NSIS license terms permit commercial use (https://nsis.sourceforge.io/License);
+the official distribution COPYING is bundled and verified. No paid compiler,
+bundled offers, elevation, web downloads, or unrelated registry changes.
+
+Use `Prepare-SetupRelease.ps1` with the separately approved clean recipe
+commit and immutable release tag/source checkout, exact official attested
+unsigned build, already signed canonical portable archive, expected public
+publisher, and pinned compiler ZIP. First export the unsigned uninstaller
+(`-Phase ExportUninstaller`); never run or publish the outer export. Use
+the separately approved existing trusted PE signing procedure on a copy
+of that exact uninstaller. Check public signature, publisher and timestamp.
+Then `-Phase AssembleSetup` imports the exact independently signed
+uninstaller after canonical PE continuity verification and assembles an
+unsigned Setup.exe from the signed browser payload. Sign the exact Setup
+through the same approved trusted PE signer; require exact native signature,
+public publisher and timestamp. Never publish an unsigned executable or
+rename an unsigned MSIX. Do not modify the source tag.
+
+The separate reviewed `release-seal-setup.yml` workflow takes the exact
+immutable browser source commit and exact packaging recipe commit. It verifies
+the original official build attestation, final draft asset hashes, both
+signed browser and Setup identities, installs on a clean disposable Windows
+runner, verifies exact files, registry registration and Start menu shortcut,
+launches the installed application, verifies the exact signed uninstaller,
+and removes the installation. It never uses the actual signing profile.
+A separate non-executing seal job signs the checksum and source/recipe
+provenance records and attests the independently verified final files.
+The installer was built and signed externally; this is a verification
+attestation, not a claim that the hosted runner compiled the installer.
+Publication still requires an independent final sealed-draft review.
