@@ -1,0 +1,13 @@
+[package]
+name = "space-browser-raster"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+resolver = "3"
+[dependencies]
+png = "0.18.1"
+zune-jpeg = { version = "0.5.19", default-features = false, features = ["std"] }
+zune-core = { version = "0.5.6", features = ["std"] }
+image-webp = "0.2.5"
