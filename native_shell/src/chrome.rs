@@ -296,7 +296,9 @@ impl BrowserShell {
             Some(ChromeTarget::Address) => CursorHint::Text,
             Some(t) if self.target_enabled(t) => CursorHint::Pointer,
             _ => {
-                if !self.is_remote()
+                if self.is_remote() && self.remote_link_at(x, y).is_some_and(|r| r.is_ok()) {
+                    CursorHint::Pointer
+                } else if !self.is_remote()
                     && let Some((vx, vy)) = self.geometry().content_point(x, y)
                     && layout::local_anchor_at(
                         self.document(),

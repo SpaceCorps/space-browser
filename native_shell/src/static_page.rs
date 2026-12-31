@@ -41,6 +41,7 @@ impl RemoteSnapshot {
             || !(100..=599).contains(&r.status)
             || r.final_url.as_str().len() > MAX_URL_BYTES
             || !r.final_url.as_str().is_ascii()
+            || r.final_url.fragment().is_some()
         {
             return Err(Error::InvalidOrigin);
         }
