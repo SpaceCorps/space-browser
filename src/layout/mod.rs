@@ -786,28 +786,23 @@ impl Engine<'_> {
             return Ok(());
         }
         let content = self.text_range(txt)?;
-        if let Some(last) = self.out.commands.last_mut() {
-            if last.node == id
-                && last.rect.y == r.y
-                && last.rect.right() == r.x
-                && last.rect.height == r.height
-            {
-                if let DrawKind::Text {
-                    content: old,
-                    color,
-                    font_px,
-                } = &mut last.kind
-                {
-                    if *color == s.color
-                        && *font_px == s.font
-                        && old.start + old.len == content.start
-                    {
-                        old.len += content.len;
-                        last.rect.width += r.width;
-                        return Ok(());
-                    }
-                }
-            }
+        if let Some(last) = self.out.commands.last_mut()
+            && last.node == id
+            && last.rect.y == r.y
+            && last.rect.right() == r.x
+            && last.rect.height == r.height
+            && let DrawKind::Text {
+                content: old,
+                color,
+                font_px,
+            } = &mut last.kind
+            && *color == s.color
+            && *font_px == s.font
+            && old.start + old.len == content.start
+        {
+            old.len += content.len;
+            last.rect.width += r.width;
+            return Ok(());
         }
         self.push(DrawCommand {
             node: id,
