@@ -311,6 +311,65 @@ fn actual_quota_atomicity_graph_and_queue_limits() {
     panic!("expected actual local storage quota");
 }
 
+#[test]
+fn actual_backpressure_no_partial_storage_mutation_and_sender_retirement() {
+    let mut reg = Registry::new();
+    let a = install(&mut reg, "alpha", false);
+    let mut r = Runtime::new().unwrap();
+    let sender = r
+        .attach(&reg, &a, context(1, ContextKind::ExtensionPage))
+        .unwrap();
+    let listener = r.attach(&reg, &a, context(2, ContextKind::Worker)).unwrap();
+    r.listen(&reg, listener, Listener::StorageChanged, true)
+        .unwrap();
+    for i in 0..64 {
+        let req = r
+            .submit(&reg, sender, op(json!({"op":"set","items":{"value":i}})))
+            .unwrap();
+        r.pump(&reg, 1 + i, 1).unwrap();
+        complete(&mut r, &reg, sender, req).unwrap();
+    }
+    let req = r
+        .submit(&reg, sender, op(json!({"op":"set","items":{"value":999}})))
+        .unwrap();
+    r.pump(&reg, 65, 1).unwrap();
+    assert_eq!(complete(&mut r, &reg, sender, req), Err(ApiError::Busy));
+    let req = r
+        .submit(&reg, sender, op(json!({"op":"get","keys":"value"})))
+        .unwrap();
+    r.pump(&reg, 66, 1).unwrap();
+    assert_eq!(complete(&mut r, &reg, sender, req), Ok(json!({"value":63})));
+    for _ in 0..64 {
+        assert!(matches!(
+            r.poll(&reg, listener).unwrap(),
+            Some(Event::StorageChanged { .. })
+        ));
+    }
+    r.listen(&reg, listener, Listener::Message, true).unwrap();
+    let req = r
+        .submit(
+            &reg,
+            sender,
+            Operation::SendMessage(json!("retired sender")),
+        )
+        .unwrap();
+    r.pump(&reg, 67, 1).unwrap();
+    r.detach(sender);
+    assert_eq!(r.poll(&reg, listener).unwrap(), None);
+    assert_eq!(r.respond(&reg, listener, req, json!(true)), Ok(false));
+    assert_eq!(r.poll(&reg, sender), Err(ApiError::StaleContext));
+    let oversized = "a".repeat(65 * 1024);
+    assert_eq!(Operation::from_wire(&oversized), Err(ApiError::Quota));
+    let mut deep = Value::Null;
+    for _ in 0..40 {
+        deep = json!([deep]);
+    }
+    assert_eq!(
+        r.submit(&reg, listener, Operation::SendMessage(deep)),
+        Err(ApiError::Quota)
+    );
+}
+
 // Actual QuickJS integration of checked-in trusted fixtures only. The existing
 // production JS realm deliberately rejects pending Promise jobs. We preserve
 // that policy: traditional callback APIs settle via explicit host event drain.

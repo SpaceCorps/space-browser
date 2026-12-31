@@ -398,7 +398,7 @@ pub struct Runtime {
 impl Runtime {
     pub fn new() -> Result<Self> {
         let instance = NEXT_HOST
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map_err(|_| ApiError::Quota)?;
         Ok(Self {
             instance,
