@@ -96,6 +96,7 @@ impl FixtureStore {
         } else {
             return Err(Error::Unauthorized);
         };
+        registry.claim_dispatch(id, e.provider, now)?;
         let out = registry.finish(id, e.provider, json!({"note":next}), now)?;
         if change {
             self.notes.insert(doc, next);
