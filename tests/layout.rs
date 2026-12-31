@@ -381,3 +381,88 @@ fn deterministic_retained_memory_and_compact_text_runs() {
     assert!(a.stats().retained_bytes < 32 * 1024);
     assert_eq!(a.stats().text_bytes, "One two three four five.".len() * 100);
 }
+
+#[test]
+fn horizontal_overflow_scrolls_and_clips_without_geometry_rebuild() {
+    let doc = parse("<div>x</div>");
+    let mut styles = Styles::default();
+    styles.no_body_margin(&doc);
+    styles.set(
+        &doc,
+        "div",
+        &[("width", "150px"), ("background-color", "#abc")],
+    );
+    let out = layout::layout(&doc, &styles, vp(80, 30), Limits::default()).unwrap();
+    assert_eq!(out.page_size(), vp(150, 30));
+    let visible: Vec<_> = out.visible(Scroll { x: u32::MAX, y: 0 }).collect();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(
+        visible[0].viewport_rect,
+        Rect {
+            x: -70,
+            y: 0,
+            width: 150,
+            height: 20
+        }
+    );
+    assert_eq!(
+        visible[0].clip,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 20
+        }
+    );
+}
+#[test]
+fn visibility_hidden_keeps_flow_and_zero_font_does_not_draw() {
+    let doc = parse("<div>hidden</div><p>visible</p><span>zero</span>");
+    let mut styles = Styles::default();
+    styles.no_body_margin(&doc);
+    styles.set(&doc, "div", &[("visibility", "hidden")]);
+    styles.set(&doc, "span", &[("font-size", "0px")]);
+    let out = layout::layout(&doc, &styles, vp(180, 100), Limits::default()).unwrap();
+    assert_eq!(
+        text_runs(&out),
+        vec![(
+            "visible",
+            Rect {
+                x: 0,
+                y: 20,
+                width: 70,
+                height: 20
+            }
+        )]
+    );
+}
+#[test]
+fn short_malformed_byte_fixtures_are_deterministic_or_refused() {
+    let mut random = 1234567u32;
+    for _ in 0..96 {
+        let mut bytes = Vec::new();
+        for _ in 0..128 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            bytes.push((random >> 24) as u8);
+        }
+        if let Ok(doc) = html::parse(&bytes, html::Limits::default(), ScanMode::Scalar) {
+            let limits = Limits {
+                max_extent: 3000,
+                max_draw_items: 512,
+                max_text_bytes: 2048,
+                ..Limits::default()
+            };
+            let a = layout::layout(&doc, &Unstyled, vp(100, 50), limits);
+            let b = layout::layout(&doc, &Unstyled, vp(100, 50), limits);
+            match (a, b) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a.commands(), b.commands());
+                    assert_eq!(a.page_size(), b.page_size());
+                    assert_eq!(a.stats(), b.stats());
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b),
+                _ => panic!("non-deterministic result"),
+            }
+        }
+    }
+}
