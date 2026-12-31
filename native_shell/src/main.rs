@@ -1,7 +1,7 @@
 //! Native winit + softbuffer window for the local-only developer preview.
 use softbuffer::{Context, Surface};
 use space_browser_native_shell::{
-    Dpi, Error as ShellError, PageId, Shell, SurfaceSize,
+    BrowserShell, CursorHint, Dpi, Error as ShellError, PageId, SurfaceSize,
     paint::{Canvas, Painter},
 };
 use std::{
@@ -16,7 +16,7 @@ use winit::{
     event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, ModifiersState, NamedKey},
-    window::{Window, WindowId},
+    window::{CursorIcon, Window, WindowId},
 };
 const INITIAL: SurfaceSize = SurfaceSize {
     width: 1180,
@@ -33,8 +33,13 @@ fn version_for(commit: Option<&str>) -> String {
 fn version() -> String {
     version_for(option_env!("SPACE_BROWSER_BUILD_COMMIT"))
 }
-fn headless(path: &Path) -> Result<(), String> {
-    let shell = Shell::new(INITIAL, Dpi::from_scale(1.)).map_err(|e| e.to_string())?;
+fn headless(path: &Path, tabs: bool) -> Result<(), String> {
+    let mut shell = BrowserShell::new(INITIAL, Dpi::from_scale(1.)).map_err(|e| e.to_string())?;
+    if tabs {
+        shell.open_tab(PageId::Layout).map_err(|e| e.to_string())?;
+        shell.open_tab(PageId::Guide).map_err(|e| e.to_string())?;
+        shell.select_tab(0).map_err(|e| e.to_string())?;
+    }
     let painter = Painter::system().map_err(|e| e.to_string())?;
     let mut canvas = Canvas::new(INITIAL).map_err(|e| e.to_string())?;
     let stats = painter
@@ -55,7 +60,7 @@ struct NativeWindow {
     window: Rc<Window>,
     _context: Context<Rc<Window>>,
     surface: Surface<Rc<Window>, Rc<Window>>,
-    shell: Shell,
+    shell: BrowserShell,
     canvas: Canvas,
     painter: Painter,
     cursor: (i32, i32),
@@ -78,8 +83,8 @@ impl NativeWindow {
             height: inner.height,
         };
         let dpi = Dpi::from_scale(window.scale_factor());
-        let shell =
-            Shell::new(size, dpi).map_err(|e| format!("initial viewport: {e} ({size:?})"))?;
+        let shell = BrowserShell::new(size, dpi)
+            .map_err(|e| format!("initial viewport: {e} ({size:?})"))?;
         let canvas = Canvas::new(size).map_err(|e| e.to_string())?;
         let painter = Painter::system().map_err(|e| e.to_string())?;
         let context =
@@ -173,8 +178,34 @@ impl NativeWindow {
     }
     fn key(&mut self, key: &Key, text: Option<&str>) {
         let shortcut = self.modifiers.control_key() || self.modifiers.super_key();
+        if shortcut {
+            let action = match key {
+                Key::Character(s) if s.eq_ignore_ascii_case("t") => {
+                    Some(self.shell.new_tab().map(|_| ()))
+                }
+                Key::Character(s) if s.eq_ignore_ascii_case("w") => {
+                    Some(self.shell.close_active().map(|_| ()))
+                }
+                Key::Named(NamedKey::Tab) => {
+                    Some(self.shell.cycle_tab(self.modifiers.shift_key()).map(|_| ()))
+                }
+                Key::Named(NamedKey::PageUp) => Some(self.shell.cycle_tab(true).map(|_| ())),
+                Key::Named(NamedKey::PageDown) => Some(self.shell.cycle_tab(false).map(|_| ())),
+                Key::Character(s) if s == "+" || s == "=" => Some(self.shell.zoom_step(true)),
+                Key::Character(s) if s == "-" => Some(self.shell.zoom_step(false)),
+                Key::Character(s) if s == "0" => Some(self.shell.set_zoom(100)),
+                _ => None,
+            };
+            if let Some(result) = action {
+                if let Err(e) = result {
+                    self.status_error(e)
+                }
+                return;
+            }
+        }
+
         if shortcut && matches!(key,Key::Character(s) if s.eq_ignore_ascii_case("l")) {
-            self.shell.address.focus(true);
+            self.shell.focus_address();
             return;
         }
         if shortcut && matches!(key,Key::Character(s) if s.eq_ignore_ascii_case("r")) {
@@ -199,6 +230,30 @@ impl NativeWindow {
                 }
                 _ => {}
             }
+        }
+        if !shortcut && !self.modifiers.alt_key() && matches!(key, Key::Named(NamedKey::Tab)) {
+            self.shell.focus_next(self.modifiers.shift_key());
+            return;
+        }
+        if !self.shell.address.focused
+            && matches!(key, Key::Named(NamedKey::Enter) | Key::Character(_))
+        {
+            let activate = matches!(key, Key::Named(NamedKey::Enter))
+                || matches!(key,Key::Character(x)if x==" ");
+            if activate {
+                match self.shell.activate_focus() {
+                    Ok(true) => return,
+                    Err(e) => {
+                        self.status_error(e);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !self.shell.address.focused && matches!(key, Key::Named(NamedKey::Escape)) {
+            self.shell.clear_keyboard_focus();
+            return;
         }
         if self.shell.address.focused {
             match key {
@@ -301,7 +356,23 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                n.cursor = (position.x.floor() as i32, position.y.floor() as i32)
+                n.cursor = (position.x.floor() as i32, position.y.floor() as i32);
+                let (changed, hint) = n.shell.pointer_move(n.cursor.0, n.cursor.1);
+                n.window.set_cursor(match hint {
+                    CursorHint::Default => CursorIcon::Default,
+                    CursorHint::Pointer => CursorIcon::Pointer,
+                    CursorHint::Text => CursorIcon::Text,
+                });
+                if changed {
+                    n.window.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                let (changed, _) = n.shell.pointer_move(-1, -1);
+                n.window.set_cursor(CursorIcon::Default);
+                if changed {
+                    n.window.request_redraw();
+                }
             }
             WindowEvent::ModifiersChanged(mods) => n.modifiers = mods.state(),
             WindowEvent::MouseInput {
@@ -315,16 +386,28 @@ impl ApplicationHandler for App {
                 n.window.request_redraw()
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => {
-                        ((-x * 48.).round() as i32, (-y * 48.).round() as i32)
+                if n.modifiers.control_key() || n.modifiers.super_key() {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                        MouseScrollDelta::PixelDelta(p) => p.y,
+                    };
+                    if dy != 0.
+                        && let Err(e) = n.shell.zoom_step(dy > 0.)
+                    {
+                        n.status_error(e)
                     }
-                    MouseScrollDelta::PixelDelta(p) => (
-                        n.shell.geometry().dpi.css(-p.x.round() as i32),
-                        n.shell.geometry().dpi.css(-p.y.round() as i32),
-                    ),
-                };
-                n.shell.scroll_by(dx, dy);
+                } else {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => {
+                            ((-x * 48.).round() as i32, (-y * 48.).round() as i32)
+                        }
+                        MouseScrollDelta::PixelDelta(p) => (
+                            n.shell.geometry().content_dpi.css(-p.x.round() as i32),
+                            n.shell.geometry().content_dpi.css(-p.y.round() as i32),
+                        ),
+                    };
+                    n.shell.scroll_by(dx, dy);
+                }
                 n.window.request_redraw()
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -353,7 +436,7 @@ impl ApplicationHandler for App {
                     self.frames += 1;
                     let geom = n.shell.geometry();
                     println!(
-                        "native-present frame={} page={} scroll={} visible_commands={} framebuffer={digest:016x} width={} height={} css_width={} css_height={} scale={:.3}",
+                        "native-present frame={} page={} scroll={} visible_commands={} framebuffer={digest:016x} width={} height={} css_width={} css_height={} scale={:.3} tabs={} active_tab={} zoom={}",
                         self.frames,
                         n.shell.page_id().address(),
                         n.shell.scroll().y,
@@ -362,30 +445,54 @@ impl ApplicationHandler for App {
                         geom.size.height,
                         geom.viewport.width,
                         geom.viewport.height,
-                        geom.dpi.scale()
+                        geom.dpi.scale(),
+                        n.shell.tab_count(),
+                        n.shell.active_index(),
+                        geom.zoom_percent
                     );
-                    let next = match self.frames {
-                        1 => n.shell.navigate(PageId::Guide).map(|_| {
+                    let next: Result<(), ShellError> = match self.frames {
+                        1 => (|| {
+                            n.shell.open_tab(PageId::Guide)?;
+                            n.shell.set_zoom(125)?;
                             n.shell.scroll_by(0, 320);
                             self.smoke_scroll = n.shell.scroll().y;
-                        }),
-                        2 => n.shell.back().map(|_| ()),
-                        3 => n.shell.forward().map(|_| ()),
+                            Ok(())
+                        })(),
+                        2 => (|| {
+                            n.shell.back()?;
+                            n.shell.forward()?;
+                            if n.shell.scroll().y != self.smoke_scroll {
+                                return Err(ShellError::Layout);
+                            }
+                            n.shell.select_tab(0)?;
+                            Ok(())
+                        })(),
+                        3 => n.shell.select_tab(1).map(|_| ()),
                         _ => {
                             if n.shell.page_id() != PageId::Guide
                                 || self.smoke_scroll == 0
                                 || n.shell.scroll().y != self.smoke_scroll
+                                || n.shell.tab_count() != 2
+                                || n.shell.active_index() != 1
+                                || n.shell.geometry().zoom_percent != 125
                                 || commands == 0
+                            {
+                                self.fail(event_loop,"native history/tabs/zoom/scroll smoke did not restore actual state".into());
+                                return;
+                            }
+                            if n.shell.close_active().is_err()
+                                || n.shell.tab_count() != 1
+                                || n.shell.page_id() != PageId::Home
+                                || n.shell.geometry().zoom_percent != 100
                             {
                                 self.fail(
                                     event_loop,
-                                    "native history/scroll smoke did not restore actual state"
-                                        .into(),
+                                    "native tab close/independent zoom failed".into(),
                                 );
                                 return;
                             }
                             println!(
-                                "native-smoke passed: 4 real window presents, local navigation and scroll restoration"
+                                "native-smoke passed: 4 real window presents, local navigation and scroll restoration; actual tab and zoom isolation"
                             );
                             event_loop.exit();
                             return;
@@ -447,10 +554,11 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         [x] if x == "--smoke" => run_native(true),
-        [x, path] if x == "--render-ppm" => headless(Path::new(path)),
+        [x, path] if x == "--render-ppm" => headless(Path::new(path), false),
+        [x, path] if x == "--render-tabs-ppm" => headless(Path::new(path), true),
         [x] if x == "--help" => {
             println!(
-                "Space Browser developer preview (approved bundled local documents only)\n  space-browser [--version | --smoke | --render-ppm PATH]\n  Ctrl+L address, Alt+Left/Right history, mouse wheel and PageUp/PageDown scroll.\n  Addresses: local:home, local:layout, local:guide. No external browsing or logins."
+                "Space Browser developer preview (approved bundled local documents only)\n  space-browser [--version | --smoke | --render-ppm PATH | --render-tabs-ppm PATH]\n  Ctrl+L address, Ctrl+T new tab, Ctrl+W close, Ctrl+Tab switch, Ctrl+plus/minus/0 zoom, Alt+Left/Right history, wheel/page scroll.\n  Addresses: local:home, local:layout, local:guide. No external browsing or logins."
             );
             Ok(())
         }

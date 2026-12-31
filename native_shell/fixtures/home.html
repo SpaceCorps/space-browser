@@ -1,20 +1,21 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Space Browser | Local start</title>
+<html lang="en"><head><meta charset="utf-8"><title>Space Browser | New tab</title>
 <style>
-body { margin: 0px; background-color: #edf2f7; color: #233750; font-size: 16px; }
-main { max-width: 860px; margin-left: auto; margin-right: auto; padding: 28px; }
-header { background-color: #142a46; color: #ffffff; padding: 26px; margin-bottom: 18px; }
-h1 { font-size: 32px; line-height: 36px; margin-bottom: 10px; }
-h2 { font-size: 23px; line-height: 28px; margin-bottom: 10px; }
-p { line-height: 24px; margin-bottom: 10px; }
-.card { background-color: white; border: 1px solid #c5d3e2; padding: 22px; margin-bottom: 14px; }
-.kicker { color: #3bd2c8; font-size: 15px; }
-a { color: #006c89; }
+body { margin: 0px; background-color: #f4f7fb; color: #233750; font-size: 16px; }
+main { max-width: 720px; margin-left: auto; margin-right: auto; padding: 38px; }
+header { padding: 18px; margin-bottom: 20px; }
+h1 { font-size: 36px; line-height: 42px; margin-bottom: 10px; color: #172333; }
+h2 { font-size: 20px; line-height: 25px; margin-bottom: 8px; }
+p { line-height: 23px; margin-bottom: 8px; }
+.card { background-color: white; border: 1px solid #d5deea; padding: 18px; margin-bottom: 12px; }
+.kicker { color: #147d80; font-size: 14px; }
+.muted { color: #58677c; font-size: 14px; }
+a { color: #145d91; }
 </style></head>
 <body><main>
-<header><p class="kicker">SPACE BROWSER / NATIVE PREVIEW</p><h1>A browser built from the ground up.</h1><p>Rust-native window, real document parsing, CSS cascade, normal-flow layout and CPU painting.</p></header>
-<article class="card"><h2>Explore the layout laboratory</h2><p>Try the Layout button in the browser bar, or enter local:layout in the address field. Resize the window and scroll the document to see the actual computed display geometry.</p><p><a href="local:layout">local:layout</a></p></article>
-<article class="card"><h2>Read the local guide</h2><p>The Guide page is deliberately long so you can test viewport clipping, navigation history and restoration of scroll positions.</p><p><a href="local:guide">local:guide</a></p></article>
-<article class="card"><h2>Trusted local preview</h2><p>Only embedded, approved pages are available in this build. External addresses, file paths, scripts and image fetching are not executed. This is a real native rendering foundation, not a fully compatible web browser yet.</p></article>
+<header><p class="kicker">NATIVE DEVELOPER PREVIEW</p><h1>Space Browser</h1><p>Rust-native rendering, built from the ground up.</p><p class="muted">Explore the approved local pages below, or type their local: address in the browser bar.</p></header>
+<article class="card"><h2><a href="local:layout">Layout laboratory</a></h2><p>Try actual block layout, inline styling, resizing and viewport clipping.</p><p class="muted">local:layout</p></article>
+<article class="card"><h2><a href="local:guide">Preview guide</a></h2><p>Test real browser tabs, history and independent page scroll and zoom.</p><p class="muted">local:guide</p></article>
+<article class="card"><h2>Local preview only</h2><p>No external website browsing, personal logins, remote scripts or resource loading in this build.</p><p class="muted">Ctrl+T new tab · Ctrl+L address · Ctrl+W close tab · Ctrl+plus/minus zoom</p></article>
 </main></body></html>
 

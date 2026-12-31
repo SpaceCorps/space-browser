@@ -1,13 +1,17 @@
 //! Native shell model backed by the actual Space Browser document/layout.
 //! Initial preview is a strictly allowlisted, embedded local-only browser.
+pub mod chrome;
 pub mod paint;
+pub use chrome::{BrowserShell, ChromeTarget, CursorHint, MAX_TABS};
 use space_browser::{
     css,
     html::{self, Document, NodeId, NodeKind, ScanMode},
     layout::{self, DisplayList, DrawKind, Rect, Scroll, Viewport},
 };
-pub const CHROME_HEIGHT: u32 = 60;
-pub const STATUS_HEIGHT: u32 = 25;
+pub const TAB_STRIP_HEIGHT: u32 = 24;
+pub const CHROME_HEIGHT: u32 = 56;
+pub const STATUS_HEIGHT: u32 = 18;
+pub const ZOOM_STEPS: [u16; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
 pub const MAX_SURFACE_PIXELS: u64 = 8_388_608;
 pub const MAX_DIMENSION: u32 = 4096;
 const MAX_HISTORY: usize = 32;
@@ -83,6 +87,10 @@ impl Dpi {
     pub fn scale(self) -> f32 {
         self.0 as f32 / 1024.
     }
+    /// Chrome uses device DPI; only page content multiplies by browser zoom.
+    pub fn with_zoom(self, percent: u16) -> Self {
+        Self(((self.0 * u32::from(percent) + 50) / 100).clamp(512, 5120))
+    }
     pub fn px(self, n: i32) -> i32 {
         (i64::from(n) * i64::from(self.0)).div_euclid(1024) as i32
     }
@@ -113,25 +121,33 @@ impl Dpi {
 pub struct Geometry {
     pub size: SurfaceSize,
     pub dpi: Dpi,
+    pub content_dpi: Dpi,
+    pub zoom_percent: u16,
     pub content_top: i32,
     pub content_bottom: i32,
     pub viewport: Viewport,
 }
 impl Geometry {
     pub fn new(size: SurfaceSize, dpi: Dpi) -> Result<Self, Error> {
-        if !size.valid() {
+        Self::with_zoom(size, dpi, 100)
+    }
+    pub fn with_zoom(size: SurfaceSize, dpi: Dpi, zoom_percent: u16) -> Result<Self, Error> {
+        if !size.valid() || !ZOOM_STEPS.contains(&zoom_percent) {
             return Err(Error::SurfaceLimit);
         }
         let content_top = dpi.px(CHROME_HEIGHT as i32);
         let content_bottom = size.height as i32 - dpi.px(STATUS_HEIGHT as i32);
-        let width = dpi.css(size.width as i32);
-        let height = dpi.css(content_bottom - content_top);
-        if width < 320 || height < 100 {
+        let content_dpi = dpi.with_zoom(zoom_percent);
+        let width = content_dpi.css(size.width as i32);
+        let height = content_dpi.css(content_bottom - content_top);
+        if dpi.css(size.width as i32) < 320 || width < 80 || height < 64 {
             return Err(Error::SurfaceLimit);
         }
         Ok(Self {
             size,
             dpi,
+            content_dpi,
+            zoom_percent,
             content_top,
             content_bottom,
             viewport: Viewport {
@@ -139,6 +155,9 @@ impl Geometry {
                 height: height as u32,
             },
         })
+    }
+    pub fn chrome_width(self) -> i32 {
+        self.dpi.css(self.size.width as i32)
     }
     pub fn content_rect(self) -> Rect {
         Rect {
@@ -153,50 +172,16 @@ impl Geometry {
         {
             return None;
         }
-        let x = self.dpi.hit_css(x);
-        let y = self.dpi.hit_css(y - self.content_top);
+        let x = self.content_dpi.hit_css(x);
+        let y = self.content_dpi.hit_css(y - self.content_top);
         (x >= 0 && y >= 0 && x < self.viewport.width as i32 && y < self.viewport.height as i32)
             .then_some((x, y))
     }
     pub fn content_pixels(self, r: Rect) -> Rect {
-        let mut p = self.dpi.rect(r);
-        p.y += self.content_top;
-        p
+        let mut r = self.content_dpi.rect(r);
+        r.y += self.content_top;
+        r
     }
-    pub fn chrome(self) -> Chrome {
-        // At narrow widths keep core controls and hide secondary direct-page buttons.
-        let w = self.viewport.width as i32;
-        let compact = w < 650;
-        let r = |x: i32, width: u32| {
-            self.dpi.rect(Rect {
-                x,
-                y: 12,
-                width,
-                height: 36,
-            })
-        };
-        let x = if compact { 140 } else { 258 };
-        let badge = if w >= 850 { 112 } else { 0 };
-        Chrome {
-            back: r(8, 36),
-            forward: r(48, 36),
-            home: r(88, 48),
-            layout: (!compact).then(|| r(140, 56)),
-            guide: (!compact).then(|| r(200, 54)),
-            address: r(x, (w - x - 10 - badge).max(100) as u32),
-            badge: (badge > 0).then(|| r(w - badge, badge as u32 - 10)),
-        }
-    }
-}
-#[derive(Clone, Copy, Debug)]
-pub struct Chrome {
-    pub back: Rect,
-    pub forward: Rect,
-    pub home: Rect,
-    pub layout: Option<Rect>,
-    pub guide: Option<Rect>,
-    pub address: Rect,
-    pub badge: Option<Rect>,
 }
 pub fn contains(r: Rect, x: i32, y: i32) -> bool {
     x >= r.x && y >= r.y && x < r.x + r.width as i32 && y < r.y + r.height as i32
@@ -397,7 +382,9 @@ impl Shell {
         self.history.len()
     }
     pub fn resize(&mut self, size: SurfaceSize, dpi: Dpi) -> Result<(), Error> {
-        let geometry = Geometry::new(size, dpi)?;
+        self.commit_geometry(Geometry::with_zoom(size, dpi, self.geometry.zoom_percent)?)
+    }
+    fn commit_geometry(&mut self, geometry: Geometry) -> Result<(), Error> {
         if geometry.viewport != self.geometry.viewport {
             let display = layout::layout(
                 &self.page.document,
@@ -413,6 +400,27 @@ impl Shell {
         }
         self.geometry = geometry;
         Ok(())
+    }
+    pub fn set_zoom(&mut self, percent: u16) -> Result<(), Error> {
+        self.commit_geometry(Geometry::with_zoom(
+            self.geometry.size,
+            self.geometry.dpi,
+            percent,
+        )?)?;
+        self.status = format!("Page zoom {percent}%");
+        Ok(())
+    }
+    pub fn zoom_step(&mut self, up: bool) -> Result<(), Error> {
+        let i = ZOOM_STEPS
+            .iter()
+            .position(|&z| z == self.geometry.zoom_percent)
+            .unwrap_or(2);
+        let next = if up {
+            (i + 1).min(ZOOM_STEPS.len() - 1)
+        } else {
+            i.saturating_sub(1)
+        };
+        self.set_zoom(ZOOM_STEPS[next])
     }
     pub fn navigate(&mut self, id: PageId) -> Result<(), Error> {
         let page = Page::load(id, self.geometry.viewport)?;
@@ -505,29 +513,8 @@ impl Shell {
             kind: v.command.kind,
         })
     }
+    /// Content action only; BrowserShell handles native tab/toolbar controls.
     pub fn click(&mut self, x: i32, y: i32) -> Result<(), Error> {
-        let c = self.geometry.chrome();
-        if contains(c.back, x, y) {
-            self.back()?;
-            return Ok(());
-        }
-        if contains(c.forward, x, y) {
-            self.forward()?;
-            return Ok(());
-        }
-        if contains(c.home, x, y) {
-            return self.navigate(PageId::Home);
-        }
-        if c.layout.is_some_and(|r| contains(r, x, y)) {
-            return self.navigate(PageId::Layout);
-        }
-        if c.guide.is_some_and(|r| contains(r, x, y)) {
-            return self.navigate(PageId::Guide);
-        }
-        if contains(c.address, x, y) {
-            self.address.focus(true);
-            return Ok(());
-        }
         self.address.focused = false;
         self.address.selected_all = false;
         // The actual *current* document and display list are committed
@@ -717,12 +704,9 @@ mod tests {
     }
     #[test]
     fn native_chrome_clicks_use_actual_history_navigation() {
-        let mut s = shell();
-        let c = s.geometry().chrome();
-        let r = c.guide.unwrap();
-        s.click(r.x + 1, r.y + 1).unwrap();
-        assert_eq!(s.page_id(), PageId::Guide);
-        let c = s.geometry().chrome();
+        let mut s = BrowserShell::new(DIM, Dpi::from_scale(1.)).unwrap();
+        s.navigate(PageId::Guide).unwrap();
+        let c = s.chrome();
         s.click(c.back.x + 2, c.back.y + 2).unwrap();
         assert_eq!(s.page_id(), PageId::Home);
         s.click(c.forward.x + 2, c.forward.y + 2).unwrap();
@@ -732,7 +716,7 @@ mod tests {
     }
     #[test]
     fn real_cpu_pixels_and_hidden_nodes_and_scroll_change_surface() {
-        let mut s = shell();
+        let mut s = BrowserShell::new(DIM, Dpi::from_scale(1.)).unwrap();
         let painter =
             Painter::system().expect("installed system font available for native raster preview");
         let mut canvas = Canvas::new(DIM).unwrap();
@@ -743,8 +727,8 @@ mod tests {
             DIM.width as usize * DIM.height as usize
         );
         assert!(
-            canvas.pixels().contains(&0x142a46),
-            "actual home CSS header fill"
+            canvas.pixels().contains(&0xf4f7fb),
+            "actual home CSS body fill"
         );
         let first = canvas.digest();
         s.navigate(PageId::Layout).unwrap();
