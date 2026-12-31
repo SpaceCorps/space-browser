@@ -11,7 +11,7 @@ Store compatibility claim.
   clear, real change events. Storage permission is verified by the registry
   at every relevant boundary. 10 MiB JSON-value-plus-key quota per installation,
   32 MiB aggregate plus conservative 64 MiB retained storage charge; request,
-  payload, context, queue, event, graph-depth and per-turn budgets also apply.
+  payload (64 KiB request / 128 KiB framed event), context, queue, event, graph-depth and per-turn budgets also apply.
   Oversized results or fanout fail explicitly, without partial storage mutation.
 - Host-only snapshot bytes and validated atomic restore with exact registry
   installation epoch. Retains data across runtime replacement and permission

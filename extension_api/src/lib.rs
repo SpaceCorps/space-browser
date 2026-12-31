@@ -15,8 +15,9 @@ const MAX_REQUESTS: usize = 128;
 const MAX_CONTEXT_REQUESTS: usize = 16;
 const MAX_CONTEXT_EVENTS: usize = 64;
 const MAX_PENDING_MESSAGES: usize = 128;
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
-const MAX_EVENT_BYTES: usize = 256 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+// Includes event framing; matches the existing trusted fixture default source limit.
+pub const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_BUFFERED: usize = 4 * 1024 * 1024;
 const MAX_JSON_NODES: usize = 65_536;
 const MAX_JSON_DEPTH: usize = 32;
