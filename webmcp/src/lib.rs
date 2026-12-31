@@ -5,7 +5,10 @@ use schema::{Schema, SchemaError, bounded_value};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 use url::{Host, Url};
@@ -253,6 +256,7 @@ pub enum Error {
     Expired,
     Denied,
     UnknownExecution,
+    AlreadyDispatched,
     ClockRegression,
     Schema(SchemaError),
 }
@@ -262,11 +266,30 @@ impl From<SchemaError> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+/// Trusted provider liveness capability. A dropped/retired host realm
+/// cannot remain invocable, even if its registry is temporarily borrowed.
+/// Host still calls close/unregister to reclaim records and cancellation IDs.
+#[derive(Clone, Debug)]
+pub struct ProviderLifetime(Arc<AtomicBool>);
+impl Default for ProviderLifetime {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+impl ProviderLifetime {
+    pub fn retire(&self) {
+        self.0.store(false, Ordering::Release)
+    }
+    pub fn alive(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 #[derive(Clone, Debug)]
 struct Registered {
     handle: ToolHandle,
     spec: ToolSpec,
     provider: ProviderId,
+    lifetime: Option<ProviderLifetime>,
 }
 #[derive(Debug)]
 struct Document {
@@ -286,6 +309,7 @@ struct Approved {
 struct Pending {
     execution: Execution,
     output: Option<Schema>,
+    dispatched: bool,
 }
 #[derive(Debug)]
 pub struct Navigation {
@@ -504,6 +528,29 @@ impl Registry {
         spec: ToolSpec,
         provider: ProviderId,
     ) -> Result<ToolHandle> {
+        self.register_inner(owner, spec, provider, None)
+    }
+    /// Real provider adapters register with a trusted host lifetime, not a
+    /// boolean supplied by a page or agent.
+    pub fn register_guarded(
+        &mut self,
+        owner: DocumentHandle,
+        spec: ToolSpec,
+        provider: ProviderId,
+        lifetime: ProviderLifetime,
+    ) -> Result<ToolHandle> {
+        if !lifetime.alive() {
+            return Err(Error::StaleTool);
+        }
+        self.register_inner(owner, spec, provider, Some(lifetime))
+    }
+    fn register_inner(
+        &mut self,
+        owner: DocumentHandle,
+        spec: ToolSpec,
+        provider: ProviderId,
+        lifetime: Option<ProviderLifetime>,
+    ) -> Result<ToolHandle> {
         let d = self.document(owner)?;
         if !valid_id(&spec.name)
             || spec.description.trim().is_empty()
@@ -552,6 +599,7 @@ impl Registry {
                 handle,
                 spec,
                 provider,
+                lifetime,
             },
         );
         Ok(handle)
@@ -583,7 +631,7 @@ impl Registry {
     }
     fn exposed(&self, caller: &Caller, r: &Registered) -> Result<()> {
         let owner = self.document(r.handle.document)?;
-        if !owner.composition_allowed {
+        if !owner.composition_allowed || r.lifetime.as_ref().is_some_and(|l| !l.alive()) {
             return Err(Error::NotExposed);
         }
         match caller {
@@ -749,9 +797,43 @@ impl Registry {
             Pending {
                 execution: exec.clone(),
                 output,
+                dispatched: false,
             },
         );
         Ok(exec)
+    }
+    /// Claim dispatch immediately before invoking a real provider. A stale
+    /// clone returned by begin(), a duplicate worker, or a cancelled request
+    /// cannot execute the callback. This is a trusted host-only entry point.
+    pub fn claim_dispatch(
+        &mut self,
+        id: ExecutionId,
+        provider: ProviderId,
+        now: u64,
+    ) -> Result<Execution> {
+        self.clock(now)?;
+        let p = self.pending.get(&id).ok_or(Error::UnknownExecution)?;
+        if p.execution.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if p.dispatched {
+            return Err(Error::AlreadyDispatched);
+        }
+        if p.execution.deadline_ms <= now {
+            self.pending.remove(&id);
+            return Err(Error::Expired);
+        }
+        let execution = p.execution.clone();
+        let r = self.registration(execution.tool)?;
+        self.exposed(&execution.caller, r)?;
+        self.pending.get_mut(&id).unwrap().dispatched = true;
+        Ok(execution)
+    }
+    /// Trusted host lifecycle query. Does not expose document information to a
+    /// web page or agent; use discover() for permission-scoped metadata.
+    pub fn is_registered(&self, tool: ToolHandle) -> bool {
+        self.registration(tool)
+            .is_ok_and(|r| r.lifetime.as_ref().is_none_or(ProviderLifetime::alive))
     }
     pub fn cancel(&mut self, id: ExecutionId) -> Result<()> {
         self.pending
@@ -771,6 +853,9 @@ impl Registry {
         self.clock(now)?;
         let p = self.pending.get(&id).ok_or(Error::UnknownExecution)?;
         if p.execution.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if !p.dispatched && self.registration(p.execution.tool)?.lifetime.is_some() {
             return Err(Error::Unauthorized);
         }
         let p = self.pending.remove(&id).unwrap();
@@ -804,6 +889,9 @@ impl Registry {
         self.clock(now)?;
         let p = self.pending.get(&id).ok_or(Error::UnknownExecution)?;
         if p.execution.provider != provider {
+            return Err(Error::Unauthorized);
+        }
+        if !p.dispatched && self.registration(p.execution.tool)?.lifetime.is_some() {
             return Err(Error::Unauthorized);
         }
         let e = self.pending.remove(&id).unwrap().execution;

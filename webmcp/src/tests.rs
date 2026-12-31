@@ -403,3 +403,77 @@ fn pending_execution_document_and_agent_bounds_are_enforced() {
         Err(Error::Limit)
     ));
 }
+
+#[test]
+fn actual_provider_dispatch_claim_is_one_shot_and_navigation_safe() {
+    let (mut r, d, c, t) = setup();
+    let a = approve(&mut r, c.clone(), t, 0);
+    let e = r.begin(a, 2).unwrap();
+    assert!(matches!(
+        r.claim_dispatch(e.id(), ProviderId(90), 3),
+        Err(Error::Unauthorized)
+    ));
+    let claimed = r.claim_dispatch(e.id(), e.provider(), 3).unwrap();
+    assert_eq!(claimed.input(), &json!({"count":2}));
+    assert!(matches!(
+        r.claim_dispatch(e.id(), e.provider(), 3),
+        Err(Error::AlreadyDispatched)
+    ));
+    assert!(r.is_registered(t));
+    r.navigate(d.frame(), origin("https://a.example"), None, true)
+        .unwrap();
+    assert!(!r.is_registered(t));
+    assert!(matches!(
+        r.claim_dispatch(e.id(), e.provider(), 4),
+        Err(Error::UnknownExecution)
+    ));
+}
+
+#[test]
+fn retired_provider_guard_blocks_discovery_pending_claim_and_old_approval() {
+    let (mut r, d, c, _) = setup();
+    let live = ProviderLifetime::default();
+    let t = r
+        .register_guarded(d, spec("guarded"), ProviderId(72), live.clone())
+        .unwrap();
+    let a = approve(&mut r, c.clone(), t, 0);
+    let e = r.begin(a, 2).unwrap();
+    let a2 = approve(&mut r, c.clone(), t, 3);
+    live.retire();
+    assert!(!r.is_registered(t));
+    assert!(r.discover(&c, d).unwrap().iter().all(|v| v.handle != t));
+    assert!(matches!(
+        r.claim_dispatch(e.id(), e.provider(), 5),
+        Err(Error::NotExposed)
+    ));
+    assert!(matches!(r.begin(a2, 5), Err(Error::NotExposed)));
+    assert_eq!(r.unregister(d, t).unwrap(), vec![e.id()]);
+}
+
+#[test]
+fn guarded_provider_cannot_complete_without_dispatch_claim() {
+    let (mut r, d, c, _) = setup();
+    let t = r
+        .register_guarded(
+            d,
+            spec("guarded"),
+            ProviderId(72),
+            ProviderLifetime::default(),
+        )
+        .unwrap();
+    let a = approve(&mut r, c, t, 0);
+    let e = r.begin(a, 2).unwrap();
+    assert_eq!(
+        r.finish(e.id(), e.provider(), json!({"ok":true}), 3),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        r.reject(e.id(), e.provider(), FailureKind::ScriptException, 3),
+        Err(Error::Unauthorized)
+    );
+    r.claim_dispatch(e.id(), e.provider(), 3).unwrap();
+    assert!(
+        r.finish(e.id(), e.provider(), json!({"ok":true}), 3)
+            .is_ok()
+    );
+}
