@@ -1,13 +1,15 @@
 //! Native shell model backed by the actual Space Browser document/layout.
-//! Initial preview is a strictly allowlisted, embedded local-only browser.
+//! Static developer preview: trusted local fixtures and explicitly typed public HTTP(S).
 pub mod chrome;
 pub mod paint;
+pub mod static_page;
 pub use chrome::{BrowserShell, ChromeTarget, CursorHint, MAX_TABS};
 use space_browser::{
     css,
     html::{self, Document, NodeId, NodeKind, ScanMode},
     layout::{self, DisplayList, DrawKind, Rect, Scroll, Viewport},
 };
+use static_page::{RemoteSnapshot, Source};
 pub const TAB_STRIP_HEIGHT: u32 = 24;
 pub const CHROME_HEIGHT: u32 = 56;
 pub const STATUS_HEIGHT: u32 = 18;
@@ -15,7 +17,8 @@ pub const ZOOM_STEPS: [u16; 8] = [80, 90, 100, 110, 125, 150, 175, 200];
 pub const MAX_SURFACE_PIXELS: u64 = 8_388_608;
 pub const MAX_DIMENSION: u32 = 4096;
 const MAX_HISTORY: usize = 32;
-const MAX_ADDRESS: usize = 128;
+const MAX_ADDRESS: usize = space_browser_network::MAX_URL_BYTES;
+const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PageId {
     Home,
@@ -190,6 +193,7 @@ pub fn contains(r: Rect, x: i32, y: i32) -> bool {
 pub enum Error {
     SurfaceLimit,
     UnknownAddress,
+    StaticPage(static_page::Error),
     Html,
     Css,
     Layout,
@@ -207,16 +211,21 @@ struct Page {
     title: String,
 }
 impl Page {
-    fn load(id: PageId, view: Viewport) -> Result<Self, Error> {
-        let document = html::parse(id.html(), html::Limits::default(), ScanMode::Auto)
+    fn load(source: &Source, view: Viewport) -> Result<Self, Error> {
+        let document = html::parse(source.html(), source.html_limits(), ScanMode::Auto)
             .map_err(|_| Error::Html)?;
-        let style = css::compute(&document, &[], css::Limits::default()).map_err(|_| Error::Css)?;
-        let display = layout::layout(&document, &style, view, layout::Limits::default())
+        let style = css::compute(&document, &[], source.css_limits()).map_err(|_| Error::Css)?;
+        let display = layout::layout(&document, &style, view, source.layout_limits())
             .map_err(|_| Error::Layout)?;
         let title = document
             .first_element("title")
             .and_then(|id| document.text_content(id))
-            .unwrap_or_else(|| id.address().to_owned());
+            .unwrap_or_else(|| source.address().to_owned());
+        let title: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
         Ok(Self {
             document,
             style,
@@ -225,9 +234,9 @@ impl Page {
         })
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct HistoryEntry {
-    page: PageId,
+    page: Source,
     scroll: Scroll,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -238,8 +247,8 @@ pub struct AddressEdit {
     pub cursor: usize,
 }
 impl AddressEdit {
-    fn new(page: PageId) -> Self {
-        let draft = page.address().to_owned();
+    fn new(address: &str) -> Self {
+        let draft = address.to_owned();
         Self {
             cursor: draft.len(),
             draft,
@@ -325,7 +334,7 @@ pub struct PaintHit {
 }
 pub struct Shell {
     geometry: Geometry,
-    page_id: PageId,
+    source: Source,
     page: Page,
     history: Vec<HistoryEntry>,
     history_index: usize,
@@ -337,28 +346,50 @@ pub struct Shell {
 impl Shell {
     pub fn new(size: SurfaceSize, dpi: Dpi) -> Result<Self, Error> {
         let geometry = Geometry::new(size, dpi)?;
-        let page_id = PageId::Home;
-        let page = Page::load(page_id, geometry.viewport)?;
+        let source = Source::Local(PageId::Home);
+        let page = Page::load(&source, geometry.viewport)?;
         Ok(Self {
             geometry,
-            page_id,
+            source: source.clone(),
             page,
             history: vec![HistoryEntry {
-                page: page_id,
+                page: source.clone(),
                 scroll: Scroll::default(),
             }],
             history_index: 0,
             scroll: Scroll::default(),
-            address: AddressEdit::new(page_id),
-            status: "Trusted local preview / no network or scripts".into(),
+            address: AddressEdit::new(source.address()),
+            status: "Developer preview / local document / no scripts".into(),
             selected_hit: None,
         })
     }
     pub fn geometry(&self) -> Geometry {
         self.geometry
     }
-    pub fn page_id(&self) -> PageId {
-        self.page_id
+    pub fn page_id(&self) -> Option<PageId> {
+        self.source.local()
+    }
+    pub fn committed_address(&self) -> &str {
+        self.source.address()
+    }
+    pub fn is_remote(&self) -> bool {
+        self.source.local().is_none()
+    }
+    pub fn chrome_badge(&self) -> &'static str {
+        if self.is_remote() {
+            "Static web"
+        } else {
+            "Local preview"
+        }
+    }
+    pub fn commit_static(&mut self, snapshot: RemoteSnapshot) -> Result<(), Error> {
+        self.navigate_source(Source::Remote(std::sync::Arc::new(snapshot)))
+    }
+    pub fn history_bytes(&self) -> usize {
+        self.history.iter().map(|h| h.page.bytes()).sum()
+    }
+    fn loaded_status(&self) -> String {
+        self.source.status()
     }
     pub fn title(&self) -> &str {
         &self.page.title
@@ -390,7 +421,7 @@ impl Shell {
                 &self.page.document,
                 &self.page.style,
                 geometry.viewport,
-                layout::Limits::default(),
+                self.source.layout_limits(),
             )
             .map_err(|_| Error::Layout)?;
             self.page.display = display;
@@ -423,61 +454,72 @@ impl Shell {
         self.set_zoom(ZOOM_STEPS[next])
     }
     pub fn navigate(&mut self, id: PageId) -> Result<(), Error> {
-        let page = Page::load(id, self.geometry.viewport)?;
+        self.navigate_source(Source::Local(id))
+    }
+    fn navigate_source(&mut self, source: Source) -> Result<(), Error> {
+        let page = Page::load(&source, self.geometry.viewport)?;
         self.history[self.history_index].scroll = self.scroll;
-        if id != self.page_id {
-            self.history.truncate(self.history_index + 1);
+        self.history.truncate(self.history_index + 1);
+        if source.address() == self.source.address() {
+            self.history[self.history_index].page = source.clone();
+        } else {
             self.history.push(HistoryEntry {
-                page: id,
+                page: source.clone(),
                 scroll: Scroll::default(),
             });
-            if self.history.len() > MAX_HISTORY {
-                self.history.remove(0);
-            }
-            self.history_index = self.history.len() - 1;
         }
+        while self.history.len() > 1
+            && (self.history.len() > MAX_HISTORY || self.history_bytes() > MAX_HISTORY_BYTES)
+        {
+            self.history.remove(0);
+        }
+        self.history_index = self.history.len() - 1;
         self.page = page;
-        self.page_id = id;
+        self.source = source;
         self.scroll = Scroll::default();
         self.history[self.history_index].scroll = self.scroll;
-        self.address = AddressEdit::new(id);
+        self.address = AddressEdit::new(self.source.address());
         self.selected_hit = None;
-        self.status = "Local document loaded".into();
+        self.status = self.loaded_status();
         Ok(())
     }
     pub fn submit_address(&mut self) -> Result<(), Error> {
         let Some(id) = PageId::from_address(&self.address.draft) else {
             self.status =
-                "Blocked address: only local:home, local:layout and local:guide are approved"
+                "Blocked address: use approved local fixtures or explicitly typed HTTP(S) in the native window"
                     .into();
             return Err(Error::UnknownAddress);
         };
         self.navigate(id)
     }
     pub fn escape_address(&mut self) {
-        self.address = AddressEdit::new(self.page_id)
+        self.address = AddressEdit::new(self.source.address())
     }
     pub fn reload(&mut self) -> Result<(), Error> {
-        let page = Page::load(self.page_id, self.geometry.viewport)?;
+        let page = Page::load(&self.source, self.geometry.viewport)?;
         self.page = page;
         self.scroll = self.page.display.clamp_scroll(self.scroll);
         self.history[self.history_index].scroll = self.scroll;
         self.selected_hit = None;
-        self.status = "Local document reloaded".into();
+        self.status = if self.is_remote() {
+            "Cached static snapshot reloaded / type URL + Enter to fetch again".into()
+        } else {
+            "Local document reloaded".into()
+        };
         Ok(())
     }
     fn restore(&mut self, index: usize) -> Result<(), Error> {
-        let entry = self.history[index];
-        let page = Page::load(entry.page, self.geometry.viewport)?;
+        let entry = self.history[index].clone();
+        let page = Page::load(&entry.page, self.geometry.viewport)?;
         self.history[self.history_index].scroll = self.scroll;
         self.page = page;
-        self.page_id = entry.page;
+        self.source = entry.page;
         self.history_index = index;
         self.scroll = self.page.display.clamp_scroll(entry.scroll);
         self.history[self.history_index].scroll = self.scroll;
-        self.address = AddressEdit::new(entry.page);
+        self.address = AddressEdit::new(self.source.address());
         self.selected_hit = None;
-        self.status = "History restored".into();
+        self.status = self.loaded_status();
         Ok(())
     }
     pub fn back(&mut self) -> Result<bool, Error> {
@@ -519,7 +561,8 @@ impl Shell {
         self.address.selected_all = false;
         // The actual *current* document and display list are committed
         // together. No stale external node ID, URL fetch or DOM click event.
-        if let Some((vx, vy)) = self.geometry.content_point(x, y)
+        if !self.is_remote()
+            && let Some((vx, vy)) = self.geometry.content_point(x, y)
             && let Some(anchor) = layout::local_anchor_at(
                 &self.page.document,
                 &self.page.display,
@@ -592,7 +635,7 @@ mod tests {
         s.address.focus(true);
         s.address.insert("https://example.test/");
         assert_eq!(s.submit_address(), Err(Error::UnknownAddress));
-        assert_eq!(s.page_id(), PageId::Home);
+        assert_eq!(s.page_id(), Some(PageId::Home));
         assert_eq!(s.history_len(), 1);
         for x in [
             "C:/Users/data",
@@ -612,9 +655,9 @@ mod tests {
         s.address.insert("e");
         assert_eq!(s.address.draft, "local:guide");
         s.submit_address().unwrap();
-        assert_eq!(s.page_id(), PageId::Guide);
+        assert_eq!(s.page_id(), Some(PageId::Guide));
         s.address.focus(true);
-        s.address.insert(&"a".repeat(1000));
+        s.address.insert(&"a".repeat(MAX_ADDRESS + 1));
         assert_eq!(s.address.draft.len(), MAX_ADDRESS);
         s.escape_address();
         assert_eq!(s.address.draft, "local:guide");
@@ -628,9 +671,9 @@ mod tests {
         let y = s.scroll().y;
         assert!(y > 0);
         assert!(s.back().unwrap());
-        assert_eq!(s.page_id(), PageId::Home);
+        assert_eq!(s.page_id(), Some(PageId::Home));
         assert!(s.forward().unwrap());
-        assert_eq!(s.page_id(), PageId::Guide);
+        assert_eq!(s.page_id(), Some(PageId::Guide));
         assert_eq!(s.scroll().y, y);
         s.reload().unwrap();
         assert_eq!(s.scroll().y, y);
@@ -708,9 +751,9 @@ mod tests {
         s.navigate(PageId::Guide).unwrap();
         let c = s.chrome();
         s.click(c.back.x + 2, c.back.y + 2).unwrap();
-        assert_eq!(s.page_id(), PageId::Home);
+        assert_eq!(s.page_id(), Some(PageId::Home));
         s.click(c.forward.x + 2, c.forward.y + 2).unwrap();
-        assert_eq!(s.page_id(), PageId::Guide);
+        assert_eq!(s.page_id(), Some(PageId::Guide));
         s.click(c.address.x + 2, c.address.y + 2).unwrap();
         assert!(s.address.focused && s.address.selected_all);
     }
@@ -841,10 +884,10 @@ mod native_anchor_tests {
         }
         let (x, y) = pos.expect("real painted local anchor");
         s.click(x, y).unwrap();
-        assert_eq!(s.page_id(), PageId::Layout);
+        assert_eq!(s.page_id(), Some(PageId::Layout));
         assert_eq!(s.history_len(), 2);
         assert!(s.back().unwrap());
-        assert_eq!(s.page_id(), PageId::Home);
+        assert_eq!(s.page_id(), Some(PageId::Home));
     }
 }
 

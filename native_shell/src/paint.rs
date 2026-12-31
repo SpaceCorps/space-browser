@@ -747,7 +747,7 @@ impl Painter {
             );
         }
         let text = if shell.address.draft.is_empty() {
-            "Enter a local address"
+            "Enter local or HTTP(S) address"
         } else {
             &shell.address.draft
         };
@@ -781,7 +781,7 @@ impl Painter {
             self.label(
                 canvas,
                 b,
-                "Local preview",
+                shell.chrome_badge(),
                 12. * d.scale(),
                 ACCENT,
                 true,
@@ -819,7 +819,7 @@ impl Painter {
         );
         let ss = 11. * d.scale();
         let pad = d.px(10);
-        let right = format!("{}%   ·   Local preview", g.zoom_percent);
+        let right = format!("{}%   |   {}", g.zoom_percent, shell.chrome_badge());
         let right_w = self.font.measure(&right, ss).ceil() as u32 + d.px(20) as u32;
         let left = Rect {
             x: pad,
