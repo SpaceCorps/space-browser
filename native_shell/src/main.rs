@@ -719,6 +719,10 @@ fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
         [] => run_native(false),
+        [x] if x == "--update-channel" => {
+            println!("{}", update::channel_name());
+            Ok(())
+        }
         [x] if x == "--update-health" => {
             // Installer probe exercises actual native renderer initialization without network or updater.
             let painter = Painter::system().map_err(|e| e.to_string())?;

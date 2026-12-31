@@ -5,6 +5,20 @@ use std::{
     sync::mpsc::{self, Receiver},
     time::Duration,
 };
+pub fn build_channel() -> Channel {
+    if option_env!("SPACE_BROWSER_UPDATE_CHANNEL") == Some("developer-preview") {
+        Channel::DeveloperPreview
+    } else {
+        // An unset or unrecognized build channel must never opt stable users into previews.
+        Channel::Stable
+    }
+}
+pub fn channel_name() -> &'static str {
+    match build_channel() {
+        Channel::Stable => "stable",
+        Channel::DeveloperPreview => "developer-preview",
+    }
+}
 #[cfg(windows)]
 enum Event {
     Available(Installed),
@@ -85,11 +99,7 @@ impl UpdateController {
                 let task = async {
                     let gh = GitHub::new()?;
                     // The preview/stable distinction is fixed by the build channel, not release-provided text.
-                    let channel = if option_env!("SPACE_BROWSER_UPDATE_CHANNEL") == Some("stable") {
-                        Channel::Stable
-                    } else {
-                        Channel::DeveloperPreview
-                    };
+                    let channel = build_channel();
                     let Some(release) = gh
                         .check(&version, channel, installed.skipped().as_ref())
                         .await?
