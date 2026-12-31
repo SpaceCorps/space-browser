@@ -1,0 +1,13 @@
+[package]
+name = "space-browser-js"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Isolated foundation; no JS runtime in the production browser by default.
+[workspace]
+
+[dependencies]
+space-browser = { path = ".." }
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
+serde_json = "1"
