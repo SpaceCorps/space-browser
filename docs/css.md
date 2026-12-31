@@ -1,0 +1,60 @@
+# Native author CSS cascade vertical
+
+The compact HTML DOM can now be styled directly in dependency-free Rust. This is a conservative author CSS subset informed by the primary [CSS Syntax Level 3](https://www.w3.org/TR/css-syntax-3/), [Selectors Level 4](https://www.w3.org/TR/selectors-4/), and [CSS Cascading and Inheritance Level 5](https://www.w3.org/TR/css-cascade-5/). It is **not a complete CSS engine, CSSOM, sanitizer or renderer**.
+
+## Implemented pipeline
+
+1. Bounded UTF-8 lexical scan of CSS identifiers, Unicode escapes, strings, hash/ID tokens, numeric/dimension/percentage tokens, whitespace, punctuation and comments. An initial BOM is accepted. Malformed strings and unfinished comments recover conservatively.
+2. Qualified author rules with comma-separated selectors and declarations. Supported compound selectors include type, universal, ID, class and attribute presence/equality/includes/dash/prefix/suffix/substring, including explicit ASCII-insensitive/sensitive flags. HTML type/attribute names are matched ASCII-insensitively; default attribute values and class/ID remain case-sensitive. Descendant and child combinators match right-to-left with bounded ancestor backtracking.
+3. Index each selector once by its rightmost ID, class, type or universal key. An element only examines relevant key candidates, not every rule. Specificity is a lexicographic ID/class-or-attribute/type tuple. An invalid or unsupported selector invalidates its entire ordinary selector list; unsupported at-rules are skipped as complete blocks, never accidentally applied.
+4. Author cascade ranks declaration importance, style-attribute (inline) attachment, specificity and source order, in that order. Embedded style elements are read in DOM order, skipping disabled, non-CSS type and unsupported media attributes (only empty/all/screen are modeled); explicitly supplied local CSS files follow in caller order, and inline styles are parsed per element. No stylesheet URL is fetched. Malformed/unsupported declarations do not overwrite previous supported values.
+5. Inherited properties take the parent's resolved value; CSS-wide inherit, initial and unset are implemented, and currentcolor resolves for the supported color properties. Small deterministic HTML display defaults help the first renderer: blocks, list items, tables, hidden/head/script/style elements. These are pilot UA-like display defaults, not a normative full UA stylesheet.
+6. Final per-element style arrays contain interned value IDs, equal complete records share one style ID, element-to-style links are four bytes per DOM arena slot, and unreferenced declaration values plus rule/selector intermediates are discarded after computation.
+
+The public output is **resolved author property strings**, not full standards-defined computed/used CSS values. Units, relative sizes, font keywords and formatting context still require layout/font/paint conversion. For example width can be `50%` or `auto`, line-height can be `normal` or `1.5`, and font-size can be `medium` or `18px`. The output is useful as a render pipeline input without claiming a completed web platform.
+
+## Supported property subset
+
+55 curated longhands cover display/visibility/opacity; basic color/background color; typography and text; width/height/min/max; margin/padding; per-side border width/style/color; box sizing, position and offsets; overflow; basic flex direction/wrap/alignment/gap and cursor. Conservative value checking supports common keywords, finite numeric/length/percentage values, common named/hex/simple rgb colors and font-family names. Simple 1–4-value margin/padding and border component shorthand, simple border/side width-style-color, simple color-only background and overflow expansion are supported atomically.
+
+Not implemented: complete CSS Syntax token categories (e.g. specialized URL/bad-URL/function handling), full property grammars/color sets/unit conversion, custom properties, `var()`, `calc()`, transforms, animations/transitions, gradients, images/fonts/resource fetching, pseudo-classes/elements, sibling combinators, namespaces, shadow DOM, CSS nesting, @media/@supports/@import/@layer, multiple cascade origins/layers/scopes, revert/revert-layer, presentational hints beyond the pilot defaults, full HTML attribute case rules, CSSOM/mutation/invalidations or layout/paint. Unsupported rules/declarations are ignored; dangerous-looking or unsupported resource expressions never cause I/O. There is no JavaScript execution or browser security boundary.
+
+## Resource limits
+
+| Resource | Default |
+|---|---:|
+| Total parsed local/embedded/inline CSS input | 4 MiB |
+| Tokens | 300,000 |
+| Accumulated identifier/string/token bytes | 64 KiB |
+| Qualified rules | 20,000 |
+| Parsed selectors | 40,000 |
+| Accepted/expanded declarations | 120,000 |
+| Selector parts / simple selectors | 32 / 64 |
+| Selector/cascade work units | 80,000,000 |
+| Interned value payload | 4 MiB |
+| Unique style records | 100,000 |
+
+The existing HTML parser's DOM limits also apply. Selector recursion is limited to at most 64 parts; every candidate/ancestor/comparison/declaration operation is charged conservatively, including potentially expensive attribute substrings. Exceeding a fatal resource budget returns an error without a partial StyleTable. These limits are logical resource/work budgets, not a measured operating-system CPU or RSS cap.
+
+## Native usage
+
+```rust
+use space_browser::{html, css::{self, Property}};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let doc = html::parse(b"<style>p { color:red }</style><p>Hello", html::Limits::default(), html::ScanMode::Auto)?;
+    let styles = css::compute(&doc, &[], css::Limits::default())?;
+    let p = doc.first_element("p").unwrap();
+    assert_eq!(styles.get(p, Property::Color), Some("red"));
+    Ok(())
+}
+```
+
+```sh
+cargo test --locked
+cargo run --release --locked -- --style fixtures/css-pilot.html --css fixtures/css-pilot.css --chunk 7
+cargo run --release --locked -- --style fixtures/css-pilot.html --node 12
+cargo run --release --locked -- --style-benchmark --iterations 9 --sections 2000 --irrelevant 1000
+```
+
+The inspector prints actual DOM node IDs and style IDs; `--node ID` prints all supported resolved properties for an element. It rejects non-element/missing IDs. The style benchmark times CSS lexing, parsing, indexed matching, cascade and interned records over a prebuilt DOM. It records exact actual candidate attempts, the hypothetical naive element-selector Cartesian product, shared style-record storage and raw timing samples. Those structural metrics are not a measured unindexed implementation, total heap usage, RSS or a full-browser benchmark. See the [benchmark plan](benchmarks.md) for controlled full-browser comparisons.

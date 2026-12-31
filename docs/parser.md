@@ -32,7 +32,7 @@ The UTF-8 carry retains at most three bytes between calls; all named-reference c
 - Simplified comment/doctype recovery; no complete quirks-mode table or full parse-error taxonomy.
 - Ordinary raw text/RCDATA matching is supported, but not the complete script escaped/double-escaped tokenizer states or dynamic parser re-entry.
 - HTML-only tree subset; no foreign namespaces, SVG/MathML integration, adoption-agency algorithm, foster parenting, full table/select/form/template/frameset/noscript insertion modes, fragment-context parsing, or HTML DOM API compliance. The tokenizer currently derives raw text context from recognized tag names rather than full insertion-mode feedback.
-- No rendering, CSS cascade/layout, JavaScript/Wasm, networking, cookies, navigation, sandbox/security model, accessibility tree or GUI. Executable-looking source is only inert text in this vertical.
+- This HTML vertical does not itself evaluate CSS or render. The separate [author CSS subset](css.md) resolves style strings over the arena. There is no JavaScript/Wasm, networking, cookies, navigation, sandbox/security model, accessibility tree or GUI here. Executable-looking source is only inert text.
 
 The next compatibility gate is a pinned upstream HTML tokenizer/tree corpus (e.g. html5lib/Web Platform Tests), plus differential tests against a conforming reference; record failures explicitly rather than calling this a complete web engine. Integrate with a standards-capable renderer only after the security/process architecture is settled.
 

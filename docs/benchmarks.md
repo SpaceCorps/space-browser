@@ -42,3 +42,17 @@ cargo run --release --locked -- --benchmark --iterations 9 --sections 2000 --chu
 Actual fixture: 642,186 UTF-8 bytes, 28,011 arena nodes, 38,016 tokens, 496,113 decoded payload bytes. The auto and scalar outputs were structurally identical. The initial (pre-compaction) run allocated 112 bytes of initialized node-record storage per node (3,137,232 bytes for this node count). The final arena uses 64 bytes per node (1,792,704 bytes), a structural record reduction of 42.86%. This excludes backing-vector spare capacity, heap allocations for strings/attributes/rare doctype, allocator overhead and all other memory. It is not a measurement of browser RSS.
 
 Final sample median: automatic 11.100 ms (55.18 MiB/s), scalar 12.632 ms (48.48 MiB/s). Individual sample measurements and the exact fixture/configuration are recorded in [raw CLI output](parser-benchmark-sample-2026-12-31.txt). A prior run on this busy machine had the opposite auto/scalar ordering, so no stable speedup is established. Use controlled exclusive runs, dispersion and a conforming feature-equivalent reference for future optimization decisions. **No Strawberry Browser or full browser comparison has been attempted.**
+
+## 2026-12-31 CSS cascade-only engineering sample
+
+Same AMD Ryzen 9 7950X3D / Windows NT 10.0.26300 / Rust 1.101.0 development environment as the parser sample above, with concurrent development jobs and no controlled CPU/power mode. Command:
+
+```sh
+cargo run --release --locked -- --style-benchmark --iterations 9 --sections 2000 --irrelevant 1000
+```
+
+Actual prebuilt DOM: 642,186 input bytes, 28,011 nodes, 14,006 styled elements. The CSS fixture contains 1,007 indexed selectors (1,000 deliberately irrelevant). Rightmost-key indexing actually attempted 16,000 candidates and matched all 16,000. Hypothetically testing all element/selector pairs would enumerate 14,104,042 pairs; this is a structural count, **not** a timed unindexed baseline.
+
+The 55 supported properties occupy one 220-byte array per unique style. Eight unique shared records occupied 1,760 initialized bytes; materializing a separate 220-byte array per styled element would occupy 3,081,320 bytes. The actual table also stores 112,044 bytes of node-to-style indices and 140 bytes of referenced string payload (plus vector/Arc/allocator metadata). This is not a measurement of process RSS or total allocated memory.
+
+The final run's median was 12.723 ms (range 7.655–25.191 ms) for CSS lexing, parsing, indexed matching, cascade and interned records over the prebuilt DOM; all repeated results were equal. [Raw CLI output](css-benchmark-sample-2026-12-31.txt) contains all measurements. Earlier concurrent-load runs showed much larger scheduling outliers, so this is not a controlled performance claim. No layout, rendering, JavaScript, networking or Strawberry Browser comparison was included.
