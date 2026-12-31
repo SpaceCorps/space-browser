@@ -91,6 +91,6 @@
     });
     Object.defineProperty(globalThis,"chrome",{
         configurable:false,writable:false,
-        value:Object.freeze({runtime:Object.freeze(runtime),storage:Object.freeze({local:Object.freeze(local),onChanged:onChanged.methods})})
+        value:Object.freeze(host.hasStorage ? {runtime:Object.freeze(runtime),storage:Object.freeze({local:Object.freeze(local),onChanged:onChanged.methods})} : {runtime:Object.freeze(runtime)})
     });
 })();

@@ -22,10 +22,10 @@ Store compatibility claim.
 - Extension ID comes only from the actual current approved registry key.
   A runtime is tied to the exact opaque installed Registry identity; foreign registry calls are rejected before pruning or advancing time. Context tokens bind one runtime and trusted document generation, are not
   serialized to JS, and stale/foreign contexts cannot access storage or
-  settle another namespace's request. Content-script realm attachment remains disabled until the separate authenticated origin binding is reviewed; service worker contexts require the manifest declaration. No external messages, native messaging,
+  settle another namespace's request. Ordinary content-script attachment remains denied; only the separately admitted original fixture Worlds path is enabled with the opt-in feature. Service worker contexts require the manifest declaration. No external messages, native messaging,
   cookies, browser credentials, host files, page network, tabs API or broad
   extension permissions are provided. No internet access or downloaded code.
-- Static checked-in MV3 test fixture packages only. The actual existing
+- Original synthetic MV3 fixture sources only. The actual existing
   QuickJS fixture realm binds the queue to callback-based
   chrome.runtime.sendMessage/onMessage and chrome.storage.local and
   chrome.storage.onChanged. Callback completions are delivered by host drain,
@@ -45,3 +45,18 @@ Store compatibility claim.
 Fixture tests use original synthetic script/data and local package folders.
 No Chromium source/assets, extensions from the store, external profiles or
 credentials are used. Standard hosted Ubuntu CI only, not the native release.
+
+## Admitted Worlds bridge
+
+The opt-in `trusted-fixture` feature exposes only a host-owned typed
+`Binding`: installs the tested callback dispatch in the exact trusted
+fixture Realm and current context, polls one actual event within a
+bounded turn, and retires the context on drop/poisoned callback/identity
+failure. Contexts include the trusted Worlds host namespace in addition
+to frame/navigation. The ordinary attach still rejects content scripts;
+the separately admitted method is for the Worlds host only after its
+opaque original-fixture approval, and independently checks exact current
+registry/digest/matching top-level idle script declarations. Actual Worlds
+integration does not expose a raw context, install/download route or web
+page capability. Storage namespace is omitted when permission is absent.
+No Promise execution or real browser extension compatibility is claimed.

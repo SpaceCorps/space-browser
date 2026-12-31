@@ -4,10 +4,12 @@
 #![forbid(unsafe_code)]
 use serde_json::{Map, Value, json};
 use space_browser_extensions::{ExtensionId, ExtensionKey, Permission, Registry, RegistryIdentity};
+#[cfg(feature = "trusted-fixture")]
+use space_browser_extensions::{PackageDigest, RunAt};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
-    OnceLock,
-    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 const MAX_CONTEXTS: usize = 32;
@@ -92,6 +94,8 @@ pub enum ContextKind {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DocumentIdentity {
+    /// Trusted Worlds host namespace, distinct even when frame IDs repeat.
+    pub host: u64,
     pub frame: u64,
     pub navigation: u64,
     pub kind: ContextKind,
@@ -307,7 +311,21 @@ impl Event {
         }
     }
 }
+#[derive(Clone, Debug)]
+struct ContextLifetime(Arc<AtomicBool>);
+impl ContextLifetime {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+    fn alive(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+    fn retire(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 struct Context {
+    lifetime: ContextLifetime,
     key: ExtensionKey,
     epoch: u64,
     identity: DocumentIdentity,
@@ -419,7 +437,67 @@ impl Runtime {
             total_storage_charge: 0,
         })
     }
+    pub fn registry_identity(&self) -> RegistryIdentity {
+        self.registry_identity
+    }
+
+    /// Trusted host-only worker/extension-page context. No downloaded script
+    /// execution or page content access is performed by this method.
     pub fn attach(
+        &mut self,
+        registry: &Registry,
+        key: &ExtensionKey,
+        identity: DocumentIdentity,
+    ) -> Result<ContextToken> {
+        self.verify_registry(registry)?;
+        if !registry.is_current(key) {
+            return Err(ApiError::StaleContext);
+        }
+        if identity.kind == ContextKind::ContentScript
+            || (identity.kind == ContextKind::Worker
+                && registry
+                    .package(key)
+                    .and_then(|p| p.manifest().background())
+                    .is_none())
+        {
+            return Err(ApiError::PermissionDenied);
+        }
+        self.attach_inner(registry, key, identity)
+    }
+
+    /// Trusted Worlds host only, **after** consuming the exact opaque original
+    /// fixture execution approval. This independently checks the current
+    /// immutable package digest and actual top-level idle script match; the
+    /// JS API never exposes this method, URL, identity or admission.
+    #[cfg(feature = "trusted-fixture")]
+    pub fn attach_admitted_content_script(
+        &mut self,
+        registry: &Registry,
+        key: &ExtensionKey,
+        identity: DocumentIdentity,
+        approved_digest: PackageDigest,
+        document_url: &str,
+        top_level: bool,
+    ) -> Result<ContextToken> {
+        self.verify_registry(registry)?;
+        if identity.kind != ContextKind::ContentScript || !top_level || document_url.len() > 2048 {
+            return Err(ApiError::PermissionDenied);
+        }
+        let package = registry.package(key).ok_or(ApiError::StaleContext)?;
+        if package.digest() != approved_digest {
+            return Err(ApiError::StaleContext);
+        }
+        let declarations = registry.content_scripts_for(key, document_url, true);
+        if declarations.is_empty()
+            || declarations.iter().any(|d| {
+                d.run_at() != RunAt::DocumentIdle || !d.css().is_empty() || d.js().is_empty()
+            })
+        {
+            return Err(ApiError::PermissionDenied);
+        }
+        self.attach_inner(registry, key, identity)
+    }
+    fn attach_inner(
         &mut self,
         registry: &Registry,
         key: &ExtensionKey,
@@ -430,19 +508,8 @@ impl Runtime {
             .installation_epoch(key)
             .filter(|_| registry.is_current(key))
             .ok_or(ApiError::StaleContext)?;
-        // A content-script realm must additionally prove its matched document
-        // origin and isolation. That separately audited host adapter is not
-        // enabled here. The declared worker must exist in the approved MV3.
-        if identity.kind == ContextKind::ContentScript
-            || (identity.kind == ContextKind::Worker
-                && registry
-                    .package(key)
-                    .and_then(|p| p.manifest().background())
-                    .is_none())
-        {
-            return Err(ApiError::PermissionDenied);
-        }
-        if identity.frame == 0
+        if identity.host == 0
+            || identity.frame == 0
             || identity.navigation == 0
             || self
                 .contexts
@@ -463,6 +530,7 @@ impl Runtime {
         self.contexts.insert(
             token,
             Context {
+                lifetime: ContextLifetime::new(),
                 key: key.clone(),
                 epoch,
                 identity,
@@ -483,7 +551,10 @@ impl Runtime {
     fn current(&self, registry: &Registry, token: ContextToken) -> Result<&Context> {
         self.verify_registry(registry)?;
         let c = self.contexts.get(&token).ok_or(ApiError::StaleContext)?;
-        if !registry.is_current(&c.key) || registry.installation_epoch(&c.key) != Some(c.epoch) {
+        if !c.lifetime.alive()
+            || !registry.is_current(&c.key)
+            || registry.installation_epoch(&c.key) != Some(c.epoch)
+        {
             return Err(ApiError::StaleContext);
         }
         Ok(c)
@@ -569,6 +640,7 @@ impl Runtime {
     }
     pub fn detach(&mut self, token: ContextToken) {
         if let Some(c) = self.contexts.remove(&token) {
+            c.lifetime.retire();
             self.buffered -= c.events.iter().map(|(_, n)| *n).sum::<usize>();
             self.queue.retain(|r| {
                 if r.sender == token {
@@ -606,7 +678,9 @@ impl Runtime {
             .contexts
             .iter()
             .filter(|(_, c)| {
-                !registry.is_current(&c.key) || registry.installation_epoch(&c.key) != Some(c.epoch)
+                !c.lifetime.alive()
+                    || !registry.is_current(&c.key)
+                    || registry.installation_epoch(&c.key) != Some(c.epoch)
             })
             .map(|(k, _)| *k)
             .collect::<Vec<_>>();
@@ -1119,3 +1193,6 @@ impl Runtime {
         Ok(())
     }
 }
+
+#[cfg(feature = "trusted-fixture")]
+pub mod trusted_fixture;
