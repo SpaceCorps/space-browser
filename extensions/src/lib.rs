@@ -11,7 +11,7 @@ pub use package::{
     preview_package,
 };
 pub use patterns::HostPattern;
-pub use registry::{ExtensionKey, InstallApproval, OptionalApproval, Registry};
+pub use registry::{ExtensionKey, InstallApproval, OptionalApproval, Registry, RegistryIdentity};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     Io,
@@ -229,6 +229,7 @@ mod tests {
         assert!(!r.has_permission(&next3, Permission::Storage));
         let other_preview = f.preview().unwrap();
         let mut other = Registry::new();
+        assert_ne!(r.identity(), other.identity());
         let a = approval(&other_preview);
         let other_key = other.install(other_preview, a).unwrap();
         assert!(!other.is_current(&next3));

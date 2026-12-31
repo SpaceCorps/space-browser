@@ -17,6 +17,10 @@ fn unique(counter: &AtomicU64) -> Result<u64, Error> {
 const MAX_INSTALLED: usize = 32;
 const MAX_IDENTITIES: usize = 256;
 const MAX_TOTAL_PACKAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Opaque registry-instance identity for trusted runtime hosts. Equality only;
+/// never a source of extension capability or a public namespace constructor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct RegistryIdentity(u64);
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ExtensionKey {
     id: ExtensionId,
@@ -82,6 +86,9 @@ impl Registry {
             identities: BTreeMap::new(),
             installed: BTreeMap::new(),
         }
+    }
+    pub fn identity(&self) -> RegistryIdentity {
+        RegistryIdentity(self.registry)
     }
     pub fn current_key(&self, id: &ExtensionId) -> Option<ExtensionKey> {
         self.installed.get(id).map(|p| p.key.clone())
