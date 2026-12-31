@@ -22,7 +22,7 @@ pub fn channel_name() -> &'static str {
 #[cfg(windows)]
 enum Event {
     Available(Installed),
-    Pending(Pending),
+    Pending(Box<Pending>),
     Done,
     Failed,
 }
@@ -117,12 +117,12 @@ impl UpdateController {
                     Ok(Some(installed.stage(release, &bytes)?))
                 };
                 let event = match rt.block_on(task) {
-                    Ok(Some(p)) => Event::Pending(p),
+                    Ok(Some(p)) => Event::Pending(Box::new(p)),
                     Ok(None) => Event::Done,
                     Err(_) => Event::Failed,
                 };
                 if let Err(mpsc::SendError(Event::Pending(p))) = tx.send(event) {
-                    p.discard();
+                    (*p).discard();
                 }
             });
     }
@@ -138,7 +138,7 @@ impl UpdateController {
                         }
                         Event::Pending(p) => {
                             let v = p.release.version.to_string();
-                            self.pending = Some(p);
+                            self.pending = Some(*p);
                             self.active = false;
                             message = Some(format!("Update {v} ready â€” Ctrl+Shift+U"));
                         }
@@ -234,12 +234,12 @@ impl UpdateController {
         #[cfg(windows)]
         {
             if self.approved {
-                if let Some(p) = self.pending.take() {
-                    if let Err(e) = p.launch_after_exit(&self.version) {
-                        space_browser_updater::windows::notice(&format!(
-                            "Update was not applied: {e}. Your existing installation remains."
-                        ));
-                    }
+                if let Some(p) = self.pending.take()
+                    && let Err(e) = p.launch_after_exit(&self.version)
+                {
+                    space_browser_updater::windows::notice(&format!(
+                        "Update was not applied: {e}. Your existing installation remains."
+                    ));
                 }
             } else if let Some(p) = self.pending.take() {
                 p.discard();

@@ -127,7 +127,7 @@ checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 
 [[package]]
 name = "space-browser"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "space-browser-text-shaping"

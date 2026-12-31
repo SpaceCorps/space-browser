@@ -652,12 +652,12 @@ impl ApplicationHandler<FetchResult> for App {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(message) = self.updater.tick() {
-            if let Some(n) = &mut self.native {
-                n.window.set_title(&format!("Space Browser - {message}"));
-                n.shell.status = message;
-                n.window.request_redraw();
-            }
+        if let Some(message) = self.updater.tick()
+            && let Some(n) = &mut self.native
+        {
+            n.window.set_title(&format!("Space Browser - {message}"));
+            n.shell.status = message;
+            n.window.request_redraw();
         }
         if !self.smoke {
             event_loop.set_control_flow(if self.updater.active() {
