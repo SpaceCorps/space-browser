@@ -37,13 +37,14 @@ fn version() -> String {
     version_for(option_env!("SPACE_BROWSER_BUILD_COMMIT"))
 }
 fn headless(path: &Path, tabs: bool) -> Result<(), String> {
-    let mut shell = BrowserShell::new(INITIAL, Dpi::from_scale(1.)).map_err(|e| e.to_string())?;
+    let painter = Painter::system().map_err(|e| e.to_string())?;
+    let mut shell = BrowserShell::with_font(INITIAL, Dpi::from_scale(1.), painter.page_font())
+        .map_err(|e| e.to_string())?;
     if tabs {
         shell.open_tab(PageId::Layout).map_err(|e| e.to_string())?;
         shell.open_tab(PageId::Guide).map_err(|e| e.to_string())?;
         shell.select_tab(0).map_err(|e| e.to_string())?;
     }
-    let painter = Painter::system().map_err(|e| e.to_string())?;
     let mut canvas = Canvas::new(INITIAL).map_err(|e| e.to_string())?;
     let stats = painter
         .paint(&shell, &mut canvas)
@@ -88,10 +89,10 @@ impl NativeWindow {
             height: inner.height,
         };
         let dpi = Dpi::from_scale(window.scale_factor());
-        let shell = BrowserShell::new(size, dpi)
+        let painter = Painter::system().map_err(|e| e.to_string())?;
+        let shell = BrowserShell::with_font(size, dpi, painter.page_font())
             .map_err(|e| format!("initial viewport: {e} ({size:?})"))?;
         let canvas = Canvas::new(size).map_err(|e| e.to_string())?;
-        let painter = Painter::system().map_err(|e| e.to_string())?;
         let context =
             Context::new(window.clone()).map_err(|e| format!("native display context: {e}"))?;
         let mut surface = Surface::new(&context, window.clone())

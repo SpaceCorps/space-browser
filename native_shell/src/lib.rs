@@ -12,7 +12,9 @@ use space_browser::{
     layout::{self, DisplayList, DrawKind, Rect, Scroll, Viewport},
 };
 use space_browser_network::LinkTarget;
+use space_browser_text_shaping::raster_face::RasterFace;
 use static_page::{RemoteSnapshot, Source};
+use std::rc::Rc;
 pub const TAB_STRIP_HEIGHT: u32 = 24;
 pub const CHROME_HEIGHT: u32 = 56;
 pub const STATUS_HEIGHT: u32 = 18;
@@ -207,6 +209,19 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+fn page_layout(
+    doc: &Document,
+    style: &css::StyleTable,
+    view: Viewport,
+    limits: layout::Limits,
+    font: Option<&RasterFace>,
+) -> Result<DisplayList, Error> {
+    match font {
+        Some(face) => layout::layout_with_measurer(doc, style, view, limits, face),
+        None => layout::layout(doc, style, view, limits),
+    }
+    .map_err(|_| Error::Layout)
+}
 struct Page {
     document: Document,
     style: css::StyleTable,
@@ -214,12 +229,11 @@ struct Page {
     title: String,
 }
 impl Page {
-    fn load(source: &Source, view: Viewport) -> Result<Self, Error> {
+    fn load(source: &Source, view: Viewport, font: Option<&RasterFace>) -> Result<Self, Error> {
         let document = html::parse(source.html(), source.html_limits(), ScanMode::Auto)
             .map_err(|_| Error::Html)?;
         let style = css::compute(&document, &[], source.css_limits()).map_err(|_| Error::Css)?;
-        let display = layout::layout(&document, &style, view, source.layout_limits())
-            .map_err(|_| Error::Layout)?;
+        let display = page_layout(&document, &style, view, source.layout_limits(), font)?;
         let title = document
             .first_element("title")
             .and_then(|id| document.text_content(id))
@@ -337,6 +351,7 @@ pub struct PaintHit {
     pub kind: DrawKind,
 }
 pub struct Shell {
+    page_font: Option<Rc<RasterFace>>,
     geometry: Geometry,
     source: Source,
     page: Page,
@@ -348,11 +363,20 @@ pub struct Shell {
     pub selected_hit: Option<PaintHit>,
 }
 impl Shell {
+    /// Font-independent model for geometry-only tests and hosts that do not paint.
     pub fn new(size: SurfaceSize, dpi: Dpi) -> Result<Self, Error> {
+        Self::new_with_font(size, dpi, None)
+    }
+    pub(crate) fn new_with_font(
+        size: SurfaceSize,
+        dpi: Dpi,
+        page_font: Option<Rc<RasterFace>>,
+    ) -> Result<Self, Error> {
         let geometry = Geometry::new(size, dpi)?;
         let source = Source::Local(PageId::Home);
-        let page = Page::load(&source, geometry.viewport)?;
+        let page = Page::load(&source, geometry.viewport, page_font.as_deref())?;
         Ok(Self {
+            page_font,
             geometry,
             source: source.clone(),
             page,
@@ -367,6 +391,9 @@ impl Shell {
             status: "Developer preview / local document / no scripts".into(),
             selected_hit: None,
         })
+    }
+    pub fn page_font(&self) -> Option<&Rc<RasterFace>> {
+        self.page_font.as_ref()
     }
     pub fn geometry(&self) -> Geometry {
         self.geometry
@@ -425,13 +452,13 @@ impl Shell {
     }
     fn commit_geometry(&mut self, geometry: Geometry) -> Result<(), Error> {
         if geometry.viewport != self.geometry.viewport {
-            let display = layout::layout(
+            let display = page_layout(
                 &self.page.document,
                 &self.page.style,
                 geometry.viewport,
                 self.source.layout_limits(),
-            )
-            .map_err(|_| Error::Layout)?;
+                self.page_font.as_deref(),
+            )?;
             self.page.display = display;
             self.scroll = self.page.display.clamp_scroll(self.scroll);
             self.history[self.history_index].scroll = self.scroll;
@@ -465,7 +492,7 @@ impl Shell {
         self.navigate_source(Source::Local(id))
     }
     fn navigate_source(&mut self, source: Source) -> Result<(), Error> {
-        let page = Page::load(&source, self.geometry.viewport)?;
+        let page = Page::load(&source, self.geometry.viewport, self.page_font.as_deref())?;
         self.history[self.history_index].scroll = self.scroll;
         self.history.truncate(self.history_index + 1);
         if source.address() == self.committed_address() {
@@ -609,7 +636,11 @@ impl Shell {
         self.address = AddressEdit::new(self.committed_address())
     }
     pub fn reload(&mut self) -> Result<(), Error> {
-        let page = Page::load(&self.source, self.geometry.viewport)?;
+        let page = Page::load(
+            &self.source,
+            self.geometry.viewport,
+            self.page_font.as_deref(),
+        )?;
         self.page = page;
         self.scroll = self.page.display.clamp_scroll(self.scroll);
         self.history[self.history_index].scroll = self.scroll;
@@ -623,7 +654,11 @@ impl Shell {
     }
     fn restore(&mut self, index: usize) -> Result<(), Error> {
         let entry = self.history[index].clone();
-        let page = Page::load(&entry.page, self.geometry.viewport)?;
+        let page = Page::load(
+            &entry.page,
+            self.geometry.viewport,
+            self.page_font.as_deref(),
+        )?;
         self.history[self.history_index].scroll = self.scroll;
         self.page = page;
         self.source = entry.page;
