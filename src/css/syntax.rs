@@ -236,6 +236,7 @@ pub(crate) fn lex(s: &str, b: &mut Budget) -> Result<Vec<Token>, Error> {
     };
     let mut out = Vec::new();
     while let Some(c) = l.peek() {
+        b.check_cancel()?;
         let start = l.i;
         if l.starts("/*") {
             l.i += 2;
