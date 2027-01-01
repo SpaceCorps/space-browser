@@ -246,6 +246,7 @@ pub fn query_basic(
     let ctx = selectors::MatchContext {
         doc,
         siblings: None,
+        class_attributes: None,
     };
     let mut result = Vec::new();
     for (index, node) in doc.nodes().iter().enumerate() {

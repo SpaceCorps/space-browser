@@ -84,3 +84,82 @@ fn linked_stylesheet_preserves_document_order_and_width() {
         );
     }
 }
+
+#[test]
+fn modern_mobile_ranges_match_inclusive_boundaries_and_desktop_band() {
+    let d = doc(
+        "<style>p{color:black}@media (width<=900px){p{color:green}}@media (width<=620px){p{color:blue}}@media (width>=981px) and (width<=1180px){p{color:red}}</style><p>Text</p>",
+    );
+    for (width, expected) in [
+        (411, "blue"),
+        (620, "blue"),
+        (621, "green"),
+        (900, "green"),
+        (901, "black"),
+        (980, "black"),
+        (981, "red"),
+        (1180, "red"),
+        (1181, "black"),
+        (1363, "black"),
+    ] {
+        assert_eq!(color(&d, width, 587), expected);
+    }
+    let t = css::compute(&d, &[], css::Limits::default()).unwrap();
+    assert_eq!(
+        t.get(d.first_element("p").unwrap(), css::Property::Color),
+        Some("black")
+    );
+}
+
+#[test]
+fn strict_and_reverse_comparisons_are_not_inclusive_by_accident() {
+    let d = doc(
+        "<style>p{color:black}@media screen and (0 < width) and (900px > width){p{color:green}}@media (WIDTH = 900PX) and (height<600px){p{color:blue}}@media (900px <= width) and (height>=600px){p{color:red}}@media (height > 700px){p{color:purple}}</style><p>Text</p>",
+    );
+    assert_eq!(color(&d, 899, 599), "green");
+    assert_eq!(color(&d, 900, 599), "blue");
+    assert_eq!(color(&d, 901, 599), "black");
+    assert_eq!(color(&d, 900, 600), "red");
+    assert_eq!(color(&d, 900, 700), "red");
+    assert_eq!(color(&d, 900, 701), "purple");
+    let fractional = doc(
+        "<style>p{color:black}@media (width<900.5px){p{color:green}}@media (height=600px){p{color:red}}</style><p>Text</p>",
+    );
+    assert_eq!(color(&fractional, 900, 599), "green");
+    assert_eq!(color(&fractional, 901, 599), "black");
+}
+
+#[test]
+fn malformed_or_unsupported_range_never_activates() {
+    for query in [
+        "(width < = 900px)",
+        "(width </**/=900px)",
+        "(width==900px)",
+        "(width<=900)",
+        "(width<=900em)",
+        "(width<=90%)",
+        "(width>-1px)",
+        "(width<16000001px)",
+        "(width<1e999px)",
+        "(width<NaNpx)",
+        "(width<=calc(900px))",
+        "(width<=900px extra)",
+        "(orientation>1px)",
+        "(min-width<=900px)",
+        "(400px < width <= 900px)",
+        "(width<=900px) or (height>1px)",
+        "(width<=900px), (height>1px)",
+        "(width<=900px) and",
+        "(width<=900px) and (unknown>1px)",
+    ] {
+        let d = doc(&format!(
+            "<style>p{{color:blue}}@media {query}{{p{{color:red}}}}</style><p>Text</p>"
+        ));
+        assert_eq!(color(&d, 411, 587), "blue", "{query}");
+    }
+    let too_many = format!(
+        "<style>p{{color:blue}}@media {}{{p{{color:red}}}}</style><p>Text</p>",
+        ["(width<=900px)"; 9].join(" and ")
+    );
+    assert_eq!(color(&doc(&too_many), 411, 587), "blue");
+}
