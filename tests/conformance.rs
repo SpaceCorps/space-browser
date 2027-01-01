@@ -237,12 +237,11 @@ const CASES: &[Case] = &[
         SameRow("a", "b"),
         "true",
     ),
-    gap(
+    pass(
         "layout.absolute-offset",
         "<body style='margin:0'><div id=x style='position:absolute;left:100px;top:50px;width:40px;height:20px;background:#123456'></div>",
         FillRect("x"),
         "100,50,40,20",
-        "0,0,40,20",
     ),
     pass(
         "safety.script-inert",
