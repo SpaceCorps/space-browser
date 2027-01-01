@@ -787,8 +787,127 @@ fn block_end(t: &[Token], start: usize, b: &mut Budget) -> (usize, usize) {
     b.stats.syntax_recoveries += 1;
     (t.len(), t.len())
 }
+/// Explicit screen dimensions in CSS pixels. No inferred device fingerprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaViewport {
+    pub width: u32,
+    pub height: u32,
+}
+impl MediaViewport {
+    fn valid(self) -> bool {
+        self.width > 0 && self.height > 0 && self.width <= 16_000_000 && self.height <= 16_000_000
+    }
+}
+// Evaluate only simple conjunctions of screen/all and px dimensions/orientation.
+// Unknown queries are skipped fail-closed, including unsupported operators and media types.
+fn media_matches(s: &str, prelude: &[Token], v: MediaViewport) -> bool {
+    let mut t = syntax::trim(prelude);
+    if t.first().is_none_or(|x| x.kind != Kind::Delim('@')) {
+        return false;
+    }
+    if t.get(1).is_none_or(|name| {
+        t[0].end != name.start
+            || !syntax::ident(name).is_some_and(|x| x.eq_ignore_ascii_case("media"))
+    }) {
+        return false;
+    }
+    t = syntax::trim(&t[2..]);
+    let mut need_and = false;
+    if let Some(word) = t.first().and_then(syntax::ident) {
+        if !matches!(word.to_ascii_lowercase().as_str(), "screen" | "all") {
+            return false;
+        }
+        t = syntax::trim(&t[1..]);
+        if t.is_empty() {
+            return true;
+        }
+        need_and = true;
+    }
+    let mut clauses = 0;
+    while !t.is_empty() {
+        if need_and {
+            if !t
+                .first()
+                .and_then(syntax::ident)
+                .is_some_and(|x| x.eq_ignore_ascii_case("and"))
+            {
+                return false;
+            }
+            t = syntax::trim(&t[1..]);
+        }
+        if t.first().is_none_or(|x| x.kind != Kind::Lparen) {
+            return false;
+        }
+        let Some(end) = t.iter().position(|x| x.kind == Kind::Rparen) else {
+            return false;
+        };
+        let inner = syntax::trim(&t[1..end]);
+        let Some(feature) = inner.first().and_then(syntax::ident) else {
+            return false;
+        };
+        let rest = syntax::trim(&inner[1..]);
+        if rest.first().is_none_or(|x| x.kind != Kind::Colon) {
+            return false;
+        }
+        let raw = syntax::trim(&rest[1..]);
+        if raw.len() != 1 {
+            return false;
+        }
+        let value = canonical(s, raw).to_ascii_lowercase();
+        let key = feature.to_ascii_lowercase();
+        let ok = if key == "orientation" {
+            match value.as_str() {
+                "portrait" => v.height >= v.width,
+                "landscape" => v.width > v.height,
+                _ => false,
+            }
+        } else {
+            let Some(number) = value
+                .strip_suffix("px")
+                .and_then(finite)
+                .or_else(|| (value == "0").then_some(0.0))
+            else {
+                return false;
+            };
+            if !(0.0..=16_000_000.0).contains(&number) {
+                return false;
+            }
+            match key.as_str() {
+                "width" => f64::from(v.width) == number,
+                "min-width" => f64::from(v.width) >= number,
+                "max-width" => f64::from(v.width) <= number,
+                "height" => f64::from(v.height) == number,
+                "min-height" => f64::from(v.height) >= number,
+                "max-height" => f64::from(v.height) <= number,
+                _ => false,
+            }
+        };
+        if !ok {
+            return false;
+        }
+        t = syntax::trim(&t[end + 1..]);
+        need_and = true;
+        clauses += 1;
+        if clauses > 8 {
+            return false;
+        }
+    }
+    clauses > 0
+}
 fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Result<(), Error> {
     let t = syntax::lex(s, b)?;
+    stylesheet_tokens(s, &t, sheet, pool, b, 0)
+}
+fn stylesheet_tokens(
+    s: &str,
+    t: &[Token],
+    sheet: &mut Sheet,
+    pool: &mut Pool,
+    b: &mut Budget,
+    nesting: u8,
+) -> Result<(), Error> {
+    // Reused token slices; each nested pass is charged to work and recursion is capped.
+    b.work(t.len())?;
     let mut i = 0usize;
     while i < t.len() {
         if matches!(t[i].kind, Kind::Space | Kind::Semi | Kind::Rbrace) {
@@ -797,9 +916,6 @@ fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Re
         }
         let start = i;
         let at_rule = t[i].kind == Kind::Delim('@');
-        if at_rule {
-            b.stats.skipped_at_rules += 1;
-        }
         let mut depth = 0usize;
         while i < t.len() {
             match t[i].kind {
@@ -814,6 +930,8 @@ fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Re
             if !at_rule {
                 b.rule()?;
                 b.stats.ignored_rules += 1;
+            } else {
+                b.stats.skipped_at_rules += 1;
             }
             break;
         }
@@ -821,16 +939,26 @@ fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Re
             if !at_rule {
                 b.rule()?;
                 b.stats.ignored_rules += 1;
+            } else {
+                b.stats.skipped_at_rules += 1;
             }
             i += 1;
             continue;
         }
         let prelude = &t[start..i];
-        let (end, next) = block_end(&t, i + 1, b);
+        let (end, next) = block_end(t, i + 1, b);
         let body = &t[i + 1..end];
         i = next;
-        // Never apply declarations inside unsupported @media, @supports, @import etc.
+        // Only a supported, matching explicit screen query may expose its nested rules.
         if at_rule {
+            if nesting < 8
+                && end < t.len()
+                && b.viewport.is_some_and(|v| media_matches(s, prelude, v))
+            {
+                stylesheet_tokens(s, body, sheet, pool, b, nesting + 1)?;
+            } else {
+                b.stats.skipped_at_rules += 1;
+            }
             continue;
         }
         b.rule()?;
@@ -1023,7 +1151,7 @@ impl StyleTable {
 /// Parse embedded style elements in DOM order, then explicitly supplied local author sheets
 /// in caller order. Inline attributes attach directly; no external resource fetching occurs.
 pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTable, Error> {
-    compute_internal(doc, &[], extra, limits, None)
+    compute_internal(doc, &[], extra, limits, None, None)
 }
 pub fn compute_cancellable(
     doc: &Document,
@@ -1031,7 +1159,7 @@ pub fn compute_cancellable(
     limits: Limits,
     cancel: &CancelToken,
 ) -> Result<StyleTable, Error> {
-    compute_internal(doc, &[], extra, limits, Some(cancel))
+    compute_internal(doc, &[], extra, limits, Some(cancel), None)
 }
 /// Host-validated, already fetched same-document stylesheet bytes, anchored
 /// to an actual <link rel=stylesheet> arena node. Does not fetch or authorize.
@@ -1081,7 +1209,24 @@ pub fn compute_linked(
     linked: &[LinkedStylesheet<'_>],
     limits: Limits,
 ) -> Result<StyleTable, Error> {
-    compute_internal(doc, linked, &[], limits, None)
+    compute_internal(doc, linked, &[], limits, None, None)
+}
+/// Evaluate supported screen media conditions against the supplied CSS-pixel viewport.
+pub fn compute_with_viewport(
+    doc: &Document,
+    extra: &[&str],
+    limits: Limits,
+    viewport: MediaViewport,
+) -> Result<StyleTable, Error> {
+    compute_internal(doc, &[], extra, limits, None, Some(viewport))
+}
+pub fn compute_linked_with_viewport(
+    doc: &Document,
+    linked: &[LinkedStylesheet<'_>],
+    limits: Limits,
+    viewport: MediaViewport,
+) -> Result<StyleTable, Error> {
+    compute_internal(doc, linked, &[], limits, None, Some(viewport))
 }
 fn compute_internal(
     doc: &Document,
@@ -1089,9 +1234,10 @@ fn compute_internal(
     extra: &[&str],
     limits: Limits,
     cancel: Option<&CancelToken>,
+    viewport: Option<MediaViewport>,
 ) -> Result<StyleTable, Error> {
     validate_linked(doc, linked)?;
-    let (sheet, pool, b) = prepare(doc, linked, extra, limits, cancel)?;
+    let (sheet, pool, b) = prepare(doc, linked, extra, limits, cancel, viewport)?;
     finish(doc, &sheet, pool, b)
 }
 // Original scan/parse order remains the uncached reference and miss path.
@@ -1101,8 +1247,13 @@ fn prepare(
     extra: &[&str],
     limits: Limits,
     cancel: Option<&CancelToken>,
+    viewport: Option<MediaViewport>,
 ) -> Result<(Sheet, Pool, Budget), Error> {
+    if viewport.is_some_and(|v| !v.valid()) {
+        return Err(Error::InvalidLimits);
+    }
     let mut b = Budget::with_cancel(limits, cancel)?;
+    b.viewport = viewport;
     let mut sheet = Sheet::default();
     let mut pool = Pool::default();
     let mut linked = linked.iter().peekable();
@@ -1704,7 +1855,7 @@ impl AuthorSheetCache {
             Ok(Some(scan)) => scan,
             Ok(None) | Err(Error::Limit(_)) => {
                 self.stats.bypasses = self.stats.bypasses.saturating_add(1);
-                return compute_internal(doc, linked, extra, limits, cancel);
+                return compute_internal(doc, linked, extra, limits, cancel, None);
             }
             Err(e) => return Err(e),
         };
@@ -1738,7 +1889,7 @@ impl AuthorSheetCache {
             return result;
         }
         self.stats.misses = self.stats.misses.saturating_add(1);
-        let (sheet, pool, budget) = prepare(doc, linked, extra, limits, cancel)?;
+        let (sheet, pool, budget) = prepare(doc, linked, extra, limits, cancel, None)?;
         self.stats.parsed_source_bytes = self
             .stats
             .parsed_source_bytes

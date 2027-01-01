@@ -4,8 +4,9 @@ mod selectors;
 mod syntax;
 
 pub use cascade::{
-    AuthorSheetCache, CacheLimits, CacheScope, CacheStats, LinkedStylesheet, Property, StyleTable,
-    compute, compute_cancellable, compute_linked,
+    AuthorSheetCache, CacheLimits, CacheScope, CacheStats, LinkedStylesheet, MediaViewport,
+    Property, StyleTable, compute, compute_cancellable, compute_linked,
+    compute_linked_with_viewport, compute_with_viewport,
 };
 pub use selectors::Specificity;
 
@@ -120,6 +121,7 @@ struct Budget {
     limits: Limits,
     stats: Stats,
     cancel: Option<CancelToken>,
+    viewport: Option<MediaViewport>,
 }
 impl Budget {
     fn new(limits: Limits) -> Result<Self, Error> {
@@ -130,6 +132,7 @@ impl Budget {
             limits: limits.validate()?,
             stats: Stats::default(),
             cancel: cancel.cloned(),
+            viewport: None,
         };
         budget.check_cancel()?;
         Ok(budget)
