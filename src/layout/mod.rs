@@ -695,7 +695,9 @@ struct FlexSettings {
     align: FlexAlign,
     justify: FlexJustify,
     minimum_inner_height: u32,
-    gap: u32,
+    main_gap: u32,
+    row_gap: u32,
+    wrap: bool,
 }
 impl FlexJustify {
     fn offset(self, spare: u32, i: usize, n: usize) -> u32 {
@@ -1057,6 +1059,40 @@ impl Engine<'_> {
     fn len(&self, id: NodeId, prop: &'static str, basis: u32, font: u32) -> Option<u32> {
         self.get(id, prop)
             .and_then(|v| length(v, basis, font, self.limits.max_extent, self.out.viewport))
+    }
+    // CSS gap order is row then column. Percentages on an indefinite
+    // block axis use zero in flex; grid's cyclic percentages remain unsupported.
+    fn gaps(
+        &self,
+        id: NodeId,
+        width: u32,
+        height: u32,
+        font: u32,
+        grid: bool,
+    ) -> Option<(u32, u32)> {
+        let mut values = self
+            .get(id, "gap")
+            .unwrap_or("normal")
+            .split_ascii_whitespace();
+        let row = values.next()?;
+        let column = values.next().unwrap_or(row);
+        if values.next().is_some() || grid && (row.ends_with('%') || column.ends_with('%')) {
+            return None;
+        }
+        let resolve = |value, basis| {
+            if value == "normal" {
+                Some(0)
+            } else {
+                length(
+                    value,
+                    basis,
+                    font,
+                    self.limits.max_extent,
+                    self.out.viewport,
+                )
+            }
+        };
+        Some((resolve(row, height)?, resolve(column, width)?))
     }
     fn edges(
         &self,
@@ -1994,14 +2030,10 @@ impl Engine<'_> {
         let border_box = self.get(id, "box-sizing") == Some("border-box");
         let (icon_width, icon_height) = icon.unwrap_or((0, 0));
         let gap = if icon.is_some() {
-            match self.get(id, "gap") {
-                None | Some("normal") => 0,
-                Some(v) if !v.ends_with('%') => match self.len(id, "gap", f.width, s.font) {
-                    Some(g) => g,
-                    None => return Ok(false),
-                },
-                _ => return Ok(false),
-            }
+            let Some((_, column)) = self.gaps(id, f.width, 0, s.font, true) else {
+                return Ok(false);
+            };
+            column
         } else {
             0
         };
@@ -2322,11 +2354,10 @@ impl Engine<'_> {
         self.check_visits(count, depth + 1)?;
         // A percentage row gap depends on implicit grid height; this pilot
         // does not approximate that cyclic sizing with the inline basis.
-        if self.get(id, "gap").is_some_and(|v| v.ends_with('%')) {
+        let Some((row_gap, column_gap)) = self.gaps(id, inner.width, 0, style.font, true) else {
             return Ok(false);
-        }
-        let gap = self.len(id, "gap", inner.width, style.font).unwrap_or(0);
-        let gaps = (columns.len().saturating_sub(1) as u64) * u64::from(gap);
+        };
+        let gaps = (columns.len().saturating_sub(1) as u64) * u64::from(column_gap);
         let mut widths = Vec::with_capacity(columns.len());
         let mut fixed = 0u64;
         let mut total_fr = 0.0;
@@ -2447,7 +2478,15 @@ impl Engine<'_> {
         self.out.stats.visited_nodes += count;
         // Grid and flex share the existing cap for nested temporary item plans.
         self.active_flex_items += count;
-        let result = self.paint_grid_plan(&plan, &widths, gap, style, inner, depth, stretch);
+        let result = self.paint_grid_plan(
+            &plan,
+            &widths,
+            (row_gap, column_gap),
+            style,
+            inner,
+            depth,
+            stretch,
+        );
         self.active_flex_items -= count;
         result.map(|()| true)
     }
@@ -2456,7 +2495,7 @@ impl Engine<'_> {
         &mut self,
         plan: &[NodeId],
         widths: &[u32],
-        gap: u32,
+        gaps: (u32, u32),
         style: TextStyle,
         inner: &mut Flow,
         depth: usize,
@@ -2466,7 +2505,7 @@ impl Engine<'_> {
         let mut row_y = inner.y;
         for (row, items) in plan.chunks(widths.len()).enumerate() {
             if row > 0 {
-                row_y += gap as i32;
+                row_y += gaps.0 as i32;
                 self.bound(Rect {
                     x: inner.x,
                     y: row_y,
@@ -2512,7 +2551,7 @@ impl Engine<'_> {
                 boxes.push((h, block));
                 x += width as i32;
                 if column + 1 < items.len() {
-                    x += gap as i32;
+                    x += gaps.1 as i32;
                 }
             }
             if stretch {
@@ -2555,16 +2594,38 @@ impl Engine<'_> {
             definite_height,
             skip,
         } = sizing;
-        // Only a single, horizontal-writing-mode row or column is implemented.
-        // Unsupported wrapping/reverse/complex auto-size returns to normal flow
-        // before any child drawing is committed.
-        if !matches!(self.get(id, "flex-wrap"), None | Some("nowrap")) {
-            return Ok(false);
-        }
+        let wrap = match self.get(id, "flex-wrap") {
+            None | Some("nowrap") => false,
+            Some("wrap") => true,
+            _ => return Ok(false),
+        };
         let axis = match self.get(id, "flex-direction") {
             None | Some("row") => FlexAxis::Row,
             Some("column") => FlexAxis::Column,
             _ => return Ok(false),
+        };
+        // Multi-line support is restricted to natural-height horizontal rows.
+        // Definite/min-height cross-axis align-content needs separate sizing.
+        if wrap && (axis != FlexAxis::Row || definite_height || minimum_inner_height != 0) {
+            return Ok(false);
+        }
+        let Some((row_gap, column_gap)) = self.gaps(
+            id,
+            inner.width,
+            if definite_height {
+                minimum_inner_height
+            } else {
+                0
+            },
+            style.font,
+            false,
+        ) else {
+            return Ok(false);
+        };
+        let main_gap = if axis == FlexAxis::Row {
+            column_gap
+        } else {
+            row_gap
         };
         let align = match self.get(id, "align-items") {
             None | Some("normal" | "stretch") => FlexAlign::Stretch,
@@ -2680,20 +2741,6 @@ impl Engine<'_> {
         self.out.stats.visited_nodes += count;
         // Keep both temporary vectors bounded across nested flex containers.
         self.active_flex_items += count;
-        let gap = self
-            .len(
-                id,
-                "gap",
-                if axis == FlexAxis::Row {
-                    inner.width
-                } else if definite_height {
-                    minimum_inner_height
-                } else {
-                    0
-                },
-                style.font,
-            )
-            .unwrap_or(0);
         let result = self.paint_flex_plan(
             &plan,
             style,
@@ -2704,7 +2751,9 @@ impl Engine<'_> {
                 align,
                 justify,
                 minimum_inner_height,
-                gap,
+                main_gap,
+                row_gap,
+                wrap,
             },
         );
         self.active_flex_items -= count;
@@ -2723,15 +2772,15 @@ impl Engine<'_> {
             align,
             justify,
             minimum_inner_height,
-            gap,
+            main_gap,
+            row_gap,
+            wrap,
         } = settings;
         let mut paints = Vec::new();
         paints
             .try_reserve_exact(plan.len())
             .map_err(|_| Error::Limit("flex paint allocation"))?;
         let mut list_index = 0;
-        let mut used = 0;
-        let mut cross = 0;
         for item in plan {
             let id = item.node;
             let node = self.doc.node(id).ok_or(Error::InvalidDom)?;
@@ -2771,13 +2820,6 @@ impl Engine<'_> {
                 _ => return Err(Error::InvalidDom),
             };
             list_index = f.list_index;
-            let (main, c) = if axis == FlexAxis::Row {
-                (w, h)
-            } else {
-                (h, w)
-            };
-            used = self.flex_extent(&[used, if paints.is_empty() { 0 } else { gap }, main])?;
-            cross = cross.max(c);
             paints.push(FlexPaint {
                 start,
                 end: self.out.commands.len(),
@@ -2786,64 +2828,100 @@ impl Engine<'_> {
                 block,
             });
         }
-        let main_available = if axis == FlexAxis::Row {
-            inner.width
-        } else {
-            minimum_inner_height.max(used)
-        };
-        let cross_available = if axis == FlexAxis::Row {
-            cross.max(minimum_inner_height)
-        } else {
-            inner.width
-        };
-        let spare = main_available.saturating_sub(used);
-        let mut cursor = 0;
-        let n = paints.len();
-        for (i, p) in paints.iter_mut().enumerate() {
-            if axis == FlexAxis::Row
-                && matches!(align, FlexAlign::Stretch)
-                && let Some(mut b) = p.block
-                && b.auto_height
-                && p.height < cross_available
-            {
-                b.rect.height = self.flex_extent(&[b.rect.height, cross_available - p.height])?;
-                if b.has_positioned_children {
-                    self.out.stats.unsupported_positioning += 1;
+        let mut consumed = 0;
+        let mut first = true;
+        let mut remaining = paints.as_mut_slice();
+        while !remaining.is_empty() {
+            let mut used = 0;
+            let mut cross = 0;
+            let mut count = 0;
+            // Greedy row partition over actual outer boxes, one pass.
+            for p in remaining.iter() {
+                let (main, c) = if axis == FlexAxis::Row {
+                    (p.width, p.height)
+                } else {
+                    (p.height, p.width)
+                };
+                let proposed = u64::from(used)
+                    + u64::from(if count == 0 { 0 } else { main_gap })
+                    + u64::from(main);
+                if wrap && count != 0 && proposed > u64::from(inner.width) {
+                    break;
                 }
-                self.set_block_paint(b)?;
-                p.height = cross_available;
+                used = self.flex_extent(&[used, if count == 0 { 0 } else { main_gap }, main])?;
+                cross = cross.max(c);
+                count += 1;
             }
-            let (main, c) = if axis == FlexAxis::Row {
-                (p.width, p.height)
+            let (line, rest) = remaining.split_at_mut(count);
+            remaining = rest;
+            if !first {
+                consumed = self.flex_extent(&[consumed, row_gap])?;
+            }
+            first = false;
+            let main_available = if axis == FlexAxis::Row {
+                inner.width
             } else {
-                (p.height, p.width)
+                minimum_inner_height.max(used)
             };
-            let main_offset = self.flex_extent(&[cursor, justify.offset(spare, i, n)])?;
-            let cross_spare = cross_available.saturating_sub(c);
-            let cross_offset = match align {
-                FlexAlign::End => cross_spare,
-                FlexAlign::Center => cross_spare / 2,
-                _ => 0,
-            };
-            let (dx, dy) = if axis == FlexAxis::Row {
-                (main_offset, cross_offset)
+            let cross_available = if axis == FlexAxis::Row {
+                cross.max(minimum_inner_height)
             } else {
-                (cross_offset, main_offset)
+                inner.width
             };
-            self.bound(Rect {
-                x: inner.x + dx as i32,
-                y: inner.y + dy as i32,
-                width: p.width,
-                height: p.height,
-            })?;
-            self.shift_flex_commands(p.start, p.end, dx, dy)?;
-            cursor = self.flex_extent(&[cursor, main, if i + 1 < n { gap } else { 0 }])?;
+            let spare = main_available.saturating_sub(used);
+            let mut cursor = 0;
+            let n = line.len();
+            for (i, p) in line.iter_mut().enumerate() {
+                if axis == FlexAxis::Row
+                    && matches!(align, FlexAlign::Stretch)
+                    && let Some(mut b) = p.block
+                    && b.auto_height
+                    && p.height < cross_available
+                {
+                    b.rect.height =
+                        self.flex_extent(&[b.rect.height, cross_available - p.height])?;
+                    if b.has_positioned_children {
+                        self.out.stats.unsupported_positioning += 1;
+                    }
+                    self.set_block_paint(b)?;
+                    p.height = cross_available;
+                }
+                let (main, c) = if axis == FlexAxis::Row {
+                    (p.width, p.height)
+                } else {
+                    (p.height, p.width)
+                };
+                let main_offset = self.flex_extent(&[cursor, justify.offset(spare, i, n)])?;
+                let cross_spare = cross_available.saturating_sub(c);
+                let cross_offset = match align {
+                    FlexAlign::End => cross_spare,
+                    FlexAlign::Center => cross_spare / 2,
+                    _ => 0,
+                };
+                let (dx, dy) = if axis == FlexAxis::Row {
+                    (main_offset, self.flex_extent(&[consumed, cross_offset])?)
+                } else {
+                    (cross_offset, main_offset)
+                };
+                self.bound(Rect {
+                    x: inner.x + dx as i32,
+                    y: inner.y + dy as i32,
+                    width: p.width,
+                    height: p.height,
+                })?;
+                self.shift_flex_commands(p.start, p.end, dx, dy)?;
+                cursor = self.flex_extent(&[cursor, main, if i + 1 < n { main_gap } else { 0 }])?;
+            }
+            consumed = self.flex_extent(&[
+                consumed,
+                if axis == FlexAxis::Row {
+                    cross_available
+                } else {
+                    main_available
+                },
+            ])?;
         }
-        let consumed = if axis == FlexAxis::Row {
-            cross_available
-        } else {
-            main_available
-        };
+        consumed = consumed.max(minimum_inner_height);
         inner.y += consumed as i32;
         self.bound(Rect {
             x: inner.x,

@@ -282,7 +282,7 @@ fn mobile_measured_row_and_nested_column_keep_real_link_hit() {
 #[test]
 fn nested_flex_and_unsupported_auto_size_or_wrap_fallback_preserve_readability() {
     let (d, p) = render(
-        "<body style='margin:0'><div style='display:flex;width:180px;gap:10px'><div style='display:flex;flex-direction:column;width:80px;gap:5px'><div id=a style='height:15px;background:red'></div><div id=b style='height:15px;background:green'></div></div><div id=c style='width:60px;height:20px;background:blue'></div></div><div style='display:flex;flex-wrap:wrap'><div id=x style='height:20px;background:red'></div><div id=y style='height:20px;background:blue'></div></div><div style='display:flex'><div id=z style='background:green'><div>Complex</div></div><div id=w style='height:20px;background:red'></div></div>",
+        "<body style='margin:0'><div style='display:flex;width:180px;gap:10px'><div style='display:flex;flex-direction:column;width:80px;gap:5px'><div id=a style='height:15px;background:red'></div><div id=b style='height:15px;background:green'></div></div><div id=c style='width:60px;height:20px;background:blue'></div></div><div style='display:flex;flex-wrap:wrap-reverse'><div id=x style='height:20px;background:red'></div><div id=y style='height:20px;background:blue'></div></div><div style='display:flex'><div id=z style='background:green'><div>Complex</div></div><div id=w style='height:20px;background:red'></div></div>",
         360,
         640,
     );
@@ -468,4 +468,165 @@ fn skipped_flex_children_keep_normal_visit_and_depth_budgets() {
         fallback_paint.stats().visited_nodes,
         b.stats().visited_nodes
     );
+}
+
+#[test]
+fn wrapped_rows_use_independent_gaps_natural_height_and_per_line_justify() {
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:flex;flex-wrap:wrap;width:130px;gap:8px 18px;justify-content:space-between;align-items:center'><div id=a style='width:50px;height:20px;background:red'></div><div id=b style='width:50px;height:30px;background:blue'></div><div id=c style='width:100px;height:12px;background:green'></div><div id=e style='width:150px;height:15px;background:red'></div></div><div id=tail style='height:5px;background:blue'></div>",
+        411,
+        587,
+    );
+    assert_eq!(
+        fill(&d, &p, "a", RED),
+        Rect {
+            x: 0,
+            y: 5,
+            width: 50,
+            height: 20
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "b", BLUE),
+        Rect {
+            x: 80,
+            y: 0,
+            width: 50,
+            height: 30
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "c", GREEN),
+        Rect {
+            x: 0,
+            y: 38,
+            width: 100,
+            height: 12
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "e", RED),
+        Rect {
+            x: 0,
+            y: 58,
+            width: 150,
+            height: 15
+        }
+    );
+    assert_eq!(fill(&d, &p, "tail", BLUE).y, 73);
+}
+
+#[test]
+fn mobile_chip_and_card_links_wrap_with_real_hit_geometry() {
+    let markup = "<style>body{margin:0}nav{display:flex;flex-wrap:wrap;width:125px;gap:8px 18px}a{padding:4px;background:red}</style><nav><a href='local:one' id=a>Browser</a><a href='local:two' id=b>Runner</a><a href='local:three' id=c>Tools</a></nav>";
+    let doc = parse(markup);
+    let styles = css::compute(&doc, &[], css::Limits::default()).unwrap();
+    let paint = layout::layout_with_measurer(
+        &doc,
+        &styles,
+        Viewport {
+            width: 411,
+            height: 587,
+        },
+        layout::Limits::default(),
+        &MobileMeasure,
+    )
+    .unwrap();
+    assert_eq!(
+        fill(&doc, &paint, "a", RED),
+        Rect {
+            x: 0,
+            y: 0,
+            width: 64,
+            height: 28
+        }
+    );
+    assert_eq!(
+        fill(&doc, &paint, "b", RED),
+        Rect {
+            x: 0,
+            y: 36,
+            width: 56,
+            height: 28
+        }
+    );
+    assert_eq!(
+        fill(&doc, &paint, "c", RED),
+        Rect {
+            x: 74,
+            y: 36,
+            width: 48,
+            height: 28
+        }
+    );
+    let word = paint
+        .commands()
+        .iter()
+        .find(
+            |c| matches!(c.kind,DrawKind::Text{content,..} if paint.text(content)==Some("Runner")),
+        )
+        .unwrap();
+    assert_eq!(
+        layout::local_anchor_at(
+            &doc,
+            &paint,
+            Scroll { x: 0, y: 0 },
+            word.rect.x + 1,
+            word.rect.y + 1
+        )
+        .unwrap()
+        .page_id,
+        "two"
+    );
+}
+
+#[test]
+fn gap_two_values_column_and_invalid_three_value_cascade() {
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:flex;flex-direction:column;gap:8px 18px;gap:1px 2px 3px'><div id=a style='height:10px;background:red'></div><div id=b style='height:10px;background:blue'></div></div>",
+        411,
+        587,
+    );
+    assert_eq!(fill(&d, &p, "b", BLUE).y - fill(&d, &p, "a", RED).y, 18);
+}
+
+#[test]
+fn wrapped_item_translation_preserves_gradient_and_image_clip_geometry() {
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:flex;flex-wrap:wrap;width:100px;gap:8px 18px'><div style='width:90px;height:20px'></div><div style='width:80px;overflow:hidden'><a href='local:guide'><span style='background:linear-gradient(90deg,#123456 0%,#abcdef 100%);background-clip:text;color:transparent'>Guide</span></a><img width='40' height='30' src='inert.png'></div></div>",
+        411,
+        587,
+    );
+    let word = p
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::GradientText { .. }))
+        .unwrap();
+    assert_eq!(word.rect.y, 28);
+    let owner = match word.kind {
+        DrawKind::GradientText { owner, .. } => owner,
+        _ => unreachable!(),
+    };
+    assert!(p.gradient(owner).is_some());
+    assert_eq!(
+        layout::local_anchor_at(&d, &p, Scroll::default(), word.rect.x + 1, word.rect.y + 1)
+            .unwrap()
+            .page_id,
+        "guide"
+    );
+    let image = p
+        .commands()
+        .iter()
+        .find(|c| {
+            matches!(
+                c.kind,
+                DrawKind::ImagePlaceholder {
+                    clip_proven: true,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(image.rect.y >= 28);
+    assert_eq!(image.rect.width, 40);
 }
