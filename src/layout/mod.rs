@@ -611,6 +611,7 @@ struct Engine<'a> {
     measured_bytes: usize,
     active_flex_items: usize,
     translated_flex_commands: usize,
+    canvas_source: Option<NodeId>,
     limits: Limits,
     out: DisplayList,
 }
@@ -1859,7 +1860,7 @@ impl Engine<'_> {
             .get(id, "background-color")
             .and_then(color)
             .unwrap_or(Color::TRANSPARENT);
-        let fill = if s.visible && bg.3 > 0 {
+        let fill = if s.visible && bg.3 > 0 && self.canvas_source != Some(id) {
             Some(self.push(DrawCommand {
                 node: id,
                 rect: Rect {
@@ -2043,6 +2044,41 @@ pub fn layout_with_measurer(
 ) -> Result<DisplayList, Error> {
     layout_impl(doc, styles, viewport, limits, Some(measure))
 }
+// CSS Backgrounds 3 §2.11: in our solid-color-only HTML subset, root
+// background paints the canvas, or body background when root is transparent.
+// No image/gradient or containment semantics are inferred for unsupported CSS.
+fn canvas_color(doc: &Document, styles: &dyn StyleSource) -> Option<(NodeId, Color)> {
+    let shown = |id: NodeId| {
+        styles.value(id, "display") != Some("none")
+            && doc.node(id).is_some_and(|n| {
+                matches!(&n.kind, NodeKind::Element { attributes,.. }
+                if !attributes.iter().any(|a|a.name=="hidden"))
+            })
+    };
+    let background = |id| {
+        styles
+            .value(id, "background-color")
+            .and_then(color)
+            .unwrap_or(Color::TRANSPARENT)
+    };
+    let root = doc.html();
+    if !shown(root) {
+        return None;
+    }
+    let c = background(root);
+    if c.3 > 0 {
+        return Some((root, c));
+    }
+    let body = doc.body();
+    if doc.node(body).is_some_and(|n| n.parent == Some(root)) && shown(body) {
+        let c = background(body);
+        if c.3 > 0 {
+            return Some((body, c));
+        }
+    }
+    None
+}
+
 fn layout_impl(
     doc: &Document,
     styles: &dyn StyleSource,
@@ -2076,6 +2112,7 @@ fn layout_impl(
     if !doc.validate_links() {
         return Err(Error::InvalidDom);
     }
+    let canvas = canvas_color(doc, styles);
     let mut engine = Engine {
         doc,
         styles,
@@ -2083,6 +2120,7 @@ fn layout_impl(
         measured_bytes: 0,
         active_flex_items: 0,
         translated_flex_commands: 0,
+        canvas_source: canvas.map(|(source, _)| source),
         limits,
         out: DisplayList {
             viewport,
@@ -2092,10 +2130,31 @@ fn layout_impl(
             stats: Stats::default(),
         },
     };
+    // Add the canvas below every element, through the same bounded draw-item
+    // path. The propagated source does not paint a second layer.
+    let canvas_index = if let Some((_, color)) = canvas {
+        Some(engine.push(DrawCommand {
+            node: doc.root(),
+            rect: Rect {
+                x: 0,
+                y: 0,
+                width: viewport.width,
+                height: viewport.height,
+            },
+            kind: DrawKind::Fill(color),
+        })?)
+    } else {
+        None
+    };
     let style = TextStyle::default();
-    let mut flow = Flow::new(0, 0, viewport.width, style, 0);
+    let mut flow = Flow::new(0, 0, viewport.width, style, engine.out.commands.len());
     engine.node(doc.root(), style, &mut flow, 0)?;
     engine.flush(&mut flow, false)?;
+    if let Some(index) = canvas_index {
+        let page = engine.out.page;
+        engine.out.commands[index].rect.width = page.width;
+        engine.out.commands[index].rect.height = page.height;
+    }
     engine.out.stats.draw_items = engine.out.commands.len();
     engine.out.stats.text_bytes = engine.out.text.len();
     engine.out.stats.retained_bytes = engine.retained();

@@ -822,6 +822,32 @@ fn segment(
         return Ok(());
     }
     if name == "background" {
+        // This engine models only the color member of background. Accept one
+        // complete variable reference as a pending color shorthand, with the
+        // same cascade order as background-color. Mixed/gradient/image
+        // expressions remain unsupported (do not invent a color).
+        if contains_var(value) {
+            b.work(value.len().saturating_mul(usize::from(MAX_VAR_DEPTH) + 1))?;
+            if !valid_var_calls(value) {
+                b.stats.ignored_declarations += 1;
+                return Ok(());
+            }
+            if raw.len() > MAX_CUSTOM_VALUE {
+                return Err(Error::Limit("custom property bytes"));
+            }
+            if matches!(var_expr(s, value, 0), VarExpr::Ref { .. }) {
+                return add_variable_decl(
+                    out,
+                    DeclarationKey::Deferred(BackgroundColor),
+                    &raw,
+                    important,
+                    pool,
+                    b,
+                );
+            }
+            b.stats.ignored_declarations += 1;
+            return Ok(());
+        }
         let v = if lower == "none" {
             "transparent"
         } else {
