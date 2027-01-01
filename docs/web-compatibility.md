@@ -1,0 +1,56 @@
+# Web compatibility: measured static-engine baseline
+
+Baseline: source commit `87d3a2d50778bae1bebd1140758f0aab30daef65` (Android HTTPS preview merged). This is an engineering coverage matrix, not a percent of websites that work. No website corpus, pixel-level comparison, complete browser performance, or general WPT pass rate has been measured.
+
+## Reproducible tests
+
+Run:
+
+    cargo test --locked --offline --test conformance -- --nocapture
+
+The original small HTML/CSS cases in `tests/conformance.rs` run **actual** scalar HTML parse, seven-byte chunked automatic parse (require identical DOM), author CSS computation, and CPU layout/display-list construction at 360×640 CSS px. Bounds: source 4 KiB, DOM 256 nodes/depth 32/payload 16 KiB, CSS 4 KiB/250k matching work/256 styles, layout 512 draws/64 KiB retained/8,192 px extent. No external files, script, network, reference fonts, or mutable profile. Geometry assertions use deterministic core text measurement, not Android or desktop pixel rendering.
+
+On Windows the 29 cases executed in 0.01 s (one local test run, not a benchmark), strict targeted Clippy passed:
+
+| Host-independent capability | Pass | Exact known gaps |
+|---|---:|---|
+| HTML tree, character references, attributes | 8 | 3: table foster parenting, formatting reconstruction/adoption agency, select insertion mode |
+| CSS author cascade/selectors | 5 | 4: adjacent sibling, first-child, media width, custom properties |
+| Layout geometry | 4 | 3: flex row, grid columns, absolute positioning |
+| Nonexecuting script/style source suppression | 2 | 0 |
+| Total | 19 | 10 |
+
+Each expected gap includes its exact observed value (e.g. select improperly retained a div; flex children stack; media rule produced default black). It is not ignored or marked conformant. An error, panic, changed output, previously working feature failure, or unexpectedly fixed gap fails CI; when implementation improves, independently verify standard behavior and promote the case to pass in the same fix. Do not change expected standards behavior to match engine output. This tiny set deliberately chooses gaps as well as successes; numbers cannot extrapolate to website market share.
+
+## What the actual browser supports today
+
+The following combines the above **measured** tests with scope from source and existing documented platform tests. "Not measured here" is not a pass and absence is not a defect if explicitly outside the preview scope.
+
+| Area | Measured / implemented | Remaining for ordinary websites |
+|---|---|---|
+| HTML | Above; streaming UTF-8 compact arena, all WHATWG named entities, ordinary raw-text/RCDATA, conservative recovery, implied structure | Full insertion modes, foreign SVG/MathML namespaces/integration, templates, forms, fragment parser, encodings, quirks; differential tree corpus |
+| CSS | Above; basic type/class/ID/attribute/child/descendant, important, inline, inherit/source order; indexed bounded cascade | Full selector semantics, CSS variables and computed values, viewport/media propagation, feature/container queries, author sheets/imports, cascade layers, units/shorthand accuracy |
+| Layout and paint | Above; normal flow, wrapping, dimensions, margins/padding, basic backgrounds/borders and scrolling; desktop has separate shaping/raster/native integration | Flex/Grid, table and inline-block, margin collapse, positioning/sticky/fixed/stacking, floats, overflow/scroll/clip, full line breaking/bidi, scalable compositing; visual reftests |
+| Resources | Windows native static lane has bounded same-origin CSS and selected raster decoders; Android static HTTPS currently renders embedded styles/text only; images/placeholders at the core stage | Bounded resource fetch/decode on Android, stylesheet order, cache/security policy, srcset/picture, SVG, font loading, media |
+| DOM + JS | Existing bounded QuickJS local trusted-fixture realm, retained callback machinery, separate WebMCP approval registry; core DOM read-only/not full browser DOM | Mutable standards DOM, Web IDL and event-loop semantics, async microtasks/tasks, events, navigation/history, fetch, workers, timers, storage, forms; no remote JS before isolation |
+| Security | Android public HTTPS only, TLS hostname verification, DNS/IP/redirect bounds and no cookies/private LAN; Windows restricted static navigation; separate renderer process pilot | Actual hostile-site OS isolation, origin/partition/security principals, CSP, CORS, permissions, credential/cookie lifecycle, safe downloads/process limits; no logins or sensitive use in this preview |
+| Extensions | Isolated local trusted MV3 fixture registry, per-extension realms and limited runtime/storage bridge | Actual extension browser APIs, permission checks/origin isolation, service-worker lifecycle, remote content scripts not enabled; no general Chromium extension compatibility claim |
+| Accessibility | Separate native local accessibility foundation and Android visible-link activation | Accessible names/roles, focus/keyboard, screen-reader trees, semantics/forms, live regions; dedicated real host tests |
+| Web APIs | Not measured by this harness | Fetch/URL/DOM, storage, events, forms, workers, WebSocket, Canvas/WebGL, clipboard/files, media; explicit feature and security tests |
+
+## Standards and test expansion
+
+- [WHATWG HTML parsing](https://html.spec.whatwg.org/multipage/parsing.html): insertion modes, active formatting reconstruction and foster parenting; [CSS Cascade](https://www.w3.org/TR/css-cascade-3/), [Selectors](https://www.w3.org/TR/selectors-4/), [Media Queries](https://www.w3.org/TR/mediaqueries-4/), [Custom Properties](https://www.w3.org/TR/css-variables-1/), [Flexbox](https://www.w3.org/TR/css-flexbox-1/), [Grid](https://www.w3.org/TR/css-grid-1/), [Positioning](https://www.w3.org/TR/css-position-3/).
+- Official [Web Platform Tests](https://web-platform-tests.org/) and [test types](https://web-platform-tests.org/writing-tests/): JavaScript assertion tests require a real document/testharness environment; reftests compare finished rendering against standards-independent reference rendering; crashtests are distinct from conformance. The current native suite is original narrow component testing, not WPT or a substitute.
+- Next: pin a reviewed WPT/html5lib commit, select small tree/tokenizer cases and copy only permitted fixtures with exact upstream license/provenance; build a reference-format adapter, run bounded corpus without JS. Then add CSS geometry/pixel reftests rendered on the same host/font/device with deterministic reference. Stage script WPT only after secure ordinary page execution, correct DOM binding and controlled event loop. Track unsupported explicitly (not skipped silently); publish test IDs, status, engine revision, host, and scope.
+
+## Practical roadmap and component choices
+
+1. **Static compatibility first.** Prioritize valid omitted markup, tables and HTML parser recovery, CSS media queries and variables, actual flex/grid/positioning, text/font consistency, resource loading, responsive pages. Every feature must reduce a known corpus gap and preserve existing security bounds. Add tiny fixtures from reported breakage, not proprietary website source.
+2. **Compare mature Rust building blocks in an isolated branch before writing another complete implementation.**
+   - [html5ever](https://github.com/servo/html5ever) is the Rust WHATWG-oriented parser and tree-builder with TreeSink integration. Candidate: bounded custom arena sink, namespace/context support, input/node/depth limits, compare identical corpus, peak memory and latency; a parser alone cannot supply browser DOM or Web APIs.
+   - [rust-cssparser](https://github.com/servo/rust-cssparser) covers CSS tokenization/component values, not the complete cascade/computed values/layout. Candidate: compare current parser plus styles with its syntax handling, review license/transitive costs.
+   - [Taffy](https://docs.rs/taffy/latest/taffy/) implements block/flex/grid calculation as a Rust layout library. Evaluate with the same geometry fixture and existing text measurer, but it does not supply CSS parsing, browser formatting contexts, full inline layout/positioning/paint or DOM. Do not present a UI layout engine as full web compliance.
+   - [Servo embedding](https://book.servo.org/embedding/overview.html) has genuine Rust web-engine embedding, including [Android ServoView architecture](https://book.servo.org/design-documentation/android.html). This is the strongest candidate for broad standards coverage without OS WebView, not a promise of Chromium parity or a tiny dependency. Evaluate current pinned source, actual WPT results and platform restrictions, build size, licenses, accessibility, engine security, JS/DOM boundary, crash isolation, memory, cold/warm navigation on both Windows and Android. Servo uses a full engine stack rather than only pure Rust components; distinguish Rust-first from a strict all-Rust requirement. Do not adopt or build a large engine during this small test PR.
+3. **Dynamic compatibility is a separate secure milestone.** Existing bounded QuickJS execution is useful for trusted scripts. Embedding an ECMAScript engine does not implement browser API semantics. Design explicit typed realm/origin/navigation identities, OS containment, bounded resource broker and event-loop cancel/teardown before remote scripts. Compare actual standards APIs with a trusted fixture harness; remote JS and credentials remain fail closed until those gates.
+4. **Measure product compatibility and performance separately.** Pin original pages representing docs/news/forms/shop/dashboard and a larger approved public corpus with privacy-preserving captures when legally permitted, independently test same-device reference Chrome/Firefox/Servo. Track load/render correctness, navigation ability, critical interactions, memory RSS/peak, time-to-paint and crashes. Report feature parity context; a static reader that omits JS/images must not be presented as faster than a full browser. Release only capabilities that passed actual host integration and security tests, not just core fixtures.
