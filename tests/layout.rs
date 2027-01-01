@@ -253,7 +253,7 @@ fn hidden_elements_and_non_rendered_script_do_not_paint() {
         .iter()
         .find(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
         .unwrap();
-    let DrawKind::ImagePlaceholder { alt } = image.kind else {
+    let DrawKind::ImagePlaceholder { alt, .. } = image.kind else {
         unreachable!()
     };
     assert_eq!(out.text(alt), Some("local"));

@@ -76,6 +76,39 @@ grep -Fq '1 CSS fetched, 1 CSS applied' "$EVIDENCE/public-homepage.xml" || { dia
 # The mobile details disclosure is initially closed; its hidden route must
 # not be exposed as a rendered, tappable virtual link in the visible area.
 if grep -Fq 'content-desc="Open Products"' "$EVIDENCE/public-homepage.xml"; then diagnostic public-homepage; exit 1; fi
+# The first author raster is below fold. Exercise the real viewport-driven
+# broker by ordinary touch scrolling. The source worker and UI allocation
+# have independent limits; a committed bitmap is not proof of canvas paint.
+pid=$(adb shell pidof "$PACKAGE" | tr -d '\r')
+[[ "$pid" =~ ^[0-9]+$ ]]
+read -r sw sh < <(adb shell wm size | tail -1 | tr -d '\r' | sed -E 's/.*: ([0-9]+)x([0-9]+)/\1 \2/')
+[[ "$sw" =~ ^[0-9]+$ && "$sh" =~ ^[0-9]+$ && "$sw" -ge 400 && "$sh" -ge 700 ]]
+painted=false
+for _ in {1..9}; do
+  adb shell input swipe "$((sw/2))" "$((sh*88/100))" "$((sw/2))" "$((sh*43/100))" 650
+  for _ in {1..12}; do
+    adb logcat -d --pid="$pid" -s SpaceBrowserImage:I '*:S' > "$EVIDENCE/public-image-paint.log"
+    if grep -Eq 'actual canvas raster paint: box=[1-9][0-9]*x[1-9][0-9]* output=[1-9][0-9]*x[1-9][0-9]* retained=[1-9][0-9]*' "$EVIDENCE/public-image-paint.log"; then painted=true; break; fi
+    sleep 1
+  done
+  [[ "$painted" == false ]] || break
+done
+[[ "$painted" == true ]] || { diagnostic public-image; exit 1; }
+python3 - "$EVIDENCE/public-image-paint.log" <<'PYIMAGE'
+import re,sys
+s=open(sys.argv[1]).read()
+commits=re.findall(r'committed isolated raster: encoded=(\d+) source=(\d+)x(\d+) output=(\d+)x(\d+) retained=(\d+) workerPeakKiB=(\d+)',s)
+paints=re.findall(r'actual canvas raster paint: box=(\d+)x(\d+) output=(\d+)x(\d+) retained=(\d+)',s)
+assert 1<=len(commits)<=2 and 1<=len(paints)<=2
+for encoded,sw,sh,w,h,retained,rss in (map(int,c) for c in commits):
+    assert 0<encoded<=256*1024 and 0<sw<=1280 and 0<sh<=1280 and sw*sh<=1_000_000
+    assert 0<w<=512 and 0<h<=512 and w*h*4<=retained<=1024*1024 and rss>0
+for bw,bh,w,h,retained in (map(int,c) for c in paints):
+    assert bw>0 and bh>0 and 0<w<=512 and 0<h<=512 and w*h*4<=retained<=1024*1024
+PYIMAGE
+dump
+cp "$EVIDENCE/current.xml" "$EVIDENCE/public-image.xml"
+adb exec-out screencap -p > "$EVIDENCE/public-image.png"
 click_desc Back
 await_receipt local:home home-after-public-homepage
 address 'http://example.com/'
