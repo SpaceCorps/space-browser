@@ -42,6 +42,7 @@ properties! {
     TextDecorationLine:"text-decoration-line","none",false;
     Opacity:"opacity","1",false;
     Width:"width","auto",false;
+    AspectRatio:"aspect-ratio","auto",false;
     Height:"height","auto",false;
     MinWidth:"min-width","auto",false;
     MinHeight:"min-height","auto",false;
@@ -423,6 +424,7 @@ fn allowed(p: Property, s: &str) -> bool {
         Opacity => {
             number(s, 0.0, 1.0) || s.strip_suffix('%').is_some_and(|v| number(v, 0.0, 100.0))
         }
+        AspectRatio => s == "auto" || super::aspect::parse(s).is_some(),
         Width | Height | MinWidth | MinHeight => {
             matches!(s, "min-content" | "max-content" | "fit-content")
                 || length(s, false, true, true)

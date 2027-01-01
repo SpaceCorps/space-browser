@@ -13,7 +13,8 @@ const MAX_COMMANDS: usize = 4096;
 const MAX_LINKS: usize = 256;
 const MAX_HREF: usize = 2048;
 const MAX_EXTENT: u32 = 32_000;
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const MAX_IMAGE_CANDIDATES: usize = 16;
 const MAGIC: u32 = 0x5342_4131;
 const REMOTE: u32 = 4;
 
@@ -317,8 +318,80 @@ fn decode_sheets<'a>(
     }
     Ok(result)
 }
-/// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
+/// Only an actual painted img can be a host resource candidate. No network
+/// authority is granted here; the host checks the committed document origin.
+fn image_candidate<'a>(
+    doc: &'a html::Document,
+    style: &dyn layout::StyleSource,
+    node: html::NodeId,
+) -> Option<&'a str> {
+    let n = doc.node(node)?;
+    let html::NodeKind::Element { name, attributes } = &n.kind else {
+        return None;
+    };
+    if name != "img"
+        || [
+            "srcset",
+            "sizes",
+            "integrity",
+            "crossorigin",
+            "referrerpolicy",
+            "usemap",
+            "ismap",
+        ]
+        .iter()
+        .any(|a| attribute(attributes, a).is_some())
+    {
+        return None;
+    }
+    let url = attribute(attributes, "src")?.trim();
+    if url.is_empty() || url.len() > MAX_HREF || url.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // Conservative restrictions for unsupported picture/visibility/opacity
+    // and author-hidden content even if the existing layout drew a placeholder.
+    let mut at = Some(node);
+    for _ in 0..96 {
+        let Some(id) = at else { return Some(url) };
+        let entry = doc.node(id)?;
+        let position = style.value(id, "position");
+        let bad_position = !matches!(position, None | Some("static" | "relative"))
+            || (position == Some("relative")
+                && ["top", "right", "bottom", "left"]
+                    .into_iter()
+                    .any(|p| !matches!(style.value(id, p), None | Some("auto" | "0" | "0px"))))
+            || !matches!(style.value(id, "z-index"), None | Some("auto"));
+        let overflow = ["overflow-x", "overflow-y"]
+            .into_iter()
+            .any(|p| !matches!(style.value(id, p), None | Some("visible")));
+        let ambiguous_clip = overflow
+            && (id == node
+                || !matches!(
+                    style.value(id, "display"),
+                    Some("block" | "flex" | "grid" | "list-item")
+                ));
+        if bad_position || ambiguous_clip {
+            return None;
+        }
+        if let html::NodeKind::Element { name, attributes } = &entry.kind
+            && (matches!(name.as_str(), "picture" | "template" | "noscript")
+                || attribute(attributes, "hidden").is_some()
+                || attribute(attributes, "aria-hidden")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                || style
+                    .value(id, "visibility")
+                    .is_some_and(|v| v != "visible")
+                || style.value(id, "opacity").is_some_and(|v| v != "1")
+                || style.value(id, "display").is_some_and(|v| v == "none"))
+        {
+            return None;
+        }
+        at = entry.parent;
+    }
+    None
+}
+/// Packet v3: magic, version, page, viewport width/height, page height, command count, link count,
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow. Kind 4 is a candidate image placeholder with inert source string instead of alt; at most 16, never a request by itself.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -410,7 +483,10 @@ fn render_document(
     ] {
         word(&mut out, v);
     }
-    for command in list.commands() {
+    let image_policy = remote && !fallback && !base_restricted && !list.stats().image_clip_limit && !doc.nodes().iter().any(|n| matches!(&n.kind, html::NodeKind::Element {name,attributes} if name == "meta" && attribute(attributes,"http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy") || v.trim().eq_ignore_ascii_case("content-security-policy-report-only"))));
+    let mut image_count = 0;
+    let mut image_checks = 0;
+    for (index, command) in list.commands().iter().enumerate() {
         let (kind, color, size, content) = match command.kind {
             layout::DrawKind::Fill(c) => (1, rgba(c), 0, ""),
             layout::DrawKind::Text {
@@ -423,8 +499,35 @@ fn render_document(
                 font_px,
                 list.text(content).ok_or("text range")?,
             ),
-            layout::DrawKind::ImagePlaceholder { alt } => {
-                (3, 0xffcbd5e1, 0, list.text(alt).ok_or("image range")?)
+            layout::DrawKind::ImagePlaceholder { alt, clip_proven } => {
+                let candidate = (image_policy
+                    && clip_proven
+                    && image_count < MAX_IMAGE_CANDIDATES
+                    && image_checks < MAX_IMAGE_CANDIDATES
+                    && command.rect.width > 0
+                    && command.rect.height > 0)
+                    .then(|| {
+                        image_checks += 1;
+                        image_candidate(&doc, source, command.node)
+                    })
+                    .flatten();
+                if let Some(url) = candidate.filter(|_| {
+                    let r = command.rect;
+                    list.commands()[index + 1..].iter().all(|later| {
+                        let q = later.rect;
+                        q.width == 0
+                            || q.height == 0
+                            || r.x + r.width as i32 <= q.x
+                            || q.x + q.width as i32 <= r.x
+                            || r.y + r.height as i32 <= q.y
+                            || q.y + q.height as i32 <= r.y
+                    })
+                }) {
+                    image_count += 1;
+                    (4, 0xffcbd5e1, 0, url)
+                } else {
+                    (3, 0xffcbd5e1, 0, list.text(alt).ok_or("image range")?)
+                }
             }
         };
         if out.len().saturating_add(36).saturating_add(content.len()) > MAX_PACKET
@@ -705,6 +808,45 @@ mod tests {
         }
         assert_eq!(at, packet.len());
         commands
+    }
+    #[test]
+    fn image_candidates_are_bounded_and_only_for_rendered_eligible_images() {
+        let page=br#"<p>text</p><img src='/allowed.webp' width='50' height='20'><img hidden src='/hidden.png'><img style='display:none' src='/none.png'><img style='visibility:hidden' src='/invisible.png'><div style='opacity:0'><img src='/transparent.png'></div><picture><img src='/picture.png'></picture><img srcset='alternative.webp 1x' src='/set.png'><img crossorigin src='/cross.png'><img integrity='bad' src='/integrity.png'><img src='/zero.png' width='0' height='0'>"#;
+        let packet = render_remote(page, false, 360, 600, &Measure).unwrap();
+        let candidates: Vec<_> = parse(&packet)
+            .into_iter()
+            .filter(|(k, _, _)| *k == 4)
+            .map(|(_, _, s)| s)
+            .collect();
+        assert_eq!(candidates, ["/allowed.webp"]);
+        for source in [br#"<meta http-equiv='Content-Security-Policy' content='img-src none'><p>text</p><img src='/blocked.png'>"#.as_slice(),br#"<base href='https://example.com'><p>text</p><img src='/blocked.png'>"#.as_slice()] {
+            assert!(parse(&render_remote(source,false,360,600,&Measure).unwrap()).into_iter().all(|(k,_,_)|k!=4));
+        }
+        let mut many = String::from("<p>text</p>");
+        for i in 0..32 {
+            many.push_str(&format!("<img src='/img{i}.png'>"));
+        }
+        assert_eq!(
+            parse(&render_remote(many.as_bytes(), false, 360, 600, &Measure).unwrap())
+                .into_iter()
+                .filter(|(k, _, _)| *k == 4)
+                .count(),
+            MAX_IMAGE_CANDIDATES
+        );
+    }
+    #[test]
+    fn raster_candidate_requires_normal_position_proven_clip_and_no_later_overlap() {
+        let page=br#"<p>text</p><div style='position:relative;overflow:hidden;background:#eee'><img src='/contained.webp' width='50' height='20'></div><div style='position:relative;top:10px'><img src='/shift.png'></div><div style='position:fixed'><img src='/fixed.png'></div><div style='height:10px;overflow:hidden'><img src='/clipped.png' height='200'></div><div style='overflow:hidden;width:10px'><img src='/overflow.png' width='30'></div>"#;
+        let candidates = |source: &[u8]| {
+            parse(&render_remote(source, false, 360, 600, &Measure).unwrap())
+                .into_iter()
+                .filter(|(k, _, _)| *k == 4)
+                .map(|(_, _, s)| s)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(candidates(page), ["/contained.webp"]);
+        let occluded=br#"<p>text</p><div style='position:relative'><img src='/behind.png' width='40' height='40'><div style='position:absolute;left:0;top:0;width:40px;height:40px;background:red'></div></div>"#;
+        assert!(candidates(occluded).is_empty());
     }
     #[test]
     fn native_inline_button_preserves_real_background_text_and_link_identity() {

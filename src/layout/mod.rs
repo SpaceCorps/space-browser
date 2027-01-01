@@ -94,6 +94,9 @@ pub enum DrawKind {
     },
     ImagePlaceholder {
         alt: TextRange,
+        /// True only when every normal-flow clipping block observed by this
+        /// layout pass contains the placeholder on the clipped axes.
+        clip_proven: bool,
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +125,8 @@ pub struct Stats {
     pub unsupported_inline_boxes: usize,
     /// Unsupported positioning kept in the explicitly partial flow fallback.
     pub unsupported_positioning: usize,
+    /// Resource-visibility proof work exhausted; rendering still completes.
+    pub image_clip_limit: bool,
     pub draw_items: usize,
     pub text_bytes: usize,
     /// Retained capacities of this layout's two output arenas, not DOM or process RSS.
@@ -258,7 +263,7 @@ impl DisplayList {
                         svg_text(&mut out, r, text, color, font_px)?;
                     }
                 }
-                DrawKind::ImagePlaceholder { alt } => {
+                DrawKind::ImagePlaceholder { alt, .. } => {
                     svg_rect(&mut out, r, Color(225, 229, 235, 255))?;
                     writeln!(
                         out,
@@ -641,6 +646,7 @@ struct Engine<'a> {
     active_flex_items: usize,
     translated_flex_commands: usize,
     positioned_paint_work: usize,
+    image_clip_work: usize,
     planned_positioned_boxes: usize,
     canvas_source: Option<NodeId>,
     limits: Limits,
@@ -1255,17 +1261,60 @@ impl Engine<'_> {
                 .find(|a| a.name == name)
                 .map(|a| a.value.as_str())
         };
-        let dimension = |p: &'static str, default: u32| {
-            self.len(id, p, f.width, s.font)
-                .or_else(|| {
-                    attr(p)
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .filter(|n| *n <= self.limits.max_extent)
-                })
-                .unwrap_or(default)
+        let authored = |p: &'static str| {
+            attr(p)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n <= self.limits.max_extent)
         };
-        let w = dimension("width", 96);
-        let h = dimension("height", 64);
+        let (aw, ah) = (authored("width"), authored("height"));
+        let (cw, ch) = (
+            self.len(id, "width", f.width, s.font),
+            self.len(id, "height", f.width, s.font),
+        );
+        let authored_ratio = aw
+            .zip(ah)
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| f64::from(w) / f64::from(h));
+        let preferred_ratio = self
+            .get(id, "aspect-ratio")
+            .and_then(crate::css::aspect::parse)
+            .or(authored_ratio);
+        let derive = |n: f64| -> Result<u32, Error> {
+            if !n.is_finite() || n < 0.0 || n > f64::from(self.limits.max_extent) {
+                return Err(Error::Limit("image aspect extent"));
+            }
+            Ok(if n == 0.0 {
+                0
+            } else {
+                n.round().max(1.0) as u32
+            })
+        };
+        let mut w = cw.or(aw).unwrap_or(96);
+        let mut h = ch.or(ah).unwrap_or(64);
+        // A single definite height derives an auto width from the known
+        // authored/preferred ratio. Width constraints still apply afterward.
+        if cw.is_none()
+            && ch.is_some()
+            && let Some(ratio) = preferred_ratio
+        {
+            w = derive(f64::from(h) * ratio)?;
+        }
+        let unconstrained_width = w;
+        if let Some(max) = self.len(id, "max-width", f.width, s.font) {
+            w = w.min(max);
+        }
+        if let Some(min) = self.len(id, "min-width", f.width, s.font) {
+            w = w.max(min);
+        }
+        // A definite CSS width or a width clamped by min/max-width derives its
+        // auto height from the preferred ratio. If neither dimension changes,
+        // retain both authored dimensions. An explicitly sized height wins.
+        if ch.is_none()
+            && (cw.is_some() || w != unconstrained_width || ah.is_none())
+            && let Some(ratio) = preferred_ratio
+        {
+            h = derive(f64::from(w) / ratio)?;
+        }
         if f.pending_space && f.used > 0 {
             let a = if self.measure.is_some() {
                 self.measured_width(" ", s.font)?
@@ -1296,7 +1345,10 @@ impl Engine<'_> {
             self.push(DrawCommand {
                 node: id,
                 rect: r,
-                kind: DrawKind::ImagePlaceholder { alt: range },
+                kind: DrawKind::ImagePlaceholder {
+                    alt: range,
+                    clip_proven: true,
+                },
             })?;
         }
         Ok(())
@@ -3062,6 +3114,46 @@ impl Engine<'_> {
         };
         let clip_x = matches!(self.get(id, "overflow-x"), Some("hidden" | "clip"));
         let clip_y = matches!(self.get(id, "overflow-y"), Some("hidden" | "clip"));
+        // A resource candidate may depend on normal-flow clipping even when
+        // this pilot still paints overflow. Prove containment against the
+        // actual padding box, without changing existing placeholder paint.
+        let scroll_clip = ["overflow-x", "overflow-y"]
+            .into_iter()
+            .any(|p| matches!(self.get(id, p), Some("auto" | "scroll")));
+        if clip_x || clip_y || scroll_clip {
+            let count = self.out.commands.len() - content_start;
+            if self
+                .image_clip_work
+                .checked_add(count)
+                .is_none_or(|v| v > MAX_POSITIONED_PAINT_WORK)
+            {
+                self.out.stats.image_clip_limit = true;
+            } else if !self.out.stats.image_clip_limit {
+                self.image_clip_work += count;
+                // Fixed/max-height clipping is not fully represented by the
+                // pilot's height-as-minimum path. Root overflow and sub-scroll
+                // containers are also ambiguous: never authorize those.
+                let ambiguous = scroll_clip
+                    || matches!(tag, "html" | "body")
+                    || !matches!(self.get(id, "height"), None | Some("auto"))
+                    || !matches!(self.get(id, "max-height"), None | Some("none"));
+                for command in &mut self.out.commands[content_start..] {
+                    if let DrawKind::ImagePlaceholder {
+                        ref mut clip_proven,
+                        ..
+                    } = command.kind
+                    {
+                        let r = command.rect;
+                        if ambiguous
+                            || (clip_x && (r.x < containing.x || r.right() > containing.right()))
+                            || (clip_y && (r.y < containing.y || r.bottom() > containing.bottom()))
+                        {
+                            *clip_proven = false;
+                        }
+                    }
+                }
+            }
+        }
         let mut cursor = content_start;
         for item in plan.items {
             let start = self.out.commands.len();
@@ -3233,6 +3325,7 @@ fn layout_impl(
         active_flex_items: 0,
         translated_flex_commands: 0,
         positioned_paint_work: 0,
+        image_clip_work: 0,
         planned_positioned_boxes: 0,
         canvas_source: canvas.map(|(source, _)| source),
         limits,

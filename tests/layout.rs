@@ -253,7 +253,7 @@ fn hidden_elements_and_non_rendered_script_do_not_paint() {
         .iter()
         .find(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
         .unwrap();
-    let DrawKind::ImagePlaceholder { alt } = image.kind else {
+    let DrawKind::ImagePlaceholder { alt, .. } = image.kind else {
         unreachable!()
     };
     assert_eq!(out.text(alt), Some("local"));
@@ -938,4 +938,86 @@ fn inline_atomic_count_and_preflight_are_bounded() {
     let out = layout::layout(&doc, &style, vp(411, 587), Limits::default()).unwrap();
     assert_eq!(out.stats().inline_boxes, 0);
     assert_eq!(out.stats().unsupported_inline_boxes, 1);
+}
+
+#[test]
+fn authored_image_width_constraint_preserves_real_ratio() {
+    let (_, out) = styled_layout(
+        "<body style='margin:0'><img width='1180' height='760' style='display:block;width:100%;max-width:320px;height:auto' src='/same-origin.webp' alt='Original ratio'><p style='margin:0'>After</p>",
+    );
+    let image = out
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
+        .unwrap();
+    assert_eq!(
+        image.rect,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 206
+        }
+    );
+    assert_eq!(
+        text_runs(&out)
+            .into_iter()
+            .find(|(t, _)| *t == "After")
+            .unwrap()
+            .1
+            .y,
+        206
+    );
+}
+
+#[test]
+fn explicit_image_aspect_ratio_padding_free_subset_and_fixed_dimensions() {
+    let (_, out) = styled_layout(
+        "<body style='margin:0'><img style='display:block;width:100%;max-width:320px;height:auto;aspect-ratio:16/10;aspect-ratio:0/5' width='1180' height='760' alt='Preferred'><img style='display:block;width:100px;height:60px;aspect-ratio:2/1' width='1180' height='760' alt='Explicit'><img style='display:block;height:50px;width:auto;aspect-ratio:2/1' alt='Width'><img style='display:block;max-width:100px' width='300' height='150' alt='Clamped'></body>",
+    );
+    let rects: Vec<_> = out
+        .commands()
+        .iter()
+        .filter_map(|c| {
+            if let DrawKind::ImagePlaceholder { .. } = c.kind {
+                Some(c.rect)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        rects
+            .iter()
+            .map(|r| (r.width, r.height))
+            .collect::<Vec<_>>(),
+        vec![(320, 200), (100, 60), (100, 50), (100, 50)]
+    );
+}
+
+#[test]
+fn image_aspect_derived_extent_is_bounded_and_no_hidden_placeholder() {
+    let doc = parse("<img style='width:100%;aspect-ratio:1/1000' alt='Extreme'>");
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    assert!(matches!(
+        layout::layout(
+            &doc,
+            &style,
+            vp(411, 587),
+            Limits {
+                max_extent: 32000,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::Limit("image aspect extent"))
+    ));
+    let (_, out) = styled_layout(
+        "<div hidden><img width='1180' height='760' style='width:100%;height:auto'></div><img style='display:none;width:100%' width='1180' height='760'><img width='100' height='50' style='width:0;height:auto'>",
+    );
+    assert!(
+        !out.commands()
+            .iter()
+            .any(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
+    );
 }

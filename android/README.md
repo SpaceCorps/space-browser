@@ -66,3 +66,36 @@ tests malformed/MIME/encoded/source-dimension/source-pixel/stale/deadline reject
 sandbox or permission to enable remote script/image resources. Verify the
 actual emulator fixture before relying on the service. The instrumentation
 APK is not an official release artifact or user delivery.
+
+### Visible same-origin static raster (bounded preview)
+
+The native Rust paint packet marks at most 16 actual laid-out, eligible
+`img` placeholders (at most 16 bounded candidate-policy walks) with an inert source string. The Android UI considers
+only those intersecting its live visible rectangle, only on the current
+committed remote document and author-style pass. Base URL / CSP meta or
+response policy, hidden / opacity / picture / srcset / integrity / explicit
+credential or referrer attributes, unsupported source types, and cross-origin
+URLs deny automatic loading. Normal-flow clipping must be proved against
+actual auto-height block padding bounds on clipped axes; ambiguous fixed
+or max-height clipping, nested scroll containers, root clipping, unsupported
+positioning on the candidate ancestry, unresolved clipping proof budget,
+and any later intersecting paint deny resource eligibility. Relative zero
+insets remain normal-flow. The host independently rejects later overlap
+before viewport intersection. This conservative policy intentionally skips
+some visible images and does not imply full CSS visibility/stacking support. Only explicit public HTTPS PNG/JPEG/WebP paths,
+the existing pinned DNS/TLS transport, identity responses of matching raster
+MIME, 256 KiB encoded maximum, same-origin redirects (at most two) and a
+shared six-second network phase are accepted. No external images in CSS,
+SVG decoding, cookies, credentials, scripts or background prefetch.
+
+A single bounded worker submits at most two attempts per page generation to
+the isolated Rust decoder. Decoded source stays in the isolated process;
+only validated RGBA (up to 512 axes and 1 MiB) reaches the browser. The
+current-view bitmap allocation sum is at most 1 MiB across at most two
+slots. A second oversized result is skipped rather than increasing the
+retention cap. Bitmap conversion uses a bounded single row; temporary
+encoded/transport/decoded buffers have independent limits and are not
+counted as retained bitmaps or represented as a process-wide RSS quota.
+Navigation/reflow cancels work, checks generation and exact frame before
+commit, and releases retained bitmaps; no decoded pixels in history or
+persistent image cache. Unsupported/rejected images remain placeholders.
