@@ -1540,10 +1540,10 @@ fn ua_display(tag: &str) -> &'static str {
         "head" | "title" | "base" | "link" | "meta" | "style" | "script" | "template"
         | "noscript" => "none",
         "html" | "body" | "address" | "article" | "aside" | "blockquote" | "div" | "dl" | "dt"
-        | "dd" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3"
-        | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "main" | "menu" | "nav" | "ol"
-        | "p" | "pre" | "section" | "ul" => "block",
-        "li" => "list-item",
+        | "dd" | "details" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1"
+        | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "main" | "menu"
+        | "nav" | "ol" | "p" | "pre" | "section" | "ul" => "block",
+        "li" | "summary" => "list-item",
         "table" => "table",
         "caption" => "table-caption",
         "tr" => "table-row",

@@ -1270,6 +1270,11 @@ impl Engine<'_> {
         }
         Ok(())
     }
+    // A details disclosure is closed by default. HTML boolean attributes use
+    // presence, not the spelling of their value (open="false" is still open).
+    fn closed_details(&self, id: NodeId) -> bool {
+        matches!(self.doc.node(id).map(|node| &node.kind), Some(NodeKind::Element { name, attributes }) if name == "details" && !attributes.iter().any(|a| a.name == "open"))
+    }
     fn children(
         &mut self,
         id: NodeId,
@@ -1277,6 +1282,23 @@ impl Engine<'_> {
         f: &mut Flow,
         depth: usize,
     ) -> Result<(), Error> {
+        if self.closed_details(id) {
+            // Only the first direct summary is the closed disclosure's visible
+            // content, even if malformed markup places other children before it.
+            // Count each scanned sibling against the same visit/depth budget.
+            // Hidden subtrees never get paint commands or link hit targets.
+            for child in self.doc.children(id) {
+                self.check_visits(1, depth + 1)?;
+                let node = self.doc.node(child).ok_or(Error::InvalidDom)?;
+                if matches!(&node.kind, NodeKind::Element { name, .. } if name == "summary") {
+                    return self.node(child, style, f, depth + 1);
+                }
+                self.visit(depth + 1)?;
+            }
+            // The UA supplies a default summary when the document omits one.
+            // This is a static text fallback, not an interactive control.
+            return self.text(id, "Details", style, f);
+        }
         for child in self.doc.children(id) {
             self.node(child, style, f, depth + 1)?;
         }
@@ -1390,6 +1412,11 @@ impl Engine<'_> {
         style: TextStyle,
         depth: usize,
     ) -> Result<Option<u32>, Error> {
+        // Do not infer the auto width of a closed disclosure from hidden contents.
+        // The narrow flex subset falls back to actual visible normal flow instead.
+        if self.closed_details(id) {
+            return Ok(None);
+        }
         // Only direct children are examined, never a recursive speculative layout.
         // Check the next level before inspecting it, just as ordinary flow will.
         if self
@@ -2179,7 +2206,11 @@ impl Engine<'_> {
             } else {
                 0
             });
+        // The closed disclosure has only one visible summary (or a default
+        // generated one). Do not let flex/grid planners inspect the hidden
+        // children as items; use this subset's normal-flow fallback.
         let formatted = match self.get(id, "display") {
+            _ if self.closed_details(id) => false,
             Some("flex") => self.flex_children(
                 id,
                 s,
