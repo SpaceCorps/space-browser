@@ -11,6 +11,8 @@ import javax.net.ssl.*;
 /** A bounded, explicit top-level HTTPS transport. No WebView, cookies, proxy, auth or local access. */
 final class SafeHttps {
     static final int MAX_BODY = 512 * 1024, MAX_URL = 2048;
+    static final int MAX_CSS = 32 * 1024, MAX_CSS_REQUESTS=2;
+    static final long CSS_PHASE_MS=6000;
     private static final int MAX_HEADERS = 32 * 1024, MAX_LINE = 8192, MAX_REDIRECTS = 4;
     private static final long TOTAL_MS = 25000;
     private static final ThreadPoolExecutor DNS = new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,
@@ -23,8 +25,11 @@ final class SafeHttps {
     static final class Document {
         final URI uri;
         final byte[] utf8;
-        final boolean plain;
-        Document(URI uri,byte[] utf8,boolean plain){this.uri=uri;this.utf8=utf8;this.plain=plain;}
+        final boolean plain, csp;
+        final byte[] sheets;
+        Document(URI uri,byte[] utf8,boolean plain,boolean csp){this(uri,utf8,plain,csp,new byte[0]);}
+        Document(URI uri,byte[] utf8,boolean plain,boolean csp,byte[] sheets){this.uri=uri;this.utf8=utf8;this.plain=plain;this.csp=csp;this.sheets=sheets;}
+        Document withSheets(byte[] data){return new Document(uri,utf8,plain,csp,data);}
     }
     /** Cancellation closes the actual socket; bounded DNS work is not duplicated. */
     static final class Cancel {
@@ -32,7 +37,8 @@ final class SafeHttps {
         private Socket socket;
         synchronized void bind(Socket next) throws IOException {if(cancelled){next.close();throw new InterruptedIOException("Cancelled");}socket=next;}
         synchronized void clear(Socket current){if(socket==current||socket!=null&&socket.isClosed())socket=null;}
-        synchronized void stop(){cancelled=true;if(socket!=null)try{socket.close();}catch(IOException ignored){}}
+        synchronized void closeSocket(){if(socket!=null)try{socket.close();}catch(IOException ignored){}}
+        synchronized void stop(){cancelled=true;closeSocket();}
         synchronized void timeout(){timedOut=true;stop();}
         synchronized void check() throws InterruptedIOException {if(timedOut)throw new SocketTimeoutException("Page time limit.");if(cancelled||Thread.currentThread().isInterrupted())throw new InterruptedIOException("Cancelled");}
     }
@@ -90,14 +96,31 @@ final class SafeHttps {
         try{URI uri=canonical(first);Set<URI> visited=new HashSet<>();
             for(int hops=0;hops<=MAX_REDIRECTS;hops++){
                 cancel.check();remaining(deadline);if(!visited.add(uri))throw new Refused("Redirect loop.");
-                Response response=fetchOne(uri,deadline,cancel);cancel.check();remaining(deadline);
+                Response response=fetchOne(uri,deadline,cancel,false);cancel.check();remaining(deadline);
                 if(response.redirect!=null){if(hops==MAX_REDIRECTS)throw new Refused("Redirect limit.");uri=link(uri,response.redirect);continue;}
                 Document document=decode(uri,response);cancel.check();remaining(deadline);return document;
             }
             throw new Refused("Redirect limit.");
         }finally{watchdog.cancel(false);}
     }
-    private static Response fetchOne(URI uri,long deadline,Cancel cancel) throws IOException {
+    static long cssDeadline(){return System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(CSS_PHASE_MS);}
+    static URI cssAddress(URI document,String href) throws Refused {
+        URI destination=link(document,href);
+        if(!canonical(document).getHost().equals(destination.getHost()))throw new Refused("Cross-origin stylesheet refused.");
+        return destination;
+    }
+    static byte[] fetchCss(URI document, String href, long deadline, Cancel cancel) throws IOException {
+        URI uri=cssAddress(document,href);Set<URI> visited=new HashSet<>();
+        long nanos=deadline-System.nanoTime();if(nanos<=0)throw new SocketTimeoutException("Stylesheet phase limit.");
+        ScheduledFuture<?> watchdog=WATCHDOG.schedule(cancel::closeSocket,nanos,TimeUnit.NANOSECONDS);
+        try{for(int hops=0;hops<=2;hops++){
+            cancel.check();remaining(deadline);if(!visited.add(uri))throw new Refused("Stylesheet redirect loop.");
+            Response response=fetchOne(uri,deadline,cancel,true);cancel.check();remaining(deadline);
+            if(response.redirect!=null){if(hops==2)throw new Refused("Stylesheet redirect limit.");uri=cssAddress(document,link(uri,response.redirect).toString());continue;}
+            byte[] data=decodeText(response,MAX_CSS);cancel.check();remaining(deadline);return data;
+        }throw new Refused("Stylesheet redirect limit.");}finally{watchdog.cancel(false);}
+    }
+    private static Response fetchOne(URI uri,long deadline,Cancel cancel,boolean css) throws IOException {
         InetAddress[] ips=resolve(uri.getHost(),deadline,cancel);IOException failure=null;
         for(InetAddress ip:ips){
             cancel.check();Socket raw=new Socket(Proxy.NO_PROXY);cancel.bind(raw);
@@ -113,9 +136,9 @@ final class SafeHttps {
                     tls.setSoTimeout(remaining(deadline));tls.startHandshake();cancel.check();remaining(deadline);
                     // HTTPS endpoint identification runs during startHandshake with the platform trust managers.
                     String target=uri.getRawPath()+(uri.getRawQuery()==null?"":"?"+uri.getRawQuery());
-                    String request="GET "+target+" HTTP/1.1\r\nHost: "+uri.getHost()+"\r\nUser-Agent: SpaceBrowser-Android/0.1\r\nAccept: text/html, text/plain;q=0.9\r\nAccept-Encoding: gzip, identity\r\nConnection: close\r\n\r\n";
+                    String request="GET "+target+" HTTP/1.1\r\nHost: "+uri.getHost()+"\r\nUser-Agent: SpaceBrowser-Android/0.1\r\nAccept: "+(css?"text/css":"text/html, text/plain;q=0.9")+"\r\nAccept-Encoding: gzip, identity\r\nConnection: close\r\n\r\n";
                     tls.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));tls.getOutputStream().flush();
-                    return response(new BufferedInputStream(tls.getInputStream(),8192),deadline,cancel);
+                    return response(new BufferedInputStream(tls.getInputStream(),8192),deadline,cancel,css);
                 }
             }catch(SSLException e){cancel.check();throw new IOException("TLS verification or negotiation failed.",e);}catch(Refused e){throw e;}catch(IOException e){cancel.check();remaining(deadline);failure=e;}
             finally{try{raw.close();}catch(IOException ignored){}cancel.clear(raw);}
@@ -123,39 +146,42 @@ final class SafeHttps {
         throw new IOException("Public HTTPS connection failed.",failure);
     }
     private static final class Response {
-        final String redirect,type,encoding;final byte[] body;
-        Response(String redirect,String type,String encoding,byte[] body){this.redirect=redirect;this.type=type;this.encoding=encoding;this.body=body;}
+        final String redirect,type,encoding;final byte[] body;final boolean csp;
+        Response(String redirect,String type,String encoding,byte[] body,boolean csp){this.redirect=redirect;this.type=type;this.encoding=encoding;this.body=body;this.csp=csp;}
     }
     private static final class Reader {
-        final InputStream in;final long deadline;final Cancel cancel;
-        Reader(InputStream in,long deadline,Cancel cancel){this.in=in;this.deadline=deadline;this.cancel=cancel;}
+        final InputStream in;final long deadline;final Cancel cancel;final int cap;
+        Reader(InputStream in,long deadline,Cancel cancel,int cap){this.in=in;this.deadline=deadline;this.cancel=cancel;this.cap=cap;}
         void check() throws IOException{cancel.check();remaining(deadline);}
         int read() throws IOException{check();return in.read();}
         String line(int max) throws IOException {ByteArrayOutputStream out=new ByteArrayOutputStream();while(out.size()<=max){int v=read();if(v<0)throw new EOFException("Truncated response.");if(v=='\r'){if(read()!='\n')throw new Refused("Invalid HTTP line.");return out.toString("ISO-8859-1");}if(v=='\n'||v==0||v<32&&v!='\t'||v==127)throw new Refused("Invalid HTTP line.");out.write(v);}throw new Refused("HTTP line limit.");}
-        void bytes(ByteArrayOutputStream out,int count) throws IOException {if(count<0||count>MAX_BODY-out.size())throw new Refused("Page exceeds preview size limit.");byte[] b=new byte[Math.min(8192,Math.max(1,count))];while(count>0){check();int n=in.read(b,0,Math.min(count,b.length));if(n<0)throw new EOFException("Truncated response.");if(n==0)continue;out.write(b,0,n);count-=n;}}
-        byte[] untilClose() throws IOException{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];for(;;){check();int n=in.read(b);if(n<0)return out.toByteArray();if(n>MAX_BODY-out.size())throw new Refused("Page exceeds preview size limit.");out.write(b,0,n);}}
+        void bytes(ByteArrayOutputStream out,int count) throws IOException {if(count<0||count>cap-out.size())throw new Refused("Page exceeds preview size limit.");byte[] b=new byte[Math.min(8192,Math.max(1,count))];while(count>0){check();int n=in.read(b,0,Math.min(count,b.length));if(n<0)throw new EOFException("Truncated response.");if(n==0)continue;out.write(b,0,n);count-=n;}}
+        byte[] untilClose() throws IOException{ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];for(;;){check();int n=in.read(b);if(n<0)return out.toByteArray();if(n>cap-out.size())throw new Refused("Page exceeds preview size limit.");out.write(b,0,n);}}
     }
-    private static Map<String,String> headers(Reader r) throws IOException {Map<String,String> h=new HashMap<>();int size=0;for(int n=0;n<100;n++){String line=r.line(MAX_LINE);size+=line.length()+2;if(size>MAX_HEADERS)throw new Refused("HTTP header limit.");if(line.isEmpty())return h;int colon=line.indexOf(':');if(colon<=0||!line.substring(0,colon).matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+"))throw new Refused("Malformed header.");String name=line.substring(0,colon).toLowerCase(Locale.ROOT),value=line.substring(colon+1).trim();if(name.equals("content-length")||name.equals("transfer-encoding")||name.equals("content-type")||name.equals("content-encoding")||name.equals("location")){if(h.put(name,value)!=null)throw new Refused("Ambiguous HTTP header.");}}throw new Refused("HTTP header count limit.");}
-    private static Response response(InputStream input,long deadline,Cancel cancel) throws IOException {
-        Reader r=new Reader(input,deadline,cancel);int status=0;Map<String,String> h=null;
+    private static Map<String,String> headers(Reader r) throws IOException {Map<String,String> h=new HashMap<>();int size=0;for(int n=0;n<100;n++){String line=r.line(MAX_LINE);size+=line.length()+2;if(size>MAX_HEADERS)throw new Refused("HTTP header limit.");if(line.isEmpty())return h;int colon=line.indexOf(':');if(colon<=0||!line.substring(0,colon).matches("[!#$%&'*+.^_`|~0-9A-Za-z-]+"))throw new Refused("Malformed header.");String name=line.substring(0,colon).toLowerCase(Locale.ROOT),value=line.substring(colon+1).trim();if(name.equals("content-security-policy")||name.equals("content-security-policy-report-only")){h.put("csp-present","yes");}else if(name.equals("content-length")||name.equals("transfer-encoding")||name.equals("content-type")||name.equals("content-encoding")||name.equals("location")){if(h.put(name,value)!=null)throw new Refused("Ambiguous HTTP header.");}}throw new Refused("HTTP header count limit.");}
+    private static Response response(InputStream input,long deadline,Cancel cancel,boolean css) throws IOException {
+        int cap=css?MAX_CSS:MAX_BODY;Reader r=new Reader(input,deadline,cancel,cap);int status=0;Map<String,String> h=null;
         for(int i=0;i<3;i++){String line=r.line(2048);if(!line.matches("HTTP/1\\.[01] [1-5][0-9][0-9]( .*)?"))throw new Refused("Unsupported HTTP response.");status=Integer.parseInt(line.substring(9,12));h=headers(r);if(status>=200)break;if(status==101)throw new Refused("Protocol upgrade refused.");}
-        if(status==301||status==302||status==303||status==307||status==308){String redirect=h.get("location");if(redirect==null||redirect.length()>MAX_URL)throw new Refused("Invalid redirect.");return new Response(redirect,null,null,null);}
+        if(status==301||status==302||status==303||status==307||status==308){String redirect=h.get("location");if(redirect==null||redirect.length()>MAX_URL)throw new Refused("Invalid redirect.");return new Response(redirect,null,null,null,false);}
         if(status<200||status>=300)throw new Refused("HTTP status "+status+".");
         String type=h.get("content-type"),encoding=h.get("content-encoding"),te=h.get("transfer-encoding"),cl=h.get("content-length");
         if(type==null||encoding!=null&&!encoding.equalsIgnoreCase("identity")&&!encoding.equalsIgnoreCase("gzip"))throw new Refused("Unsupported response encoding or type.");
-        String mime=type.split(";",2)[0].trim().toLowerCase(Locale.ROOT);if(!mime.equals("text/html")&&!mime.equals("text/plain")&&!mime.equals("application/xhtml+xml"))throw new Refused("Only HTML and plain text pages are supported.");
+        String mime=type.split(";",2)[0].trim().toLowerCase(Locale.ROOT);if(css?!mime.equals("text/css"):!mime.equals("text/html")&&!mime.equals("text/plain")&&!mime.equals("application/xhtml+xml"))throw new Refused("Unsupported response MIME.");
         ByteArrayOutputStream out=new ByteArrayOutputStream();
-        if(te!=null){if(!te.equalsIgnoreCase("chunked")||cl!=null)throw new Refused("Ambiguous HTTP body framing.");int chunks=0;for(;;){if(++chunks>16384)throw new Refused("HTTP chunk limit.");String length=r.line(1024).split(";",2)[0];if(!length.matches("[0-9a-fA-F]{1,8}"))throw new Refused("Invalid HTTP chunk.");long n=Long.parseLong(length,16);if(n==0){headers(r);break;}if(n>MAX_BODY-out.size())throw new Refused("Page exceeds preview size limit.");r.bytes(out,(int)n);if(r.read()!='\r'||r.read()!='\n')throw new Refused("Invalid HTTP chunk ending.");}}
-        else if(cl!=null){if(!cl.matches("[0-9]{1,8}"))throw new Refused("Invalid body length.");long n=Long.parseLong(cl);if(n>MAX_BODY)throw new Refused("Page exceeds preview size limit.");r.bytes(out,(int)n);}
-        else return new Response(null,type,encoding,r.untilClose());
-        return new Response(null,type,encoding,out.toByteArray());
+        if(te!=null){if(!te.equalsIgnoreCase("chunked")||cl!=null)throw new Refused("Ambiguous HTTP body framing.");int chunks=0;for(;;){if(++chunks>16384)throw new Refused("HTTP chunk limit.");String length=r.line(1024).split(";",2)[0];if(!length.matches("[0-9a-fA-F]{1,8}"))throw new Refused("Invalid HTTP chunk.");long n=Long.parseLong(length,16);if(n==0){headers(r);break;}if(n>cap-out.size())throw new Refused("Page exceeds preview size limit.");r.bytes(out,(int)n);if(r.read()!='\r'||r.read()!='\n')throw new Refused("Invalid HTTP chunk ending.");}}
+        else if(cl!=null){if(!cl.matches("[0-9]{1,8}"))throw new Refused("Invalid body length.");long n=Long.parseLong(cl);if(n>cap)throw new Refused("Page exceeds preview size limit.");r.bytes(out,(int)n);}
+        else return new Response(null,type,encoding,r.untilClose(),h.containsKey("csp-present"));
+        return new Response(null,type,encoding,out.toByteArray(),h.containsKey("csp-present"));
     }
-    private static Document decode(URI uri,Response r) throws IOException {
-        String[] parts=r.type.split(";");String type=parts[0].trim().toLowerCase(Locale.ROOT);if(!type.equals("text/html")&&!type.equals("text/plain")&&!type.equals("application/xhtml+xml"))throw new Refused("Only HTML and plain text pages are supported.");
+    private static Document decode(URI uri,Response r) throws IOException {return new Document(uri,decodeText(r,MAX_BODY),r.type.split(";",2)[0].trim().equalsIgnoreCase("text/plain"),r.csp);}
+    private static byte[] decodeText(Response r,int cap) throws IOException {
+        if(r.redirect!=null||r.type==null||r.body==null)throw new Refused("Missing response content.");
+        String[] parts=r.type.split(";");
         Charset cs=StandardCharsets.UTF_8;boolean found=false;for(int i=1;i<parts.length;i++){String[] p=parts[i].trim().split("=",2);if(p.length==2&&p[0].trim().equalsIgnoreCase("charset")){if(found)throw new Refused("Ambiguous charset.");found=true;String name=p[1].trim().replace("\"","").toLowerCase(Locale.ROOT);if(name.equals("utf-8")||name.equals("utf8"))cs=StandardCharsets.UTF_8;else if(name.equals("us-ascii"))cs=StandardCharsets.US_ASCII;else if(name.equals("iso-8859-1")||name.equals("windows-1252"))cs=Charset.forName("windows-1252");else throw new Refused("Unsupported page charset.");}}
-        byte[] body=r.body;if("gzip".equalsIgnoreCase(r.encoding)){try(java.util.zip.GZIPInputStream gz=new java.util.zip.GZIPInputStream(new ByteArrayInputStream(body))){ByteArrayOutputStream decoded=new ByteArrayOutputStream();byte[] buffer=new byte[8192];for(int n;(n=gz.read(buffer))!=-1;){if(n>MAX_BODY-decoded.size())throw new Refused("Decoded page exceeds preview size limit.");decoded.write(buffer,0,n);}body=decoded.toByteArray();}}
-        try{String text=cs.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(body)).toString();if(text.startsWith("\ufeff"))text=text.substring(1);byte[] bytes=text.getBytes(StandardCharsets.UTF_8);if(bytes.length==0||bytes.length>MAX_BODY)throw new Refused("Empty or oversized page.");return new Document(uri,bytes,type.equals("text/plain"));}catch(CharacterCodingException e){throw new Refused("Page text is not valid supported encoding.");}
+        byte[] body=r.body;if("gzip".equalsIgnoreCase(r.encoding)){try(java.util.zip.GZIPInputStream gz=new java.util.zip.GZIPInputStream(new ByteArrayInputStream(body))){ByteArrayOutputStream decoded=new ByteArrayOutputStream();byte[] buffer=new byte[8192];for(int n;(n=gz.read(buffer))!=-1;){if(n>cap-decoded.size())throw new Refused("Decoded page exceeds preview size limit.");decoded.write(buffer,0,n);}body=decoded.toByteArray();}}
+        try{String text=cs.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(body)).toString();if(text.startsWith("\ufeff"))text=text.substring(1);byte[] bytes=text.getBytes(StandardCharsets.UTF_8);if(bytes.length==0||bytes.length>cap)throw new Refused("Empty or oversized page.");return bytes;}catch(CharacterCodingException e){throw new Refused("Page text is not valid supported encoding.");}
     }
     // Pure parser entry point for deterministic bounded HTTP fixtures; no connection.
-    static Document testResponse(URI uri,byte[] wire) throws IOException {return decode(uri,response(new ByteArrayInputStream(wire),System.nanoTime()+TimeUnit.SECONDS.toNanos(5),new Cancel()));}
+    static Document testResponse(URI uri,byte[] wire) throws IOException {return decode(uri,response(new ByteArrayInputStream(wire),System.nanoTime()+TimeUnit.SECONDS.toNanos(5),new Cancel(),false));}
+    static byte[] testCssResponse(byte[] wire) throws IOException {return decodeText(response(new ByteArrayInputStream(wire),System.nanoTime()+TimeUnit.SECONDS.toNanos(5),new Cancel(),true),MAX_CSS);}
 }

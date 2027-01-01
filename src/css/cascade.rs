@@ -569,6 +569,76 @@ fn segment(
     }
     let raw = canonical(s, value);
     let lower = raw.to_ascii_lowercase();
+    if name == "font" {
+        if wide(&lower) {
+            for p in [FontStyle, FontWeight, FontSize, LineHeight, FontFamily] {
+                add_decl(out, p, &lower, important, pool, b)?;
+            }
+            return Ok(());
+        }
+        // Optional normal/italic/oblique and weight, then mandatory size,
+        // optional /line-height and a syntactically valid family list.
+        let mut i = 0;
+        let mut style = "normal".to_owned();
+        let mut weight = "normal".to_owned();
+        let mut seen_style = false;
+        let mut seen_weight = false;
+        let mut size = None;
+        while i < value.len() {
+            if syntax::space(&value[i]) {
+                i += 1;
+                continue;
+            }
+            let word = canonical(s, &value[i..i + 1]).to_ascii_lowercase();
+            i += 1;
+            if !wide(&word) && allowed(FontSize, &word) && word != "0" {
+                size = Some(word);
+                break;
+            }
+            match word.as_str() {
+                "normal" => {}
+                _ if !seen_style && !wide(&word) && allowed(FontStyle, &word) => {
+                    style = word;
+                    seen_style = true;
+                }
+                _ if !seen_weight && !wide(&word) && allowed(FontWeight, &word) => {
+                    weight = word;
+                    seen_weight = true;
+                }
+                _ => break,
+            }
+        }
+        let mut tail = syntax::trim(&value[i..]);
+        let mut line = "normal".to_owned();
+        if tail.first().is_some_and(|t| t.kind == Kind::Delim('/')) {
+            tail = syntax::trim(&tail[1..]);
+            if let Some(first) = tail.first() {
+                line = canonical(s, std::slice::from_ref(first)).to_ascii_lowercase();
+                tail = syntax::trim(&tail[1..]);
+            } else {
+                size = None;
+            }
+        }
+        if let Some(size) = size
+            && !wide(&line)
+            && allowed(LineHeight, &line)
+            && font_family(tail)
+        {
+            let family = canonical(s, tail);
+            for (p, v) in [
+                (FontStyle, style),
+                (FontWeight, weight),
+                (FontSize, size),
+                (LineHeight, line),
+                (FontFamily, family),
+            ] {
+                add_decl(out, p, &v, important, pool, b)?;
+            }
+        } else {
+            b.stats.ignored_declarations += 1;
+        }
+        return Ok(());
+    }
     if name == "background" {
         let v = if lower == "none" {
             "transparent"
@@ -836,6 +906,63 @@ fn apply_candidates(
         }
     }
     Ok(())
+}
+// Small UA presentation baseline. Author declarations (including initial/unset)
+// still win; this is not a full browser UA stylesheet.
+fn ua_value(tag: &str, p: Property, anchor: bool) -> Option<&'static str> {
+    use Property::*;
+    match (tag, p) {
+        ("body", MarginTop | MarginRight | MarginBottom | MarginLeft) => Some("8px"),
+        ("p" | "ul" | "ol" | "dl" | "pre" | "blockquote", MarginTop | MarginBottom) => Some("1em"),
+        ("ul" | "ol", PaddingLeft) => Some("40px"),
+        ("dd" | "blockquote", MarginLeft) => Some("40px"),
+        ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", MarginTop | MarginBottom) => Some("0.67em"),
+        ("h1", FontSize) => Some("2em"),
+        ("h2", FontSize) => Some("1.5em"),
+        ("h3", FontSize) => Some("1.17em"),
+        ("h4", FontSize) => Some("1em"),
+        ("h5", FontSize) => Some("0.83em"),
+        ("h6", FontSize) => Some("0.67em"),
+        ("h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "b" | "strong" | "th", FontWeight) => {
+            Some("bold")
+        }
+        ("i" | "em" | "cite", FontStyle) => Some("italic"),
+        ("small", FontSize) => Some("0.8em"),
+        ("pre", WhiteSpace) => Some("pre"),
+        ("pre" | "code" | "kbd" | "samp", FontFamily) => Some("monospace"),
+        ("a", Color) if anchor => Some("#0000ee"),
+        ("a", TextDecorationLine) if anchor => Some("underline"),
+        _ => None,
+    }
+}
+fn font_px(value: &str) -> Option<f64> {
+    match value {
+        "xx-small" => Some(9.0),
+        "x-small" => Some(11.0),
+        "small" => Some(13.0),
+        "medium" => Some(16.0),
+        "large" => Some(18.0),
+        "x-large" => Some(24.0),
+        "xx-large" => Some(32.0),
+        "xxx-large" => Some(48.0),
+        "0" => Some(0.0),
+        _ => finite(value.strip_suffix("px")?),
+    }
+}
+fn relative_font_px(value: &str, parent: &str) -> Option<f64> {
+    let factor = font_px(parent)?;
+    let result = if value == "larger" {
+        factor * 1.2
+    } else if value == "smaller" {
+        factor / 1.2
+    } else if let Some(v) = value.strip_suffix("rem") {
+        finite(v)? * 16.0
+    } else if let Some(v) = value.strip_suffix("em") {
+        finite(v)? * factor
+    } else {
+        finite(value.strip_suffix('%')?)? * factor / 100.0
+    };
+    (0.0..=256.0).contains(&result).then_some(result)
 }
 fn ua_display(tag: &str) -> &'static str {
     match tag {
@@ -1105,6 +1232,7 @@ fn finish(
             apply(&decls, Specificity::default(), true, &mut winners, &mut b)?;
         }
         let mut values = initial;
+        let anchor = name == "a" && selectors::attribute(attributes, "href", &mut b)?.is_some();
         for &p in Property::ALL {
             let j = p.index();
             if p.inherited() {
@@ -1130,7 +1258,15 @@ fn finish(
                     ua_display(name)
                 };
                 values[j] = pool.intern(fallback, &b)?;
+            } else if let Some(fallback) = ua_value(name, p, anchor) {
+                values[j] = pool.intern(fallback, &b)?;
             }
+        }
+        // Resolve supported relative sizes once, before they can be inherited by
+        // nested inline elements. Preserve all absolute and unsupported tokens.
+        let fi = Property::FontSize.index();
+        if let Some(px) = relative_font_px(pool.get(values[fi]), pool.get(inherited[fi])) {
+            values[fi] = pool.intern(&format!("{px:.3}px"), &b)?;
         }
         // CSS currentcolor for color itself means inherited color. Other supported color
         // properties use this element's resolved color, without doing RGB/unit conversion.
