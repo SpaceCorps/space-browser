@@ -484,7 +484,13 @@ fn allowed(p: Property, s: &str) -> bool {
                 | "stretch"
                 | "baseline"
         ),
-        Gap => s == "normal" || length(s, false, false, true),
+        Gap => {
+            let mut values = s.split_ascii_whitespace();
+            let valid = |v: &str| v == "normal" || length(v, false, false, true);
+            values.next().is_some_and(valid)
+                && values.next().is_none_or(valid)
+                && values.next().is_none()
+        }
         GridTemplateColumns => s == "none" || grid_track_hint(s),
         // Keep recognized unsupported row/area/implicit settings so layout
         // selects readable normal-flow fallback rather than pretending to place.

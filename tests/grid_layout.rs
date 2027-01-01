@@ -249,3 +249,15 @@ fn malformed_grid_values_do_not_replace_valid_track_winner() {
     assert_eq!(fill(&d, &l, "a").y, fill(&d, &l, "b").y);
     assert_eq!(fill(&d, &l, "b").x, 160);
 }
+
+#[test]
+fn two_value_grid_gap_keeps_separate_axes() {
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:grid;width:100px;grid-template-columns:1fr 1fr;gap:8px 18px'><div id=a style='height:10px;background:red'></div><div id=b style='height:20px;background:blue'></div><div id=c style='height:10px;background:green'></div></div>",
+        411,
+        587,
+    );
+    assert_eq!(fill(&d, &p, "a").width, 41);
+    assert_eq!(fill(&d, &p, "b").x, 59);
+    assert_eq!(fill(&d, &p, "c").y, 28);
+}
