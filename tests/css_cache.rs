@@ -281,3 +281,28 @@ fn linked_anonymous_attribute_never_authorizes_credentialed_or_unknown_values() 
         }
     }
 }
+
+#[test]
+fn cached_author_sheet_never_retains_class_attribute_slots_from_another_document() {
+    let a =
+        doc("<section class=ancestor><p id=x data-other=a class='target needed'>One</p></section>");
+    let b = doc("<section class=other><p class=targetish id=x data-other=a>Two</p></section>");
+    let scope = scope(
+        "https://example.test",
+        "https://example.test/index",
+        "classes-v1",
+    );
+    let sheet = ["p{color:blue}.ancestor .target.needed{color:red}.target{padding:5px}"];
+    let limits = css::Limits::default();
+    let mut cache = AuthorSheetCache::default();
+    for (d, expected) in [(&a, "red"), (&b, "blue"), (&a, "red")] {
+        let cached = cache.compute(&scope, d, &sheet, limits, None).unwrap();
+        let direct = css::compute(d, &sheet, limits).unwrap();
+        same(d, &cached, &direct);
+        assert_eq!(
+            cached.get(d.first_element("p").unwrap(), Property::Color),
+            Some(expected)
+        );
+    }
+    assert_eq!(cache.stats().hits, 2);
+}

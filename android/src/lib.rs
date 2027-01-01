@@ -877,6 +877,45 @@ mod tests {
         }
     }
     #[test]
+    fn actual_linked_range_query_changes_mobile_navigation_paint() {
+        let html = br#"<head><link rel=stylesheet href=style.css crossorigin></head><nav class=desktop>Desktop navigation</nav><nav class=mobile>Mobile menu</nav><p>Responsive heading</p>"#;
+        let plan = stylesheet_plan(html).unwrap();
+        let text = b".desktop{display:block}.mobile{display:none}p{font-size:12px}@media (width<=900px){.desktop{display:none}.mobile{display:block}}@media (width<=620px){p{font-size:22px}}@media (width>=981px) and (width<=1180px){p{font-size:18px}}";
+        let mut sheets = Vec::new();
+        word(&mut sheets, 1);
+        word(&mut sheets, read(&plan, 4));
+        word(&mut sheets, text.len() as u32);
+        sheets.extend(text);
+        for (width, desktop, font) in [
+            (411, false, 22),
+            (620, false, 22),
+            (1024, true, 18),
+            (1363, true, 12),
+        ] {
+            let packet =
+                render_remote_with_css(html, false, width, 587, &Measure, &sheets).unwrap();
+            assert_eq!((read(&packet, 32) >> 2) & 3, 1);
+            let mut at = 36;
+            let mut rendered = String::new();
+            let mut heading = false;
+            for _ in 0..read(&packet, 24) {
+                let len = read(&packet, at + 32) as usize;
+                if read(&packet, at) == 2 {
+                    let text = std::str::from_utf8(&packet[at + 36..at + 36 + len]).unwrap();
+                    rendered.push_str(text);
+                    if text.contains("Responsive") || text.contains("heading") {
+                        assert_eq!(read(&packet, at + 24), font);
+                        heading = true;
+                    }
+                }
+                at += 36 + len;
+            }
+            assert_eq!(rendered.contains("Desktop"), desktop);
+            assert_eq!(rendered.contains("Mobile"), !desktop);
+            assert!(heading);
+        }
+    }
+    #[test]
     fn responsive_width_and_limits() {
         let a = render(Page::Guide, 320, 500, &Measure).unwrap();
         let b = render(Page::Guide, 768, 500, &Measure).unwrap();

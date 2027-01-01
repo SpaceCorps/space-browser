@@ -147,6 +147,7 @@ struct Indexed {
 #[derive(Default)]
 struct Sheet {
     needs_siblings: bool,
+    needs_class_attributes: bool,
     rules: Vec<Vec<Declaration>>,
     indexed: Vec<Indexed>,
     universal: Vec<usize>,
@@ -163,6 +164,7 @@ impl Sheet {
         self.rules.push(declarations);
         for selector in selectors {
             self.needs_siblings |= selector.needs_siblings();
+            self.needs_class_attributes |= selector.needs_class_attributes();
             let i = self.indexed.len();
             let key = selector.key();
             self.indexed.push(Indexed { selector, rule });
@@ -1150,8 +1152,120 @@ impl MediaViewport {
         self.width > 0 && self.height > 0 && self.width <= 16_000_000 && self.height <= 16_000_000
     }
 }
-// Evaluate only simple conjunctions of screen/all and px dimensions/orientation.
-// Unknown queries are skipped fail-closed, including unsupported operators and media types.
+// A bounded subset of Media Queries 4 comparison grammar. Operators are exact
+// source-adjacent tokens; a separated `< =` is never treated as `<=`.
+#[derive(Clone, Copy)]
+enum MediaComparison {
+    Less,
+    LessEqual,
+    Equal,
+    GreaterEqual,
+    Greater,
+}
+impl MediaComparison {
+    fn matches(self, lhs: f64, rhs: f64) -> bool {
+        match self {
+            Self::Less => lhs < rhs,
+            Self::LessEqual => lhs <= rhs,
+            Self::Equal => lhs == rhs,
+            Self::GreaterEqual => lhs >= rhs,
+            Self::Greater => lhs > rhs,
+        }
+    }
+}
+fn media_operator(t: &[Token]) -> Option<(MediaComparison, &[Token])> {
+    let first = t.first()?;
+    let inclusive = t
+        .get(1)
+        .is_some_and(|next| next.kind == Kind::Delim('=') && next.start == first.end);
+    let (op, count) = match first.kind {
+        Kind::Delim('<') if inclusive => (MediaComparison::LessEqual, 2),
+        Kind::Delim('>') if inclusive => (MediaComparison::GreaterEqual, 2),
+        Kind::Delim('<') => (MediaComparison::Less, 1),
+        Kind::Delim('>') => (MediaComparison::Greater, 1),
+        Kind::Delim('=') => (MediaComparison::Equal, 1),
+        _ => return None,
+    };
+    Some((op, syntax::trim(&t[count..])))
+}
+fn media_px(s: &str, raw: &[Token]) -> Option<f64> {
+    if raw.len() != 1 || !matches!(raw[0].kind, Kind::Number | Kind::Dimension) {
+        return None;
+    }
+    let value = canonical(s, raw).to_ascii_lowercase();
+    let number = value
+        .strip_suffix("px")
+        .and_then(finite)
+        .or_else(|| (value == "0").then_some(0.0))?;
+    (0.0..=16_000_000.0).contains(&number).then_some(number)
+}
+fn media_dimension(feature: &str, v: MediaViewport) -> Option<f64> {
+    if feature.eq_ignore_ascii_case("width") {
+        Some(f64::from(v.width))
+    } else if feature.eq_ignore_ascii_case("height") {
+        Some(f64::from(v.height))
+    } else {
+        None
+    }
+}
+fn media_clause(s: &str, inner: &[Token], v: MediaViewport) -> bool {
+    let Some(first) = inner.first() else {
+        return false;
+    };
+    let rest = syntax::trim(&inner[1..]);
+    if let Some(feature) = syntax::ident(first) {
+        // Preserve the existing discrete orientation and min/max/equal colon forms.
+        if rest.first().is_some_and(|x| x.kind == Kind::Colon) {
+            let raw = syntax::trim(&rest[1..]);
+            if raw.len() != 1 {
+                return false;
+            }
+            let key = feature.to_ascii_lowercase();
+            if key == "orientation" {
+                return match canonical(s, raw).to_ascii_lowercase().as_str() {
+                    "portrait" => v.height >= v.width,
+                    "landscape" => v.width > v.height,
+                    _ => false,
+                };
+            }
+            let Some(number) = media_px(s, raw) else {
+                return false;
+            };
+            return match key.as_str() {
+                "width" => f64::from(v.width) == number,
+                "min-width" => f64::from(v.width) >= number,
+                "max-width" => f64::from(v.width) <= number,
+                "height" => f64::from(v.height) == number,
+                "min-height" => f64::from(v.height) >= number,
+                "max-height" => f64::from(v.height) <= number,
+                _ => false,
+            };
+        }
+        // Feature-first form: (width <= 900px).
+        let Some((op, raw)) = media_operator(rest) else {
+            return false;
+        };
+        return media_dimension(feature, v)
+            .zip(media_px(s, raw))
+            .is_some_and(|(lhs, rhs)| op.matches(lhs, rhs));
+    }
+    // Value-first form: (900px >= width). Exactly one comparison; chained
+    // ranges, functions, other units, and unsupported features fail closed.
+    let Some(lhs) = media_px(s, std::slice::from_ref(first)) else {
+        return false;
+    };
+    let Some((op, raw)) = media_operator(rest) else {
+        return false;
+    };
+    if raw.len() != 1 {
+        return false;
+    }
+    syntax::ident(&raw[0])
+        .and_then(|feature| media_dimension(feature, v))
+        .is_some_and(|rhs| op.matches(lhs, rhs))
+}
+// Evaluate only simple conjunctions of screen/all and px dimensions/orientation,
+// including single width/height comparisons. Unknown queries are skipped fail-closed.
 fn media_matches(s: &str, prelude: &[Token], v: MediaViewport) -> bool {
     let mut t = syntax::trim(prelude);
     if t.first().is_none_or(|x| x.kind != Kind::Delim('@')) {
@@ -1194,47 +1308,7 @@ fn media_matches(s: &str, prelude: &[Token], v: MediaViewport) -> bool {
             return false;
         };
         let inner = syntax::trim(&t[1..end]);
-        let Some(feature) = inner.first().and_then(syntax::ident) else {
-            return false;
-        };
-        let rest = syntax::trim(&inner[1..]);
-        if rest.first().is_none_or(|x| x.kind != Kind::Colon) {
-            return false;
-        }
-        let raw = syntax::trim(&rest[1..]);
-        if raw.len() != 1 {
-            return false;
-        }
-        let value = canonical(s, raw).to_ascii_lowercase();
-        let key = feature.to_ascii_lowercase();
-        let ok = if key == "orientation" {
-            match value.as_str() {
-                "portrait" => v.height >= v.width,
-                "landscape" => v.width > v.height,
-                _ => false,
-            }
-        } else {
-            let Some(number) = value
-                .strip_suffix("px")
-                .and_then(finite)
-                .or_else(|| (value == "0").then_some(0.0))
-            else {
-                return false;
-            };
-            if !(0.0..=16_000_000.0).contains(&number) {
-                return false;
-            }
-            match key.as_str() {
-                "width" => f64::from(v.width) == number,
-                "min-width" => f64::from(v.width) >= number,
-                "max-width" => f64::from(v.width) <= number,
-                "height" => f64::from(v.height) == number,
-                "min-height" => f64::from(v.height) >= number,
-                "max-height" => f64::from(v.height) <= number,
-                _ => false,
-            }
-        };
-        if !ok {
+        if !media_clause(s, inner, v) {
             return false;
         }
         t = syntax::trim(&t[end + 1..]);
@@ -1868,9 +1942,15 @@ fn finish(
     } else {
         None
     };
+    let class_attributes = if sheet.needs_class_attributes {
+        selectors::ClassAttributeIndex::build(doc, &mut b)?
+    } else {
+        None
+    };
     let ctx = MatchContext {
         doc,
         siblings: siblings.as_ref(),
+        class_attributes: class_attributes.as_ref(),
     };
     let mut initial = [0; COUNT];
     for &p in Property::ALL {
@@ -1934,7 +2014,9 @@ fn finish(
                 )?;
             }
         }
-        if let Some(classes) = selectors::attribute(attributes, "class", &mut b)? {
+        if !sheet.classes.is_empty()
+            && let Some(classes) = ctx.class_attribute(id, &mut b)?
+        {
             b.work(classes.len())?;
             for class in selectors::classes(classes) {
                 if let Some(candidates) = sheet.classes.get(class) {

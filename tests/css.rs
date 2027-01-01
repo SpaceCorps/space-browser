@@ -329,3 +329,27 @@ fn long_exact_class_tokens_use_linear_budget_and_still_fail_closed() {
         css::Error::Limit("selector/cascade work")
     );
 }
+
+#[test]
+fn class_attribute_index_preserves_exact_compounds_ancestry_and_duplicates() {
+    let d = doc(
+        "<section class=ancestor><div id=a data-foo=one data-bar=two class='target needed target'>A<p id=child class=target>Child</p></div><p id=b class=target>B</p><p id=c class=other>C</p></section><p id=outside class='target needed'>Outside</p><p id=prefix class=targetish>Prefix</p>",
+    );
+    let sheet = ".target{color:blue}.target.needed{color:red}.target.target{padding:7px}.ancestor .target{margin-left:9px}.target .target{background:green}.target + .target{font-size:21px}.missing .target{color:orange}.target.required{color:purple}";
+    let s = css::compute(&d, &[sheet], css::Limits::default()).unwrap();
+    assert_eq!(value(&s, &d, "a", Property::Color), "red");
+    assert_eq!(value(&s, &d, "child", Property::Color), "blue");
+    assert_eq!(value(&s, &d, "b", Property::Color), "blue");
+    assert_eq!(value(&s, &d, "outside", Property::Color), "red");
+    assert_eq!(value(&s, &d, "prefix", Property::Color), "black");
+    assert_eq!(value(&s, &d, "a", Property::PaddingTop), "7px");
+    assert_eq!(value(&s, &d, "a", Property::MarginLeft), "9px");
+    assert_eq!(value(&s, &d, "outside", Property::MarginLeft), "0px");
+    assert_eq!(value(&s, &d, "child", Property::BackgroundColor), "green");
+    assert_eq!(value(&s, &d, "a", Property::BackgroundColor), "transparent");
+    assert_eq!(value(&s, &d, "b", Property::FontSize), "21px");
+    assert_ne!(value(&s, &d, "outside", Property::FontSize), "21px");
+    let queried = css::query_basic(&d, ".target", 32).unwrap().unwrap();
+    assert_eq!(queried.len(), 4);
+    assert!(!queried.contains(&by_id(&d, "prefix")));
+}

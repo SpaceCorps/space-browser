@@ -442,9 +442,92 @@ impl SiblingIndex {
         self.next.get(id.index() as usize).copied().flatten()
     }
 }
+// Cache only the exact attribute slot, not computed matches or class tokens.
+// This saves repeated class-name attribute scans while all token membership
+// checks still use the existing bounded exact-token algorithm. The index is
+// attached to one immutable Document and never enters a parsed-sheet cache.
+const MAX_CLASS_ATTRIBUTE_INDEX_NODES: usize = 1_000_000;
+pub(crate) struct ClassAttributeIndex<'a> {
+    doc: &'a Document,
+    slots: Vec<Option<std::num::NonZeroU32>>,
+}
+impl<'a> ClassAttributeIndex<'a> {
+    pub(crate) fn build(doc: &'a Document, b: &mut Budget) -> Result<Option<Self>, Error> {
+        let count = doc.nodes().len();
+        if count > MAX_CLASS_ATTRIBUTE_INDEX_NODES {
+            return Ok(None);
+        }
+        b.work(count)?;
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(count).is_err() {
+            return Ok(None);
+        }
+        for node in doc.nodes() {
+            let mut slot = None;
+            if let NodeKind::Element { attributes, .. } = &node.kind {
+                for (i, attr) in attributes.iter().enumerate() {
+                    // Same exact attribute name comparison and charge as attribute().
+                    b.work(
+                        attr.name
+                            .len()
+                            .saturating_add("class".len())
+                            .saturating_add(1),
+                    )?;
+                    if attr.name == "class" {
+                        let raw = u32::try_from(i.saturating_add(1))
+                            .map_err(|_| Error::Limit("class attribute index"))?;
+                        slot = std::num::NonZeroU32::new(raw);
+                        break;
+                    }
+                }
+            }
+            slots.push(slot);
+        }
+        Ok(Some(Self { doc, slots }))
+    }
+}
 pub(crate) struct MatchContext<'a> {
     pub doc: &'a Document,
     pub siblings: Option<&'a SiblingIndex>,
+    pub class_attributes: Option<&'a ClassAttributeIndex<'a>>,
+}
+impl<'a> MatchContext<'a> {
+    pub(crate) fn class_attribute(
+        &self,
+        id: NodeId,
+        b: &mut Budget,
+    ) -> Result<Option<&'a str>, Error> {
+        let Some(NodeKind::Element { attributes, .. }) = self.doc.node(id).map(|n| &n.kind) else {
+            return Ok(None);
+        };
+        if let Some(index) = self
+            .class_attributes
+            .filter(|idx| std::ptr::eq(idx.doc, self.doc))
+        {
+            b.work(1)?;
+            if let Some(slot) = index.slots.get(id.index() as usize) {
+                if let Some(slot) = slot {
+                    if let Some(attr) = attributes.get((slot.get() - 1) as usize) {
+                        // A slot is only created for this same immutable DOM element.
+                        // Verify the exact name before using its value; a malformed
+                        // slot must fall back to the original first-match scan.
+                        b.work(
+                            attr.name
+                                .len()
+                                .saturating_add("class".len())
+                                .saturating_add(1),
+                        )?;
+                        if attr.name == "class" {
+                            return Ok(Some(&attr.value));
+                        }
+                    }
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+        attribute(attributes, "class", b)
+    }
 }
 impl Compound {
     fn matches(&self, ctx: &MatchContext<'_>, id: NodeId, b: &mut Budget) -> Result<bool, Error> {
@@ -493,7 +576,7 @@ impl Compound {
                     }
                 }
                 Simple::Class(value) => {
-                    let Some(a) = attribute(attributes, "class", b)? else {
+                    let Some(a) = ctx.class_attribute(id, b)? else {
                         return Ok(false);
                     };
                     // Class splitting scans the attribute once. String equality rejects
@@ -534,6 +617,11 @@ fn parent(doc: &Document, id: NodeId) -> Option<NodeId> {
     matches!(doc.node(p)?.kind, NodeKind::Element { .. }).then_some(p)
 }
 impl Selector {
+    pub(crate) fn needs_class_attributes(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|part| part.simples.iter().any(|s| matches!(s, Simple::Class(_))))
+    }
     pub(crate) fn needs_siblings(&self) -> bool {
         self.combinators
             .iter()
@@ -636,5 +724,132 @@ impl Selector {
                 Ok(false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod class_attribute_index_tests {
+    use super::*;
+    use crate::html::{self, ScanMode};
+    #[test]
+    fn slot_is_compact_and_cross_document_index_is_not_authoritative() {
+        assert_eq!(std::mem::size_of::<Option<std::num::NonZeroU32>>(), 4);
+        let a = html::parse(
+            b"<p id=x class=first data-other=alpha>One</p>",
+            html::Limits::default(),
+            ScanMode::Auto,
+        )
+        .unwrap();
+        let c = html::parse(
+            b"<p class=second id=x data-other=beta>Two</p>",
+            html::Limits::default(),
+            ScanMode::Auto,
+        )
+        .unwrap();
+        let mut budget = Budget::new(super::super::Limits::default()).unwrap();
+        let index = ClassAttributeIndex::build(&a, &mut budget)
+            .unwrap()
+            .unwrap();
+        let aid = a.first_element("p").unwrap();
+        let cid = c.first_element("p").unwrap();
+        assert_eq!(aid, cid);
+        let ctx = MatchContext {
+            doc: &a,
+            siblings: None,
+            class_attributes: Some(&index),
+        };
+        assert_eq!(
+            ctx.class_attribute(aid, &mut budget).unwrap(),
+            Some("first")
+        );
+        let wrong = MatchContext {
+            doc: &c,
+            siblings: None,
+            class_attributes: Some(&index),
+        };
+        assert_eq!(
+            wrong.class_attribute(cid, &mut budget).unwrap(),
+            Some("second")
+        );
+        let short = ClassAttributeIndex {
+            doc: &a,
+            slots: Vec::new(),
+        };
+        let ctx = MatchContext {
+            doc: &a,
+            siblings: None,
+            class_attributes: Some(&short),
+        };
+        assert_eq!(
+            ctx.class_attribute(aid, &mut budget).unwrap(),
+            Some("first")
+        );
+        let mut bad = ClassAttributeIndex::build(&a, &mut budget)
+            .unwrap()
+            .unwrap();
+        bad.slots[aid.index() as usize] = std::num::NonZeroU32::new(1); // points at id, not class
+        let ctx = MatchContext {
+            doc: &a,
+            siblings: None,
+            class_attributes: Some(&bad),
+        };
+        assert_eq!(
+            ctx.class_attribute(aid, &mut budget).unwrap(),
+            Some("first")
+        );
+        bad.slots[aid.index() as usize] = std::num::NonZeroU32::new(u32::MAX);
+        let ctx = MatchContext {
+            doc: &a,
+            siblings: None,
+            class_attributes: Some(&bad),
+        };
+        assert_eq!(
+            ctx.class_attribute(aid, &mut budget).unwrap(),
+            Some("first")
+        );
+        let invalid = NodeId::from_index(1000).unwrap();
+        assert_eq!(ctx.class_attribute(invalid, &mut budget).unwrap(), None);
+        let mut small = Budget::new(super::super::Limits {
+            max_match_work: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            ClassAttributeIndex::build(&a, &mut small),
+            Err(Error::Limit("selector/cascade work"))
+        ));
+    }
+
+    #[test]
+    fn original_first_attribute_and_case_semantics_remain_exact() {
+        let doc = html::parse(
+            b"<p CLASS=MiXeD class=second data-other=alpha>Text</p>",
+            html::Limits::default(),
+            ScanMode::Auto,
+        )
+        .unwrap();
+        let id = doc.first_element("p").unwrap();
+        let mut b = Budget::new(super::super::Limits::default()).unwrap();
+        let idx = ClassAttributeIndex::build(&doc, &mut b).unwrap().unwrap();
+        let ctx = MatchContext {
+            doc: &doc,
+            siblings: None,
+            class_attributes: Some(&idx),
+        };
+        let Some(NodeKind::Element { attributes, .. }) = doc.node(id).map(|n| &n.kind) else {
+            panic!("expected element")
+        };
+        assert_eq!(
+            attribute(attributes, "class", &mut b).unwrap(),
+            Some("MiXeD")
+        );
+        assert_eq!(ctx.class_attribute(id, &mut b).unwrap(), Some("MiXeD"));
+        let style = super::super::compute(
+            &doc,
+            &[".MiXeD{color:red}.mixed{color:blue}.second{color:green}"],
+            super::super::Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(style.get(id, super::super::Property::Color), Some("red"));
     }
 }
