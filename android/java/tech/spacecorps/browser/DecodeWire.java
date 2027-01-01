@@ -7,16 +7,22 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructPollfd;
 import java.io.FileDescriptor;
+import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 
 /** Fixed-size protocol; no Java object graph of document-controlled content. */
 final class DecodeWire {
-    static final int REQUEST = 1, MAGIC = 0x53425231, HEADER = 40;
+    static final int REQUEST = 1, MAGIC = 0x53425231, HEADER = 72;
     static final int MAX_INPUT = 256 * 1024, MAX_DIMENSION = 512, MAX_RGBA = 512 * 512 * 4;
     static final int MAX_OUTPUT = 8 + MAX_RGBA;
     static final int INTERNET_DENIED = 1, PRIVATE_CANARY_DENIED = 2, INET_SOCKET_DENIED = 4, OS_ISOLATED = 8;
+    static final int CANARY_NOT_VISIBLE = 16, CANARY_OPENED = 32, CANARY_OTHER = 64;
+    static final int CANARY_MASK = PRIVATE_CANARY_DENIED | CANARY_NOT_VISIBLE | CANARY_OPENED | CANARY_OTHER;
     static final int OK = 0, REJECTED = 1;
     static final long DEADLINE_MS = 6000;
     static final String CANARY = "space-browser-isolated-decoder-fixture-canary";
@@ -78,9 +84,24 @@ final class DecodeWire {
             catch(ErrnoException e){if(e.errno!=OsConstants.EINTR&&e.errno!=OsConstants.EAGAIN)throw new IOException("Decoder pipe close");}
         }
     }
-    static byte[] header(long token,long generation,int uid,int flags,int status,int length) {
-        return ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).putInt(MAGIC).putInt(1)
-            .putLong(token).putLong(generation).putInt(uid).putInt(flags).putInt(status).putInt(length).array();
+    static File fixedCanary(String dataDir)throws IOException{
+        if(dataDir==null||!new File(dataDir).isAbsolute())throw new IOException("Missing system app data path");
+        for(String part:dataDir.split("/"))if(part.equals("..")||part.equals("."))throw new IOException("Invalid system app data path");
+        return new File(new File(dataDir,"files"),CANARY);
+    }
+    static byte[] canaryPathDigest(File fixed)throws IOException{
+        try{return MessageDigest.getInstance("SHA-256").digest(fixed.getAbsolutePath().getBytes(StandardCharsets.UTF_8));}
+        catch(NoSuchAlgorithmException e){throw new IOException("Missing SHA-256");}
+    }
+    static boolean fixtureDenied(byte[] expected,byte[] observed,int flags){
+        int category=flags&CANARY_MASK;
+        return expected!=null&&observed!=null&&expected.length==32&&observed.length==32&&
+            MessageDigest.isEqual(expected,observed)&&(category==PRIVATE_CANARY_DENIED||category==CANARY_NOT_VISIBLE);
+    }
+    static byte[] header(long token,long generation,int uid,int flags,int status,int length,byte[] canaryPathDigest) {
+        if(canaryPathDigest.length!=32)throw new IllegalArgumentException("Invalid path digest length");
+        return ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).putInt(MAGIC).putInt(2)
+            .putLong(token).putLong(generation).putInt(uid).putInt(flags).putInt(status).putInt(length).put(canaryPathDigest).array();
     }
     static final class PixelFrame {
         final int width,height;

@@ -17,6 +17,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -64,16 +65,31 @@ public final class DecoderInstrumentation extends Instrumentation {
         }
     }
     @Override public void onStart(){
-        Bundle out=new Bundle(); File canary=null;
+        Bundle out=new Bundle(); File canary=null; boolean created=false;
         try{
             Context c=getTargetContext();
-            canary=new File(c.getFilesDir(),DecodeWire.CANARY);
-            require(canary.createNewFile(),"Canary already existed");
+            canary=DecodeWire.fixedCanary(c.getApplicationInfo().dataDir);
+            require(canary.getCanonicalFile().equals(new File(c.getFilesDir(),DecodeWire.CANARY).getCanonicalFile()),"Host fixture path identity mismatch");
+            require(canary.createNewFile(),"Canary already existed");created=true;
             try(FileOutputStream file=new FileOutputStream(canary)){file.write(new byte[]{1,2,3});}
+            // Independently prove the exact pathname is reachable and refers
+            // to the private fixture in the host's mount namespace.
+            try(FileInputStream file=new FileInputStream(canary)){require(file.read()==1&&file.read()==2&&file.read()==3&&file.read()==-1,"Host fixture identity/content mismatch");}
+            byte[] expectedPath=DecodeWire.canaryPathDigest(canary);
+            byte[] wrongPath=expectedPath.clone();wrongPath[0]^=1;
+            require(!DecodeWire.fixtureDenied(expectedPath,wrongPath,DecodeWire.CANARY_NOT_VISIBLE),"Mismatched fixture identity accepted");
+            require(!DecodeWire.fixtureDenied(expectedPath,expectedPath,DecodeWire.CANARY_OPENED),"Actual open accepted");
+            require(!DecodeWire.fixtureDenied(expectedPath,expectedPath,DecodeWire.CANARY_OTHER),"Unknown storage failure accepted");
+            require(!DecodeWire.fixtureDenied(expectedPath,expectedPath,DecodeWire.CANARY_NOT_VISIBLE|DecodeWire.CANARY_OPENED),"Conflicting storage evidence accepted");
+            // Capture an independently witnessed isolated process even if a
+            // later decoded result fails the storage boundary assertions.
+            stalledWorker(c);
             DecodeBroker.Result first=DecodeBroker.decode(c,1,PNG,1,()->1,6000);
             require(first.workerUid!=Process.myUid(),"Decoder not isolated UID");
             require((first.flags&DecodeWire.INTERNET_DENIED)!=0,"Decoder INTERNET granted");
-            require((first.flags&DecodeWire.PRIVATE_CANARY_DENIED)!=0,"Decoder could access app-private canary");
+            require(Arrays.equals(expectedPath,first.canaryPathDigest),"Worker private fixture path identity mismatch");
+            require(DecodeWire.fixtureDenied(expectedPath,first.canaryPathDigest,first.flags),"Decoder private fixture denial unproven");
+            String canaryOutcome=(first.flags&DecodeWire.PRIVATE_CANARY_DENIED)!=0?"access-denied":"not-visible-in-isolated-mount";
             require(first.frame.width==1&&first.frame.height==1&&Arrays.equals(first.frame.rgba,new byte[]{(byte)255,0,0,(byte)255}),"Wrong actual Rust pixels");
             require(first.encodedBytes==PNG.length&&first.decodedBytes==4&&first.pipeBytes==PNG.length+DecodeWire.HEADER+12&&first.elapsedMs>=0&&first.elapsedMs<=6000,"Incorrect decode accounting");
             denied(()->DecodeBroker.decode(c,1,Arrays.copyOf(PNG,35),2,()->2,6000),"Raster rejected");
@@ -84,16 +100,16 @@ public final class DecoderInstrumentation extends Instrumentation {
             AtomicInteger calls=new AtomicInteger();
             denied(()->DecodeBroker.decode(c,1,PNG,5,()->calls.incrementAndGet()<=2?5:6,6000),"Stale decoder result");
             denied(()->DecodeBroker.decode(c,1,PNG,7,()->7,1),"deadline");
-            stalledWorker(c);
             // A subsequent real decode proves broker and process lifecycle recover
             // after timeout, retired worker process, malformed and stale requests.
             DecodeBroker.Result again=DecodeBroker.decode(c,1,PNG,8,()->8,6000);
             require(again.workerUid!=Process.myUid()&&Arrays.equals(again.frame.rgba,first.frame.rgba),"Decoder recovery failed");
             require(canary.isFile()&&canary.length()==3,"Private canary changed");
-            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs);
+            try(FileInputStream file=new FileInputStream(canary)){require(file.read()==1&&file.read()==2&&file.read()==3&&file.read()==-1,"Host fixture content changed");}
+            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", canary="+canaryOutcome+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs);
             finish(-1,out);
         }catch(Throwable failure){
             out.putString("stream","FAIL: "+failure.getClass().getName()+": "+failure.getMessage());finish(1,out);
-        }finally{if(canary!=null)canary.delete();}
+        }finally{if(created&&canary!=null)canary.delete();}
     }
 }

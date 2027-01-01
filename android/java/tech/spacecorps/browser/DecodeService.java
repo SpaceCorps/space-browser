@@ -48,7 +48,8 @@ public final class DecodeService extends Service {
                         token==0||generation<1||deadline<=now||deadline-now>DecodeWire.DEADLINE_MS)
                         return;
                     DecodeWire.nonblocking(in);DecodeWire.nonblocking(out);
-                    int flags=isolationEvidence();
+                    byte[] pathDigest=new byte[32];
+                    int flags=isolationEvidence(pathDigest);
                     if((flags&DecodeWire.INTERNET_DENIED)==0||(Build.VERSION.SDK_INT>=28&&(flags&DecodeWire.OS_ISOLATED)==0))return;
                     byte[] encoded=DecodeWire.read(in,count,DecodeWire.MAX_INPUT,deadline);
                     DecodeWire.eof(in,deadline);
@@ -56,7 +57,7 @@ public final class DecodeService extends Service {
                     byte[] result=decodeNative(format,encoded);
                     if(result!=null)new DecodeWire.PixelFrame(result); // fail closed before crossing process
                     DecodeWire.write(out,DecodeWire.header(token,generation,Process.myUid(),flags,
-                        result==null?DecodeWire.REJECTED:DecodeWire.OK,result==null?0:result.length),deadline);
+                        result==null?DecodeWire.REJECTED:DecodeWire.OK,result==null?0:result.length,pathDigest),deadline);
                     if(result!=null)DecodeWire.write(out,result,deadline);
                 }catch(IOException|RuntimeException ignored){
                     // Broker sees incomplete frame/EOF; no untrusted diagnostics.
@@ -73,16 +74,28 @@ public final class DecodeService extends Service {
 
     // Test only against a fixed synthetic app-private canary created by the
     // instrumentation fixture. No caller-supplied path, no file content read.
-    private int isolationEvidence(){
+    private int isolationEvidence(byte[] pathDigest){
         int flags=0;
         if(Build.VERSION.SDK_INT>=28&&Process.isIsolated())flags|=DecodeWire.OS_ISOLATED;
         if(checkSelfPermission(Manifest.permission.INTERNET)==PackageManager.PERMISSION_DENIED)
             flags|=DecodeWire.INTERNET_DENIED;
-        File fixed=new File(new File(getApplicationInfo().dataDir,"files"),DecodeWire.CANARY);
         try{
-            FileDescriptor fd=Os.open(fixed.getPath(),OsConstants.O_RDONLY|OsConstants.O_CLOEXEC,0);
-            Os.close(fd);
-        }catch(ErrnoException e){if(e.errno==OsConstants.EACCES||e.errno==OsConstants.EPERM)flags|=DecodeWire.PRIVATE_CANARY_DENIED;}
+            // The path comes only from this process's platform app metadata,
+            // never from the IPC caller. Report the exact lexical pathname
+            // digest without disclosing it or reading the synthetic file.
+            File fixed=DecodeWire.fixedCanary(getApplicationInfo().dataDir);
+            byte[] digest=DecodeWire.canaryPathDigest(fixed);
+            System.arraycopy(digest,0,pathDigest,0,digest.length);
+            try{
+                FileDescriptor fd=Os.open(fixed.getPath(),OsConstants.O_RDONLY|OsConstants.O_CLOEXEC,0);
+                flags|=DecodeWire.CANARY_OPENED;
+                try{Os.close(fd);}catch(ErrnoException ignored){}
+            }catch(ErrnoException e){
+                if(e.errno==OsConstants.EACCES||e.errno==OsConstants.EPERM)flags|=DecodeWire.PRIVATE_CANARY_DENIED;
+                else if(e.errno==OsConstants.ENOENT||e.errno==OsConstants.ENOTDIR)flags|=DecodeWire.CANARY_NOT_VISIBLE;
+                else flags|=DecodeWire.CANARY_OTHER;
+            }
+        }catch(IOException e){flags|=DecodeWire.CANARY_OTHER;}
         // No connect attempt or address; a denied INET socket creation is an
         // additional concrete OS check (some OS versions defer enforcement).
         try{FileDescriptor fd=Os.socket(OsConstants.AF_INET,OsConstants.SOCK_STREAM,0);Os.close(fd);}
