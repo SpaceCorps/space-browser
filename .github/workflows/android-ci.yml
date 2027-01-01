@@ -1,0 +1,83 @@
+name: Android native preview
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'data/**'
+      - '.github/workflows/android-ci.yml'
+      - '.github/workflows/android-release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android-preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Test actual Rust mobile layout and release version rules
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy --target aarch64-linux-android --target x86_64-linux-android
+          cargo fmt --manifest-path android/Cargo.toml --check
+          cargo test --offline --locked --manifest-path android/Cargo.toml -j 2
+          cargo clippy --offline --locked --manifest-path android/Cargo.toml --all-targets -j 2 -- -D warnings
+          python3 -B -m unittest discover -s android -p 'test_*.py'
+      - name: Build actual two-ABI unsigned APK
+        run: |
+          source android/sdk-env.sh
+          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;29.0.14206865'
+          bash android/build-apk.sh
+      - name: Sign ephemeral emulator-test APK (never publish)
+        run: |
+          set -euo pipefail
+          read -r version _ < <(python3 android/version.py)
+          source android/sdk-env.sh
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          # New random test identity per CI run. It cannot update any official installation.
+          keytool -genkeypair -keystore "$RUNNER_TEMP/emulator-test.jks" -storepass android -keypass android -alias emulator-test -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=Space Browser CI Test Only' -storetype JKS -noprompt
+          trap 'rm -f -- "$RUNNER_TEMP/emulator-test.jks"' EXIT
+          dir="$RUNNER_TEMP/android-test-only"
+          mkdir "$dir"
+          file="space-browser-v$version-android-ci-test.apk"
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/emulator-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias emulator-test --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$dir/$file" "android/out/space-browser-v$version-android-unsigned.apk"
+          "$bt/apksigner" verify --verbose --print-certs "$dir/$file" | tee "$dir/signature.txt"
+          grep -Fxq 'Signer #1 certificate DN: CN=Space Browser CI Test Only' "$dir/signature.txt"
+          grep -Fq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$dir/signature.txt"
+          (cd "$dir" && sha256sum "$file" > "$file.sha256")
+          cp android/out/badging.txt android/out/permissions.txt "$dir/"
+          printf 'TEST APK ONLY. Local developer preview, ephemeral CI signing certificate. Uninstall before official release or another CI-test build. Not distributed via GitHub Releases. Check the terminal emulator smoke evidence for this exact run; this candidate artifact alone does not prove installation.\nExact source: %s\nCI run: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$dir/README.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success() && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+        with:
+          name: android-preview-test-only-apk
+          path: ${{ runner.temp }}/android-test-only/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install and launch exact test APK in disposable Android emulator
+        run: |
+          source android/sdk-env.sh
+          bash android/start-emulator.sh
+          read -r version _ < <(python3 android/version.py)
+          dir="$RUNNER_TEMP/android-test-only"
+          file="space-browser-v$version-android-ci-test.apk"
+          (cd "$dir" && sha256sum "$file" | cmp - "$file.sha256")
+          bash android/smoke-apk.sh "$dir/$file" "$RUNNER_TEMP/space-browser-android-smoke"
+          (cd "$dir" && sha256sum "$file" | cmp - "$file.sha256")
+          cp "$dir/$file.sha256" "$RUNNER_TEMP/space-browser-android-smoke/tested-apk.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: android-preview-smoke-evidence
+          path: |
+            ${{ runner.temp }}/space-browser-android-smoke/
+            ${{ runner.temp }}/sb-emulator.log
+            android/out/badging.txt
+            android/out/permissions.txt
+          if-no-files-found: warn
+          retention-days: 7
