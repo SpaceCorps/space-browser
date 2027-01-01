@@ -1,0 +1,471 @@
+use space_browser::{
+    css,
+    html::{self, Document, NodeId, NodeKind, ScanMode},
+    layout::{self, Color, DisplayList, DrawKind, Rect, Scroll, Viewport},
+};
+
+fn parse(markup: &str) -> Document {
+    html::parse(markup.as_bytes(), html::Limits::default(), ScanMode::Scalar).unwrap()
+}
+fn render(markup: &str, width: u32, height: u32) -> (Document, DisplayList) {
+    let doc = parse(markup);
+    let viewport = Viewport { width, height };
+    let styles = css::compute_with_viewport(
+        &doc,
+        &[],
+        css::Limits::default(),
+        css::MediaViewport { width, height },
+    )
+    .unwrap();
+    let paint = layout::layout(&doc, &styles, viewport, layout::Limits::default()).unwrap();
+    (doc, paint)
+}
+fn id(doc: &Document, name: &str) -> NodeId {
+    let i=doc.nodes().iter().position(|node|matches!(&node.kind,NodeKind::Element{attributes,..} if attributes.iter().any(|a|a.name=="id" && a.value==name))).unwrap();
+    NodeId::from_index(i as u32).unwrap()
+}
+fn fill(doc: &Document, paint: &DisplayList, name: &str, c: Color) -> Rect {
+    paint
+        .commands()
+        .iter()
+        .find(|item| item.node == id(doc, name) && item.kind == DrawKind::Fill(c))
+        .unwrap()
+        .rect
+}
+const RED: Color = Color(255, 0, 0, 255);
+const BLUE: Color = Color(0, 0, 255, 255);
+const GREEN: Color = Color(0, 128, 0, 255);
+
+#[test]
+fn row_box_sizing_gap_space_between_and_following_block_geometry() {
+    let (d, p) = render(
+        "<style>body{margin:0}#row{display:flex;width:240px;padding:5px;gap:10px;justify-content:space-between;background:#abc}#a{width:50px;height:20px;box-sizing:border-box;padding:2px;border:1px solid red;background:green;margin-left:5px}#b{width:25%;height:30px;background:blue;margin-right:5px}#tail{height:12px;background:red}</style><div id=row><div id=a></div><div id=b></div></div><div id=tail></div>",
+        360,
+        640,
+    );
+    assert_eq!(
+        fill(&d, &p, "a", GREEN),
+        Rect {
+            x: 10,
+            y: 5,
+            width: 50,
+            height: 20
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "b", BLUE),
+        Rect {
+            x: 180,
+            y: 5,
+            width: 60,
+            height: 30
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "row", Color(170, 187, 204, 255)),
+        Rect {
+            x: 0,
+            y: 0,
+            width: 250,
+            height: 40
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "tail", RED),
+        Rect {
+            x: 0,
+            y: 40,
+            width: 360,
+            height: 12
+        }
+    );
+    assert_eq!(
+        p.page_size(),
+        Viewport {
+            width: 360,
+            height: 640
+        }
+    );
+}
+
+#[test]
+fn default_stretch_and_cross_center_use_actual_box_heights() {
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:flex;width:120px;height:60px;gap:10px'><div id=a style='width:30px;background:red;border:2px solid blue'>A</div><div id=b style='width:30px;height:30px;background:green'>B</div></div><div style='display:flex;width:120px;height:70px;gap:10px;align-items:center'><div id=c style='width:30px;height:20px;background:red'></div><div id=e style='width:30px;height:40px;background:blue'></div></div>",
+        360,
+        640,
+    );
+    assert_eq!(
+        fill(&d, &p, "a", RED),
+        Rect {
+            x: 0,
+            y: 0,
+            width: 34,
+            height: 60
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "b", GREEN),
+        Rect {
+            x: 44,
+            y: 0,
+            width: 30,
+            height: 30
+        }
+    );
+    assert!(p.commands().iter().any(|c| c.node == id(&d, "a")
+        && c.kind == DrawKind::Fill(BLUE)
+        && c.rect
+            == Rect {
+                x: 0,
+                y: 58,
+                width: 34,
+                height: 2
+            }));
+    assert_eq!(
+        fill(&d, &p, "c", RED),
+        Rect {
+            x: 0,
+            y: 85,
+            width: 30,
+            height: 20
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "e", BLUE),
+        Rect {
+            x: 40,
+            y: 75,
+            width: 30,
+            height: 40
+        }
+    );
+}
+
+#[test]
+fn column_main_axis_gap_center_and_cross_end() {
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:flex;flex-direction:column;width:160px;height:180px;gap:10px;justify-content:center;align-items:flex-end'><div id=a style='width:50px;height:30px;background:red'></div><div id=b style='width:80px;height:40px;background:blue'></div></div><div id=tail style='height:10px;background:green'></div>",
+        360,
+        640,
+    );
+    assert_eq!(
+        fill(&d, &p, "a", RED),
+        Rect {
+            x: 110,
+            y: 50,
+            width: 50,
+            height: 30
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "b", BLUE),
+        Rect {
+            x: 80,
+            y: 90,
+            width: 80,
+            height: 40
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "tail", GREEN),
+        Rect {
+            x: 0,
+            y: 180,
+            width: 360,
+            height: 10
+        }
+    );
+}
+
+#[test]
+fn main_axis_distribution_is_deterministic_for_multiple_items() {
+    for (mode, positions) in [
+        ("flex-start", [0, 30, 60]),
+        ("center", [25, 55, 85]),
+        ("flex-end", [50, 80, 110]),
+        ("space-between", [0, 55, 110]),
+        ("space-around", [8, 55, 101]),
+        ("space-evenly", [12, 55, 97]),
+    ] {
+        let markup = format!(
+            "<body style='margin:0'><div style='display:flex;width:130px;gap:10px;justify-content:{mode}'><div id=a style='width:20px;height:10px;background:red'></div><div id=b style='width:20px;height:10px;background:red'></div><div id=c style='width:20px;height:10px;background:red'></div></div>"
+        );
+        let (d, p) = render(&markup, 360, 640);
+        assert_eq!(
+            ["a", "b", "c"].map(|n| fill(&d, &p, n, RED).x),
+            positions,
+            "{mode}"
+        );
+    }
+}
+
+struct MobileMeasure;
+impl layout::TextMeasure for MobileMeasure {
+    fn width(&self, text: &str, font: u32) -> Result<u32, layout::Error> {
+        Ok(text.chars().count() as u32 * font.div_ceil(2))
+    }
+}
+#[test]
+fn mobile_measured_row_and_nested_column_keep_real_link_hit() {
+    let markup = "<body style='margin:0'><div style='height:120px'></div><nav style='display:flex;width:240px;gap:12px;justify-content:center'><a href='local:approved' id=a style='background:red;padding:4px'>Open</a> <a href='local:other' id=b style='background:blue;padding:4px'>Next</a><a style='display:none'>Hidden</a></nav><section style='display:flex;flex-direction:column;gap:5px'><div id=one style='height:10px;background:red'></div><div id=two style='height:10px;background:green'></div></section>";
+    let doc = parse(markup);
+    let viewport = Viewport {
+        width: 240,
+        height: 100,
+    };
+    let styles = css::compute(&doc, &[], css::Limits::default()).unwrap();
+    let paint = layout::layout_with_measurer(
+        &doc,
+        &styles,
+        viewport,
+        layout::Limits::default(),
+        &MobileMeasure,
+    )
+    .unwrap();
+    assert_eq!(
+        fill(&doc, &paint, "a", RED),
+        Rect {
+            x: 74,
+            y: 120,
+            width: 40,
+            height: 28
+        }
+    );
+    assert_eq!(
+        fill(&doc, &paint, "b", BLUE),
+        Rect {
+            x: 126,
+            y: 120,
+            width: 40,
+            height: 28
+        }
+    );
+    assert_eq!(
+        fill(&doc, &paint, "one", RED),
+        Rect {
+            x: 0,
+            y: 148,
+            width: 240,
+            height: 10
+        }
+    );
+    assert_eq!(
+        fill(&doc, &paint, "two", GREEN),
+        Rect {
+            x: 0,
+            y: 163,
+            width: 240,
+            height: 10
+        }
+    );
+    let scroll = paint.clamp_scroll(Scroll { x: 0, y: 120 });
+    let word = paint
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind,DrawKind::Text{content,..} if paint.text(content)==Some("Open")))
+        .unwrap();
+    let hit = layout::local_anchor_at(
+        &doc,
+        &paint,
+        scroll,
+        word.rect.x + 1,
+        word.rect.y - scroll.y as i32 + 1,
+    )
+    .unwrap();
+    assert_eq!(hit.page_id, "approved");
+    assert!(paint.commands().iter().all(
+        |c| !matches!(c.kind,DrawKind::Text{content,..} if paint.text(content)==Some("Hidden"))
+    ));
+}
+
+#[test]
+fn nested_flex_and_unsupported_auto_size_or_wrap_fallback_preserve_readability() {
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:flex;width:180px;gap:10px'><div style='display:flex;flex-direction:column;width:80px;gap:5px'><div id=a style='height:15px;background:red'></div><div id=b style='height:15px;background:green'></div></div><div id=c style='width:60px;height:20px;background:blue'></div></div><div style='display:flex;flex-wrap:wrap'><div id=x style='height:20px;background:red'></div><div id=y style='height:20px;background:blue'></div></div><div style='display:flex'><div id=z style='background:green'><div>Complex</div></div><div id=w style='height:20px;background:red'></div></div>",
+        360,
+        640,
+    );
+    assert_eq!(
+        fill(&d, &p, "a", RED),
+        Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 15
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "b", GREEN),
+        Rect {
+            x: 0,
+            y: 20,
+            width: 80,
+            height: 15
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "c", BLUE),
+        Rect {
+            x: 90,
+            y: 0,
+            width: 60,
+            height: 20
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "x", RED),
+        Rect {
+            x: 0,
+            y: 35,
+            width: 360,
+            height: 20
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "y", BLUE),
+        Rect {
+            x: 0,
+            y: 55,
+            width: 360,
+            height: 20
+        }
+    );
+    assert_eq!(fill(&d, &p, "z", GREEN).width, 360);
+    assert_eq!(fill(&d, &p, "w", RED).y, 95);
+}
+
+#[test]
+fn overflow_remains_visible_and_extent_budget_aborts_without_partial_list() {
+    let markup = "<body style='margin:0'><div style='display:flex;width:100px;gap:10px'><div id=a style='width:80px;height:20px;background:red'></div><div id=b style='width:80px;height:20px;background:blue'></div></div>";
+    let (d, p) = render(markup, 100, 100);
+    assert_eq!(fill(&d, &p, "b", BLUE).x, 90);
+    assert_eq!(p.page_size().width, 170);
+    let styles = css::compute(&d, &[], css::Limits::default()).unwrap();
+    assert!(matches!(
+        layout::layout(
+            &d,
+            &styles,
+            Viewport {
+                width: 100,
+                height: 100
+            },
+            layout::Limits {
+                max_extent: 150,
+                ..Default::default()
+            }
+        ),
+        Err(layout::Error::Limit(_))
+    ));
+    assert!(matches!(
+        layout::layout(
+            &d,
+            &styles,
+            Viewport {
+                width: 100,
+                height: 100
+            },
+            layout::Limits {
+                max_draw_items: 1,
+                ..Default::default()
+            }
+        ),
+        Err(layout::Error::Limit(_))
+    ));
+}
+
+#[test]
+fn bounded_flex_plan_and_unsupported_anonymous_runs_fall_back_without_partial_paint() {
+    let markup = format!(
+        "<body style='margin:0'><div style='display:flex'><div id=a style='height:10px;background:red'></div><div id=b style='height:10px;background:blue'></div>{}</div>",
+        "<span hidden></span>".repeat(1024)
+    );
+    let (d, p) = render(&markup, 360, 640);
+    assert_eq!(
+        fill(&d, &p, "a", RED),
+        Rect {
+            x: 0,
+            y: 0,
+            width: 360,
+            height: 10
+        }
+    );
+    assert_eq!(
+        fill(&d, &p, "b", BLUE),
+        Rect {
+            x: 0,
+            y: 10,
+            width: 360,
+            height: 10
+        }
+    );
+    let (d, p) = render(
+        "<body style='margin:0'><div style='display:flex'>One<!--separator-->Two<div id=x style='height:10px;background:green'></div></div>",
+        360,
+        640,
+    );
+    assert_eq!(
+        fill(&d, &p, "x", GREEN),
+        Rect {
+            x: 0,
+            y: 20,
+            width: 360,
+            height: 10
+        }
+    );
+}
+
+#[test]
+fn skipped_flex_children_keep_normal_visit_and_depth_budgets() {
+    let skipped = "<!--x--><span hidden>unvisited descendant</span> \n ".repeat(16);
+    let flex = format!(
+        "<body style='margin:0'><div style='display:flex'><div>Visible</div>{skipped}</div>"
+    );
+    let normal = flex.replace("display:flex", "display:block");
+    let render_bounded = |markup: &str, depth: usize| {
+        let doc = parse(markup);
+        let style = css::compute(&doc, &[], css::Limits::default()).unwrap();
+        layout::layout(
+            &doc,
+            &style,
+            Viewport {
+                width: 360,
+                height: 640,
+            },
+            layout::Limits {
+                max_nodes: doc.nodes().len(),
+                max_depth: depth,
+                ..Default::default()
+            },
+        )
+    };
+    let a = render_bounded(&flex, 32).unwrap();
+    let b = render_bounded(&normal, 32).unwrap();
+    assert_eq!(a.stats().visited_nodes, b.stats().visited_nodes);
+    // A flex containing only ignored children must reject exactly as a block
+    // when visiting their depth is out of budget.
+    for display in ["flex", "block"] {
+        let markup = format!(
+            "<body><div style='display:{display}'><!--ignored--><span hidden>hidden</span> </div>"
+        );
+        assert!(
+            matches!(
+                render_bounded(&markup, 3),
+                Err(layout::Error::Limit("layout depth"))
+            ),
+            "{display}"
+        );
+    }
+    // A successful plan counts direct children before descending into an
+    // intrinsic text item, and fallbacks still count through ordinary flow.
+    assert!(matches!(
+        render_bounded(&flex, 4),
+        Err(layout::Error::Limit("layout depth"))
+    ));
+    let fallback = flex.replace("display:flex", "display:flex;flex-wrap:wrap");
+    let fallback_paint = render_bounded(&fallback, 32).unwrap();
+    assert_eq!(
+        fallback_paint.stats().visited_nodes,
+        b.stats().visited_nodes
+    );
+}
