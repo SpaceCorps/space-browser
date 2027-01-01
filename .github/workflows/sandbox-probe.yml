@@ -1,0 +1,27 @@
+name: Fixed Linux worker capability probe
+on:
+  pull_request:
+    paths:
+      - 'sandbox_probe/**'
+      - '.github/workflows/sandbox-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic-linux-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Compile and exercise fixed unprivileged capability probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          dir=$(mktemp -d)
+          trap 'rm -f -- "$dir/fixed-probe"; rmdir -- "$dir"' EXIT
+          cc -std=c17 -O2 -Wall -Wextra -Werror -pedantic sandbox_probe/probe.c -o "$dir/fixed-probe"
+          FIXTURE_PROBE_EXECUTABLE="$dir/fixed-probe" python3 -B sandbox_probe/test_probe.py
