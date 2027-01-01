@@ -77,7 +77,7 @@ fn cycles_fallbacks_and_invalid_compute_do_not_reveal_old_winners() {
 #[test]
 fn resource_caps_and_no_exponential_expansion() {
     let mut source = String::from("<style>p{");
-    for i in 0..129 {
+    for i in 0..161 {
         source.push_str(&format!("--name{i}:1px;"));
     }
     source.push_str("}</style><p>Text</p>");
@@ -159,4 +159,41 @@ fn malformed_var_calls_do_not_replace_valid_earlier_declarations() {
     )
     .unwrap();
     assert!(!list.commands().iter().any(|c|matches!(c.kind,DrawKind::Text{content,..} if list.text(content).is_some_and(|s|s.contains("Hidden")))));
+}
+
+#[test]
+fn many_custom_names_keep_per_map_and_retained_entry_bounds() {
+    let declarations = |count: usize| {
+        (0..count)
+            .map(|i| format!("--n{i}:red;"))
+            .collect::<String>()
+    };
+    let d = doc(&format!(
+        "<style>:root{{{}}}p{{color:var(--n159)}}</style><p id=x>Color</p>",
+        declarations(160)
+    ));
+    let s = css::compute(&d, &[], css::Limits::default()).unwrap();
+    assert_eq!(get(&s, &d, "x", Property::Color), "red");
+    let too_many = doc(&format!(
+        "<style>:root{{{}}}</style><p>Text</p>",
+        declarations(161)
+    ));
+    assert_eq!(
+        css::compute(&too_many, &[], css::Limits::default()).unwrap_err(),
+        css::Error::Limit("custom property names")
+    );
+    let inherited = doc(&format!(
+        "<style>:root{{{}}}p{{--extra:blue}}</style><p>Text</p>",
+        declarations(160)
+    ));
+    assert_eq!(
+        css::compute(&inherited, &[], css::Limits::default()).unwrap_err(),
+        css::Error::Limit("custom property names")
+    );
+    let many = "<p></p>".repeat(411);
+    let retained = doc(&format!("<style>p{{{}}}</style>{many}", declarations(160)));
+    assert_eq!(
+        css::compute(&retained, &[], css::Limits::default()).unwrap_err(),
+        css::Error::Limit("custom property retained entries")
+    );
 }

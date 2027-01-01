@@ -43,9 +43,10 @@ grep -Eq '[12] CSS fetched, [12] CSS applied' "$EVIDENCE/public-css.xml" || { di
 click_desc Back
 await_receipt local:home home-after-css
 # The corporation's public homepage declares an anonymous same-origin stylesheet.
-# Its stylesheet can exceed the current body cap; the page itself must still paint.
+# The measured 46KiB sheet fits the bounded 64KiB lane and must really apply.
 address 'https://spacecorps.tech/'
 await_receipt 'https://spacecorps.tech/' public-homepage
+grep -Fq '1 CSS fetched, 1 CSS applied' "$EVIDENCE/public-homepage.xml" || { diagnostic public-homepage; exit 1; }
 click_desc Back
 await_receipt local:home home-after-public-homepage
 address 'http://example.com/'

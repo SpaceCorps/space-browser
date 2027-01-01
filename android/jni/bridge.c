@@ -7,7 +7,7 @@ typedef int32_t (*measure_fn)(void *, const uint8_t *, size_t, uint32_t);
 extern size_t sb_android_render(uint32_t, uint32_t, uint32_t, measure_fn, void *, uint8_t *, size_t);
 #define MAX_PACKET (1024u * 1024u)
 #define MAX_DOCUMENT (512u * 1024u)
-#define MAX_CSS_PACKET (4u + 2u * (8u + 32u * 1024u))
+#define MAX_CSS_PACKET (4u + 2u * (8u + 64u * 1024u))
 #define MAX_PLAN (4u + 2u * (8u + 2048u))
 extern size_t sb_android_stylesheet_plan(const uint8_t *, size_t, uint8_t *, size_t);
 extern size_t sb_android_render_remote_css(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, const uint8_t *, size_t, measure_fn, void *, uint8_t *, size_t);
