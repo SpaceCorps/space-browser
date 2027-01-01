@@ -523,11 +523,94 @@ fn color(s: &str) -> Option<Color> {
     }
 }
 
+// Single-line flex layout is intentionally bounded independently of ordinary
+// flow. The plan and paint metadata are temporary; retained output is still
+// governed by the existing display-list budget.
+const MAX_FLEX_ITEMS: usize = 1024;
+const MAX_FLEX_INTRINSIC_BYTES: usize = 512;
+const MAX_ACTIVE_FLEX_ITEMS: usize = 4096;
+const MAX_FLEX_TRANSLATED_COMMANDS: usize = 2_000_000;
+#[derive(Clone, Copy)]
+struct BlockSizing {
+    basis: u32,
+    intrinsic_content: Option<u32>,
+    flex_item: bool,
+}
+#[derive(Clone, Copy)]
+struct BlockPaint {
+    rect: Rect,
+    margin: Edges,
+    border: [u32; 4],
+    fill: Option<usize>,
+    border_draw: [Option<usize>; 4],
+    auto_height: bool,
+}
+#[derive(Clone, Copy)]
+struct FlexPlan {
+    node: NodeId,
+    intrinsic_content: Option<u32>,
+}
+#[derive(Clone, Copy)]
+struct FlexPaint {
+    start: usize,
+    end: usize,
+    width: u32,
+    height: u32,
+    block: Option<BlockPaint>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlexAxis {
+    Row,
+    Column,
+}
+#[derive(Clone, Copy)]
+enum FlexAlign {
+    Start,
+    End,
+    Center,
+    Stretch,
+}
+#[derive(Clone, Copy)]
+enum FlexJustify {
+    Start,
+    End,
+    Center,
+    Between,
+    Around,
+    Evenly,
+}
+#[derive(Clone, Copy)]
+struct FlexSettings {
+    axis: FlexAxis,
+    align: FlexAlign,
+    justify: FlexJustify,
+    minimum_inner_height: u32,
+    gap: u32,
+}
+impl FlexJustify {
+    fn offset(self, spare: u32, i: usize, n: usize) -> u32 {
+        let s = u64::from(spare);
+        let i = i as u64;
+        let n = n as u64;
+        match self {
+            Self::Start => 0,
+            Self::End => spare,
+            Self::Center => spare / 2,
+            Self::Between if n > 1 => (s * i / (n - 1)) as u32,
+            Self::Around if n > 0 => (s * (2 * i + 1) / (2 * n)) as u32,
+            Self::Evenly => (s * (i + 1) / (n + 1)) as u32,
+            _ => 0,
+        }
+    }
+}
+
 struct Engine<'a> {
     doc: &'a Document,
     styles: &'a dyn StyleSource,
     measure: Option<&'a dyn TextMeasure>,
     measured_bytes: usize,
+    active_flex_items: usize,
+    translated_flex_commands: usize,
     limits: Limits,
     out: DisplayList,
 }
@@ -1198,13 +1281,7 @@ impl Engine<'_> {
         }
         Ok(())
     }
-    fn node(
-        &mut self,
-        id: NodeId,
-        parent: TextStyle,
-        f: &mut Flow,
-        depth: usize,
-    ) -> Result<(), Error> {
+    fn visit(&mut self, depth: usize) -> Result<(), Error> {
         if depth > self.limits.max_depth {
             return Err(Error::Limit("layout depth"));
         }
@@ -1212,6 +1289,16 @@ impl Engine<'_> {
         if self.out.stats.visited_nodes > self.limits.max_nodes {
             return Err(Error::Limit("layout nodes"));
         }
+        Ok(())
+    }
+    fn node(
+        &mut self,
+        id: NodeId,
+        parent: TextStyle,
+        f: &mut Flow,
+        depth: usize,
+    ) -> Result<(), Error> {
+        self.visit(depth)?;
         let node = self.doc.node(id).ok_or(Error::InvalidDom)?;
         // Text inherits its owner's resolved layout style, not a separately re-applied relative size.
         match &node.kind {
@@ -1248,6 +1335,389 @@ impl Engine<'_> {
             _ => Ok(()),
         }
     }
+    // Max-content width for a small, single normal/nowrap text fragment.
+    // Complex auto-sized subtrees fall back to normal flow rather than inventing
+    // an equal distribution and calling it Flexbox.
+    fn simple_intrinsic(&mut self, text: &str, style: TextStyle) -> Result<Option<u32>, Error> {
+        if !matches!(style.whitespace, WhiteSpace::Normal | WhiteSpace::NoWrap)
+            || text.len() > MAX_FLEX_INTRINSIC_BYTES
+            || (text.chars().count() as u64) * u64::from(style.font) > 12_000
+        {
+            return Ok(None);
+        }
+        let mut collapsed = String::new();
+        collapsed
+            .try_reserve(text.len())
+            .map_err(|_| Error::Limit("flex intrinsic allocation"))?;
+        let mut space = false;
+        for c in text.chars() {
+            if css_space(c) {
+                space = !collapsed.is_empty();
+            } else {
+                if space {
+                    collapsed.push(' ');
+                }
+                space = false;
+                collapsed.push(c);
+            }
+        }
+        if collapsed.is_empty() || style.font == 0 {
+            return Ok(Some(0));
+        }
+        let w = if self.measure.is_some() {
+            self.measured_width(&collapsed, style.font)?
+        } else {
+            let count = collapsed.chars().count() as u64;
+            let advance = u64::from((style.font * 3).div_ceil(5).max(1));
+            u32::try_from(count * advance).map_err(|_| Error::Limit("flex intrinsic width"))?
+        };
+        if w > self.limits.max_extent {
+            return Err(Error::Limit("flex intrinsic width"));
+        }
+        Ok(Some(w))
+    }
+    fn simple_item_intrinsic(
+        &mut self,
+        id: NodeId,
+        style: TextStyle,
+    ) -> Result<Option<u32>, Error> {
+        let mut text = None;
+        for child in self.doc.children(id) {
+            match &self.doc.node(child).ok_or(Error::InvalidDom)?.kind {
+                NodeKind::Text(value) if !value.chars().all(css_space) => {
+                    if text.is_some() {
+                        return Ok(None);
+                    }
+                    text = Some(value.as_str());
+                }
+                NodeKind::Text(_) | NodeKind::Comment(_) => {}
+                _ => return Ok(None),
+            }
+        }
+        self.simple_intrinsic(text.unwrap_or(""), style)
+    }
+    fn flex_extent(&self, values: &[u32]) -> Result<u32, Error> {
+        let total: u64 = values.iter().map(|&v| u64::from(v)).sum();
+        if total > u64::from(self.limits.max_extent) {
+            return Err(Error::Limit("flex extent"));
+        }
+        Ok(total as u32)
+    }
+    fn shift_flex_commands(
+        &mut self,
+        start: usize,
+        end: usize,
+        dx: u32,
+        dy: u32,
+    ) -> Result<(), Error> {
+        if dx == 0 && dy == 0 {
+            return Ok(());
+        }
+        self.translated_flex_commands = self
+            .translated_flex_commands
+            .checked_add(end - start)
+            .filter(|&v| v <= MAX_FLEX_TRANSLATED_COMMANDS)
+            .ok_or(Error::Limit("flex translation work"))?;
+        for index in start..end {
+            let mut r = self.out.commands[index].rect;
+            r.x += dx as i32;
+            r.y += dy as i32;
+            self.bound(r)?;
+            self.out.commands[index].rect = r;
+        }
+        Ok(())
+    }
+    fn flex_children(
+        &mut self,
+        id: NodeId,
+        style: TextStyle,
+        inner: &mut Flow,
+        depth: usize,
+        minimum_inner_height: u32,
+        definite_height: bool,
+    ) -> Result<bool, Error> {
+        // Only a single, horizontal-writing-mode row or column is implemented.
+        // Unsupported wrapping/reverse/complex auto-size returns to normal flow
+        // before any child drawing is committed.
+        if !matches!(self.get(id, "flex-wrap"), None | Some("nowrap")) {
+            return Ok(false);
+        }
+        let axis = match self.get(id, "flex-direction") {
+            None | Some("row") => FlexAxis::Row,
+            Some("column") => FlexAxis::Column,
+            _ => return Ok(false),
+        };
+        let align = match self.get(id, "align-items") {
+            None | Some("normal" | "stretch") => FlexAlign::Stretch,
+            Some("start" | "flex-start" | "self-start") => FlexAlign::Start,
+            Some("end" | "flex-end" | "self-end") => FlexAlign::End,
+            Some("center") => FlexAlign::Center,
+            _ => return Ok(false),
+        };
+        let justify = match self.get(id, "justify-content") {
+            None | Some("normal" | "start" | "flex-start" | "left" | "stretch") => {
+                FlexJustify::Start
+            }
+            Some("end" | "flex-end") => FlexJustify::End,
+            Some("right") if axis == FlexAxis::Row => FlexJustify::End,
+            Some("right") => FlexJustify::Start,
+            Some("center") => FlexJustify::Center,
+            Some("space-between") => FlexJustify::Between,
+            Some("space-around") => FlexJustify::Around,
+            Some("space-evenly") => FlexJustify::Evenly,
+            _ => return Ok(false),
+        };
+        let count = self.doc.children(id).take(MAX_FLEX_ITEMS + 1).count();
+        if count > MAX_FLEX_ITEMS || self.active_flex_items + count > MAX_ACTIVE_FLEX_ITEMS {
+            return Ok(false);
+        }
+        let mut plan = Vec::new();
+        plan.try_reserve_exact(count)
+            .map_err(|_| Error::Limit("flex plan allocation"))?;
+        let doc = self.doc;
+        let mut previous_text = false;
+        for child in doc.children(id) {
+            let node = doc.node(child).ok_or(Error::InvalidDom)?;
+            let intrinsic = match &node.kind {
+                NodeKind::Text(text) => {
+                    // Whitespace-only anonymous flex items do not participate.
+                    if text.chars().all(css_space) {
+                        continue;
+                    }
+                    // A larger anonymous run spanning several text nodes requires
+                    // grouping and cross-node shaping; keep that case in normal flow.
+                    if previous_text {
+                        return Ok(false);
+                    }
+                    previous_text = true;
+                    if axis == FlexAxis::Row || !matches!(align, FlexAlign::Stretch) {
+                        let Some(w) = self.simple_intrinsic(text, style)? else {
+                            return Ok(false);
+                        };
+                        Some(w)
+                    } else {
+                        None
+                    }
+                }
+                NodeKind::Element { name, attributes } => {
+                    if self.display(child, name) == Display::None
+                        || attributes.iter().any(|a| a.name == "hidden")
+                    {
+                        continue;
+                    }
+                    if matches!(name.as_str(), "img" | "br")
+                        || matches!(self.get(child, "display"), Some("contents"))
+                        || matches!(self.get(child, "position"), Some("absolute" | "fixed"))
+                        || ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+                            .iter()
+                            .any(|&p| self.get(child, p) == Some("auto"))
+                    {
+                        return Ok(false);
+                    }
+                    previous_text = false;
+                    let child_style = self.text_style(child, style);
+                    let width = self.len(child, "width", inner.width, child_style.font);
+                    if width.is_none() && self.get(child, "width").is_some_and(|v| v != "auto") {
+                        return Ok(false);
+                    }
+                    if self
+                        .len(child, "height", self.out.viewport.height, child_style.font)
+                        .is_none()
+                        && self.get(child, "height").is_some_and(|v| v != "auto")
+                    {
+                        return Ok(false);
+                    }
+                    if width.is_none()
+                        && (axis == FlexAxis::Row || !matches!(align, FlexAlign::Stretch))
+                    {
+                        let Some(w) = self.simple_item_intrinsic(child, child_style)? else {
+                            return Ok(false);
+                        };
+                        Some(w)
+                    } else {
+                        None
+                    }
+                }
+                _ => continue,
+            };
+            plan.push(FlexPlan {
+                node: child,
+                intrinsic_content: intrinsic,
+            });
+        }
+        // Keep both temporary vectors bounded across nested flex containers.
+        self.active_flex_items += count;
+        let gap = self
+            .len(
+                id,
+                "gap",
+                if axis == FlexAxis::Row {
+                    inner.width
+                } else if definite_height {
+                    minimum_inner_height
+                } else {
+                    0
+                },
+                style.font,
+            )
+            .unwrap_or(0);
+        let result = self.paint_flex_plan(
+            &plan,
+            style,
+            inner,
+            depth,
+            FlexSettings {
+                axis,
+                align,
+                justify,
+                minimum_inner_height,
+                gap,
+            },
+        );
+        self.active_flex_items -= count;
+        result.map(|()| true)
+    }
+    fn paint_flex_plan(
+        &mut self,
+        plan: &[FlexPlan],
+        style: TextStyle,
+        inner: &mut Flow,
+        depth: usize,
+        settings: FlexSettings,
+    ) -> Result<(), Error> {
+        let FlexSettings {
+            axis,
+            align,
+            justify,
+            minimum_inner_height,
+            gap,
+        } = settings;
+        let mut paints = Vec::new();
+        paints
+            .try_reserve_exact(plan.len())
+            .map_err(|_| Error::Limit("flex paint allocation"))?;
+        let mut list_index = 0;
+        let mut used = 0;
+        let mut cross = 0;
+        for item in plan {
+            self.visit(depth + 1)?;
+            let id = item.node;
+            let node = self.doc.node(id).ok_or(Error::InvalidDom)?;
+            let start = self.out.commands.len();
+            let mut f = Flow::new(inner.x, inner.y, inner.width, style, start);
+            f.list_index = list_index;
+            let (w, h, block) = match &node.kind {
+                NodeKind::Text(text) => {
+                    f.width = item.intrinsic_content.unwrap_or(inner.width);
+                    self.text(id, text, style, &mut f)?;
+                    self.flush(&mut f, false)?;
+                    (f.width, (f.y - inner.y) as u32, None)
+                }
+                NodeKind::Element { name, .. } => {
+                    let mut child_style = self.text_style(id, style);
+                    if name == "pre" && self.get(id, "white-space").is_none() {
+                        child_style.whitespace = WhiteSpace::Pre;
+                    }
+                    let b = self.block_sized(
+                        id,
+                        name,
+                        child_style,
+                        &mut f,
+                        depth + 1,
+                        BlockSizing {
+                            basis: inner.width,
+                            intrinsic_content: item.intrinsic_content,
+                            flex_item: true,
+                        },
+                    )?;
+                    let width = self.flex_extent(&[b.rect.width, b.margin.left, b.margin.right])?;
+                    let height =
+                        self.flex_extent(&[b.rect.height, b.margin.top, b.margin.bottom])?;
+                    (width, height, Some(b))
+                }
+                _ => return Err(Error::InvalidDom),
+            };
+            list_index = f.list_index;
+            let (main, c) = if axis == FlexAxis::Row {
+                (w, h)
+            } else {
+                (h, w)
+            };
+            used = self.flex_extent(&[used, if paints.is_empty() { 0 } else { gap }, main])?;
+            cross = cross.max(c);
+            paints.push(FlexPaint {
+                start,
+                end: self.out.commands.len(),
+                width: w,
+                height: h,
+                block,
+            });
+        }
+        let main_available = if axis == FlexAxis::Row {
+            inner.width
+        } else {
+            minimum_inner_height.max(used)
+        };
+        let cross_available = if axis == FlexAxis::Row {
+            cross.max(minimum_inner_height)
+        } else {
+            inner.width
+        };
+        let spare = main_available.saturating_sub(used);
+        let mut cursor = 0;
+        let n = paints.len();
+        for (i, p) in paints.iter_mut().enumerate() {
+            if axis == FlexAxis::Row
+                && matches!(align, FlexAlign::Stretch)
+                && let Some(mut b) = p.block
+                && b.auto_height
+                && p.height < cross_available
+            {
+                b.rect.height = self.flex_extent(&[b.rect.height, cross_available - p.height])?;
+                self.set_block_paint(b)?;
+                p.height = cross_available;
+            }
+            let (main, c) = if axis == FlexAxis::Row {
+                (p.width, p.height)
+            } else {
+                (p.height, p.width)
+            };
+            let main_offset = self.flex_extent(&[cursor, justify.offset(spare, i, n)])?;
+            let cross_spare = cross_available.saturating_sub(c);
+            let cross_offset = match align {
+                FlexAlign::End => cross_spare,
+                FlexAlign::Center => cross_spare / 2,
+                _ => 0,
+            };
+            let (dx, dy) = if axis == FlexAxis::Row {
+                (main_offset, cross_offset)
+            } else {
+                (cross_offset, main_offset)
+            };
+            self.bound(Rect {
+                x: inner.x + dx as i32,
+                y: inner.y + dy as i32,
+                width: p.width,
+                height: p.height,
+            })?;
+            self.shift_flex_commands(p.start, p.end, dx, dy)?;
+            cursor = self.flex_extent(&[cursor, main, if i + 1 < n { gap } else { 0 }])?;
+        }
+        let consumed = if axis == FlexAxis::Row {
+            cross_available
+        } else {
+            main_available
+        };
+        inner.y += consumed as i32;
+        self.bound(Rect {
+            x: inner.x,
+            y: inner.y,
+            width: 0,
+            height: 0,
+        })?;
+        inner.line_start = self.out.commands.len();
+        Ok(())
+    }
     fn block(
         &mut self,
         id: NodeId,
@@ -1256,12 +1726,35 @@ impl Engine<'_> {
         parent: &mut Flow,
         depth: usize,
     ) -> Result<(), Error> {
+        self.block_sized(
+            id,
+            tag,
+            s,
+            parent,
+            depth,
+            BlockSizing {
+                basis: parent.width,
+                intrinsic_content: None,
+                flex_item: false,
+            },
+        )
+        .map(|_| ())
+    }
+    fn block_sized(
+        &mut self,
+        id: NodeId,
+        tag: &str,
+        s: TextStyle,
+        parent: &mut Flow,
+        depth: usize,
+        sizing: BlockSizing,
+    ) -> Result<BlockPaint, Error> {
         self.flush(parent, false)?;
         self.out.stats.blocks += 1;
         let m = self.edges(
             id,
             ["margin-top", "margin-right", "margin-bottom", "margin-left"],
-            parent.width,
+            sizing.basis,
             s.font,
             if tag == "body" { 8 } else { 0 },
         );
@@ -1273,7 +1766,7 @@ impl Engine<'_> {
                 "padding-bottom",
                 "padding-left",
             ],
-            parent.width,
+            sizing.basis,
             s.font,
             0,
         );
@@ -1283,8 +1776,8 @@ impl Engine<'_> {
             .saturating_add(p.right)
             .saturating_add(border[1])
             .saturating_add(border[3]);
-        let available = parent.width.saturating_sub(m.left.saturating_add(m.right));
-        let requested = self.len(id, "width", parent.width, s.font);
+        let available = sizing.basis.saturating_sub(m.left.saturating_add(m.right));
+        let requested = self.len(id, "width", sizing.basis, s.font);
         let border_box = self.get(id, "box-sizing") == Some("border-box");
         let content = requested
             .map(|w| {
@@ -1294,16 +1787,20 @@ impl Engine<'_> {
                     w
                 }
             })
-            .unwrap_or(available.saturating_sub(horizontal));
+            .unwrap_or_else(|| {
+                sizing
+                    .intrinsic_content
+                    .unwrap_or(available.saturating_sub(horizontal))
+            });
         let mut content = content;
-        if let Some(max) = self.len(id, "max-width", parent.width, s.font) {
+        if let Some(max) = self.len(id, "max-width", sizing.basis, s.font) {
             content = content.min(if border_box {
                 max.saturating_sub(horizontal)
             } else {
                 max
             });
         }
-        if let Some(min) = self.len(id, "min-width", parent.width, s.font) {
+        if let Some(min) = self.len(id, "min-width", sizing.basis, s.font) {
             content = content.max(if border_box {
                 min.saturating_sub(horizontal)
             } else {
@@ -1311,8 +1808,8 @@ impl Engine<'_> {
             });
         }
         let outer = horizontal.saturating_add(content);
-        let auto_left = self.get(id, "margin-left") == Some("auto");
-        let auto_right = self.get(id, "margin-right") == Some("auto");
+        let auto_left = !sizing.flex_item && self.get(id, "margin-left") == Some("auto");
+        let auto_right = !sizing.flex_item && self.get(id, "margin-right") == Some("auto");
         let spare = available.saturating_sub(outer);
         let x = parent.x
             + m.left as i32
@@ -1389,22 +1886,35 @@ impl Engine<'_> {
             };
             self.text(id, &marker, s, &mut inner)?;
         }
-        self.children(id, s, &mut inner, depth)?;
-        self.flush(&mut inner, false)?;
-        let actual = (inner.y - inner_y).max(0) as u32;
-        let specified = self
-            .len(id, "height", self.out.viewport.height, s.font)
-            .unwrap_or(0);
+        let specified = self.len(id, "height", self.out.viewport.height, s.font);
         let min = self
             .len(id, "min-height", self.out.viewport.height, s.font)
             .unwrap_or(0);
-        // In this pilot explicit heights establish a minimum; children always remain visible unless display:none.
-        let height = actual
-            .max(specified.max(min).saturating_sub(if border_box {
+        let minimum_inner_height = specified
+            .unwrap_or(0)
+            .max(min)
+            .saturating_sub(if border_box {
                 p.top + p.bottom + border[0] + border[2]
             } else {
                 0
-            }))
+            });
+        if self.get(id, "display") != Some("flex")
+            || !self.flex_children(
+                id,
+                s,
+                &mut inner,
+                depth,
+                minimum_inner_height,
+                specified.is_some(),
+            )?
+        {
+            self.children(id, s, &mut inner, depth)?;
+        }
+        self.flush(&mut inner, false)?;
+        let actual = (inner.y - inner_y).max(0) as u32;
+        // Preserve the pilot's explicit-height-as-minimum overflow behavior.
+        let height = actual
+            .max(minimum_inner_height)
             .saturating_add(p.top)
             .saturating_add(p.bottom)
             .saturating_add(border[0])
@@ -1415,6 +1925,39 @@ impl Engine<'_> {
             width: outer,
             height,
         };
+        let paint = BlockPaint {
+            rect: r,
+            margin: m,
+            border,
+            fill,
+            border_draw,
+            auto_height: specified.is_none(),
+        };
+        self.set_block_paint(paint)?;
+        parent.y = y + height as i32 + m.bottom as i32;
+        self.bound(Rect {
+            x: parent.x,
+            y: parent.y,
+            width: 0,
+            height: 0,
+        })?;
+        parent.line_start = self.out.commands.len();
+        Ok(paint)
+    }
+    fn set_block_paint(&mut self, paint: BlockPaint) -> Result<(), Error> {
+        let BlockPaint {
+            rect: r,
+            border,
+            fill,
+            border_draw,
+            ..
+        } = paint;
+        let Rect {
+            x,
+            y,
+            width: outer,
+            height,
+        } = r;
         self.bound(r)?;
         if let Some(i) = fill {
             self.out.commands[i].rect = r;
@@ -1450,14 +1993,6 @@ impl Engine<'_> {
                 self.out.commands[index].rect = border_rects[i];
             }
         }
-        parent.y = y + height as i32 + m.bottom as i32;
-        self.bound(Rect {
-            x: parent.x,
-            y: parent.y,
-            width: 0,
-            height: 0,
-        })?;
-        parent.line_start = self.out.commands.len();
         Ok(())
     }
 }
@@ -1520,6 +2055,8 @@ fn layout_impl(
         styles,
         measure,
         measured_bytes: 0,
+        active_flex_items: 0,
+        translated_flex_commands: 0,
         limits,
         out: DisplayList {
             viewport,

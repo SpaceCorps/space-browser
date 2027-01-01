@@ -5,6 +5,7 @@ on:
       - 'src/**'
       - 'tests/conformance.rs'
       - 'tests/html.rs'
+      - 'tests/flex_layout.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/static-conformance.yml'
@@ -21,6 +22,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: rustup default stable
-      - run: rustfmt --edition 2024 --check src/html/dom.rs tests/html.rs tests/conformance.rs
-      - run: cargo test --locked --offline --test html --test conformance -- --nocapture
-      - run: cargo clippy --locked --offline --lib --test html --test conformance -- -D warnings
+      - run: rustfmt --edition 2024 --check src/html/dom.rs src/layout/mod.rs tests/html.rs tests/flex_layout.rs tests/conformance.rs
+      - run: cargo test --locked --offline --test html --test flex_layout --test conformance -- --nocapture
+      - run: cargo clippy --locked --offline --lib --test html --test flex_layout --test conformance -- -D warnings

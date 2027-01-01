@@ -228,12 +228,11 @@ const CASES: &[Case] = &[
         FillRect("x"),
         "0,0,40,20",
     ),
-    gap(
+    pass(
         "layout.flex-row",
         "<div style='display:flex'><div id=a>One</div><div id=b>Two</div></div>",
         SameRow("a", "b"),
         "true",
-        "false",
     ),
     gap(
         "layout.grid-columns",
