@@ -208,6 +208,61 @@ fn length(s: &str, negative: bool, auto: bool, percent: bool) -> bool {
     }
     false
 }
+// A single background-position component, or the two-component
+// horizontal/vertical position grammar (including reversed keyword pairs).
+// A syntactically valid position-only background shorthand resets the color
+// to its initial transparent value. Unsupported image/mixed/three-/four-value
+// positions are still ignored rather than manufacturing a backdrop.
+fn position_only_background(s: &str, tokens: &[Token]) -> bool {
+    #[derive(Clone, Copy)]
+    enum Component {
+        Horizontal,
+        Vertical,
+        Center,
+        Offset,
+    }
+    let component = |token: &Token| -> Option<Component> {
+        match &token.kind {
+            Kind::Ident(v) if matches!(v.to_ascii_lowercase().as_str(), "left" | "right") => {
+                Some(Component::Horizontal)
+            }
+            Kind::Ident(v) if matches!(v.to_ascii_lowercase().as_str(), "top" | "bottom") => {
+                Some(Component::Vertical)
+            }
+            Kind::Ident(v) if v.eq_ignore_ascii_case("center") => Some(Component::Center),
+            Kind::Number | Kind::Dimension | Kind::Percentage
+                if length(
+                    &s.get(token.start..token.end)?.to_ascii_lowercase(),
+                    true,
+                    false,
+                    true,
+                ) =>
+            {
+                Some(Component::Offset)
+            }
+            _ => None,
+        }
+    };
+    let mut parts = tokens.iter().filter(|t| !syntax::space(t));
+    let Some(first) = parts.next().and_then(component) else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return true;
+    };
+    let Some(second) = component(second) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    use Component::*;
+    matches!(
+        (first, second),
+        (Horizontal | Center | Offset, Vertical | Center | Offset)
+            | (Vertical | Center, Horizontal | Center)
+    )
+}
 fn color(s: &str) -> bool {
     if let Some(hex) = s.strip_prefix('#') {
         return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
@@ -968,7 +1023,8 @@ fn segment(
     if name == "background" {
         // This engine models only the color member of background. Accept one
         // complete variable reference as a pending color shorthand, with the
-        // same cascade order as background-color. Mixed/gradient/image
+        // same cascade order as background-color. Valid position-only shorthand
+        // resets the modeled color. Mixed/gradient/image
         // expressions remain unsupported (do not invent a color).
         if contains_var(value) {
             b.work(value.len().saturating_mul(usize::from(MAX_VAR_DEPTH) + 1))?;
@@ -994,8 +1050,15 @@ fn segment(
         }
         let v = if lower == "none" {
             "transparent"
-        } else {
+        } else if allowed(BackgroundColor, &lower) {
             &lower
+        } else {
+            b.work(value.len())?;
+            if position_only_background(s, value) {
+                "transparent"
+            } else {
+                &lower
+            }
         };
         if allowed(BackgroundColor, v) {
             add_decl(out, BackgroundColor, v, important, pool, b)?;

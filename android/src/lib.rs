@@ -318,7 +318,7 @@ fn decode_sheets<'a>(
     Ok(result)
 }
 /// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -405,7 +405,8 @@ fn render_document(
         u32::from(fallback)
             | (u32::from(base_restricted) << 1)
             | (if fallback { 0 } else { linked.len() as u32 } << 2)
-            | (u32::from(list.stats().unsupported_positioning > 0) << 4),
+            | (u32::from(list.stats().unsupported_positioning > 0) << 4)
+            | (u32::from(list.stats().unsupported_inline_boxes > 0) << 5),
     ] {
         word(&mut out, v);
     }
@@ -704,6 +705,34 @@ mod tests {
         }
         assert_eq!(at, packet.len());
         commands
+    }
+    #[test]
+    fn native_inline_button_preserves_real_background_text_and_link_identity() {
+        let html=br#"<body style='margin:0;background:#141312'><a href='https://example.com/next' style='display:inline-flex;padding:4px 12px;min-height:44px;background:#00cc92;color:black;align-items:center;gap:8px'>Explore <svg width='16' height='16' aria-hidden='true'><path d='M1 1L4 4'/></svg></a></body>"#;
+        let packet = render_remote(html, false, 360, 600, &Measure).unwrap();
+        assert_eq!(
+            read(&packet, 32) & 32,
+            32,
+            "unsupported decorative vector is explicit"
+        );
+        let (mut at, mut fill, mut text) = (36, None, None);
+        for i in 0..read(&packet, 24) {
+            let len = read(&packet, at + 32) as usize;
+            if read(&packet, at) == 1 && read(&packet, at + 20) == 0xff00cc92 {
+                assert!(read(&packet, at + 12) > 40 && read(&packet, at + 16) >= 44);
+                fill = Some((i, read(&packet, at + 28)));
+            }
+            if read(&packet, at) == 2 && &packet[at + 36..at + 36 + len] == b"Explore" {
+                assert_eq!(read(&packet, at + 20), 0xff000000);
+                text = Some((i, read(&packet, at + 28)));
+            }
+            at += 36 + len;
+        }
+        let (fill, text) = (fill.unwrap(), text.unwrap());
+        assert!(
+            fill.0 < text.0 && fill.1 > 0 && fill.1 == text.1,
+            "paint, text and hit destination must be one actual anchor"
+        );
     }
     #[test]
     fn native_absolute_paint_and_explicit_partial_positioning_receipt() {
