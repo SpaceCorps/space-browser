@@ -12,6 +12,7 @@ if($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-host
 if((git -C $ReleaseSourceDirectory rev-parse HEAD).Trim() -cne $Commit){throw 'Exact released source required.'}
 . (Join-Path $ReleaseSourceDirectory 'scripts/release/WindowsReleaseCommon.ps1')
 Assert-ReleaseIdentity $Tag $Commit $UnsignedSha256
+$previousFixture=Get-PreviousSetupFixture $Tag
 if($ManifestSha256 -cnotmatch '^[0-9a-f]{64}$' -or $SignedUninstallerSha256 -cnotmatch '^[0-9a-f]{64}$' -or (Test-Path -LiteralPath $WorkDirectory)){throw 'Invalid immutable identity or work directory.'}
 $WorkDirectory=(New-Item -ItemType Directory -Path $WorkDirectory).FullName
 Assert-UnsignedAttestation $UnsignedArchive $Tag $Commit $UnsignedSha256 $AttestationBundle $TrustedRoot
@@ -43,39 +44,55 @@ Assert-ExePublisher $portableExe $signTool $Publisher
 Assert-ExeVersion $portableExe $Tag $Commit
 Assert-Render $portableExe (Join-Path $WorkDirectory 'portable.ppm')
 $profileCanary=$null
-if($Tag -ceq 'v0.1.1'){
-    if(-not $PreviousSetup -or (Get-FileHash -LiteralPath $PreviousSetup -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'd56daf2b4c0d6bec7abcc684f1d90352a6e0bc1a67b5b297ec4077d7e06133ff'){throw 'Exact publicly released v0.1.0 upgrade fixture required.'}
+if($previousFixture){
+    if(-not $PreviousSetup -or (Get-FileHash -LiteralPath $PreviousSetup -Algorithm SHA256).Hash.ToLowerInvariant() -cne $previousFixture.SetupSha256){throw 'Exact publicly released prior upgrade fixture required.'}
     Assert-ExePublisher $PreviousSetup $signTool $Publisher
     $oldResult=Invoke-CleanCandidate $PreviousSetup @('/S') 120000
     if($oldResult.ExitCode -ne 0){throw 'Previous signed release fixture install failed.'}
     $oldExe=Join-Path $install 'space-browser.exe'
     $oldEntry=Get-ItemProperty -LiteralPath $registry
-    if($oldEntry.InstallLocation -cne $install -or $oldEntry.DisplayVersion -cne '0.1.0' -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'){throw 'Exact previous application identity mismatch.'}
+    if($oldEntry.InstallLocation -cne $install -or $oldEntry.DisplayVersion -cne $previousFixture.Version -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $previousFixture.ExeSha256){throw 'Exact previous application identity mismatch.'}
     Assert-ExePublisher $oldExe $signTool $Publisher
-    Assert-ExeVersion $oldExe v0.1.0 227ca89ec322cfc851cdb6e28ab0ede67ddb6e2f
+    Assert-ExeVersion $oldExe $previousFixture.Tag $previousFixture.Commit
+    if($previousFixture.ExpectedRunningLock){
+        $oldChannel=Invoke-CleanCandidate $oldExe @('--update-channel')
+        if($oldChannel.ExitCode -ne 0 -or $oldChannel.Output.Trim() -cne 'developer-preview'){throw 'Exact previous installed preview updater identity mismatch.'}
+    }
     # Owned user data outside installed payload must remain across upgrade and uninstall.
     $profileDir=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SpaceCorps/SpaceBrowser'
     [void](New-Item -ItemType Directory -Path $profileDir -Force)
+    $profileInfo=Get-Item -LiteralPath $profileDir -Force
+    if(-not $profileInfo.PSIsContainer -or ($profileInfo.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Previous owned profile must be an ordinary directory.'}
     $profileCanary=Join-Path $profileDir ('hosted-upgrade-canary-'+[guid]::NewGuid().ToString('N'))
     [IO.File]::WriteAllText($profileCanary,'preserve-profile')
     $unknown=Join-Path $install 'hosted-owned-canary.txt'
     [IO.File]::WriteAllText($unknown,'preserve-existing')
     $rejected=Invoke-CleanCandidate $setup @('/S') 120000
-    if($rejected.ExitCode -eq 0 -or (Get-Content -Raw -LiteralPath $unknown) -cne 'preserve-existing' -or (Get-ItemProperty -LiteralPath $registry).DisplayVersion -cne '0.1.0' -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'){throw 'Upgrade failed to preserve unknown file/previous owned registration.'}
+    if($rejected.ExitCode -eq 0 -or (Get-Content -Raw -LiteralPath $unknown) -cne 'preserve-existing' -or (Get-ItemProperty -LiteralPath $registry).DisplayVersion -cne $previousFixture.Version -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $previousFixture.ExeSha256){throw 'Upgrade failed to preserve unknown file/previous owned registration.'}
     [IO.File]::Delete($unknown)
     # Model a second updater-enabled browser's real shared read handle; installer
     # must refuse replacement rather than close or overwrite another instance.
     $lockDir=Join-Path $profileDir 'updates'
     [void](New-Item -ItemType Directory -Path $lockDir -Force)
+    $lockDirInfo=Get-Item -LiteralPath $lockDir -Force
+    if(-not $lockDirInfo.PSIsContainer -or ($lockDirInfo.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Previous update state must be an ordinary directory.'}
     $lockPath=Join-Path $lockDir 'running.lock'
-    if(Test-Path -LiteralPath $lockPath){throw 'Expected fresh test run lock.'}
-    [IO.File]::WriteAllBytes($lockPath,[byte[]]@())
+    if($previousFixture.ExpectedRunningLock){
+        # The prior v0.1.1 Setup already creates this persistent empty file.
+        # Do not recreate, delete, truncate or follow a reparse point.
+        $lockInfo=Get-Item -LiteralPath $lockPath -Force
+        if($lockInfo.PSIsContainer -or ($lockInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lockInfo.Length -ne 0){throw 'Exact prior persistent running lock is not an ordinary empty file.'}
+    }else{
+        if(Test-Path -LiteralPath $lockPath){throw 'Expected fresh test run lock.'}
+        $createdLock=[IO.File]::Open($lockPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $createdLock.Dispose()
+    }
     $held=[IO.File]::Open($lockPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
     try{
        $locked=Invoke-CleanCandidate $setup @('/S') 120000
-       if($locked.ExitCode -eq 0 -or (Get-ItemProperty -LiteralPath $registry).DisplayVersion -cne '0.1.0' -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'){throw 'Upgrade failed to respect shared running lock.'}
+       if($locked.ExitCode -eq 0 -or (Get-ItemProperty -LiteralPath $registry).DisplayVersion -cne $previousFixture.Version -or (Get-FileHash -LiteralPath $oldExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $previousFixture.ExeSha256){throw 'Upgrade failed to respect shared running lock.'}
     }finally{$held.Dispose()}
-    'Actual signed v0.1.0 installed; unsafe upgrade refused and old binary, registry, user file and shared running lock preserved.'
+    "Actual signed $($previousFixture.Tag) installed; unsafe upgrade refused and old binary, registry, user file and shared running lock preserved."
 }
 $result=Invoke-CleanCandidate $setup @('/S') 120000
 if($result.ExitCode -ne 0){throw 'Installer exited unsuccessfully.'}
@@ -103,6 +120,6 @@ foreach($p in @($install,$registry,$shortcut)){if(Test-Path -LiteralPath $p){thr
 if($profileCanary){
  if((Get-Content -Raw -LiteralPath $profileCanary) -cne 'preserve-profile'){throw 'Uninstaller modified user profile.'}
  [IO.File]::Delete($profileCanary)
- 'Actual previous signed v0.1.0 to v0.1.1 upgrade, profile preservation and exact uninstall passed.'
+ "Actual previous signed $($previousFixture.Tag) to $Tag upgrade, profile preservation and exact uninstall passed."
 }
 'Per-user signed Setup installed exact attested payload; registration, native GUI launch, signed uninstaller and removal verified on clean hosted Windows.'

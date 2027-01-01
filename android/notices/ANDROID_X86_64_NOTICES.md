@@ -2,14 +2,14 @@
 
 Generated from locked package source notices for the indicated application/target. This document applies to third-party material only. It does not declare or grant a license for Space Browser's first-party source code.
 
-- Application: `space-browser-android 0.1.1`
+- Application: `space-browser-android 0.1.2`
 - Cargo target: `x86_64-linux-android`
 - Resolved features: default features
-- Workspace Cargo.lock canonical LF SHA-256: `5200f3002c3d6022bd02f76f2980a34aaf40be26da6e9e0bdf8e5ac88086bafa`
+- Workspace Cargo.lock canonical LF SHA-256: `340b9207c3546788b655f08e7b1b05f2f2cf787d1a0d947c16f6b34fca99c767`
 - Rust toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)`
 - Rust standard-library notices: `RUST_STDLIB_COPYRIGHT.html` (SHA-256 `6ff267b906703be75054cd9148037ad347f3afa78f189108e60bd9933a0e3766`), the unchanged library copyright report from this compiler's installed distribution. This companion is generated into the binary staging directory rather than tracked in this source repository; ship it alongside this notice.
 - Target-reachable third-party crate packages: 18 (18 normal/runtime graph; 0 build/proc-macro only, conservatively included; dev-only and off-target graph excluded).
-- First-party path packages (not licensed by this document): space-browser 0.1.1, space-browser-android 0.1.1, space-browser-raster 0.1.0.
+- First-party path packages (not licensed by this document): space-browser 0.1.2, space-browser-android 0.1.2, space-browser-raster 0.1.0.
 
 The declared licenses below are Cargo package facts, not a new license choice. All actual root and nested package license/notice files, including explicit known native backend and polyfill notices, are reproduced; identical source files are grouped by SHA-256 without dropping package attribution. The graph is the enabled Cargo target dependency graph, not a claim that every source file is linked into a particular binary. Review additional native assets, fonts, OS redistributables or other bundled binaries separately.
 

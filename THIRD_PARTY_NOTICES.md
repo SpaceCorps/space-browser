@@ -2,14 +2,14 @@
 
 Generated from locked package source notices for the indicated application/target. This document applies to third-party material only. It does not declare or grant a license for Space Browser's first-party source code.
 
-- Application: `space-browser-native-shell 0.1.1`
+- Application: `space-browser-native-shell 0.1.2`
 - Cargo target: `x86_64-pc-windows-msvc`
 - Resolved features: default features
-- Workspace Cargo.lock canonical LF SHA-256: `f2d7b3dd97f0710c0d9a406eaaba80814e3ccbd1055867400bb60b9cb8c3b1c7`
+- Workspace Cargo.lock canonical LF SHA-256: `88a191e488b96e4a24eb6cc44d765f1d3313bc63f276cfdb32e765869a637f04`
 - Rust toolchain: `rustc 1.101.0 (4fe83d837 2026-12-22)`
 - Rust standard-library notices: `RUST_STDLIB_COPYRIGHT.html` (SHA-256 `6ff267b906703be75054cd9148037ad347f3afa78f189108e60bd9933a0e3766`), the unchanged library copyright report from this compiler's installed distribution. This companion is generated into the binary staging directory rather than tracked in this source repository; ship it alongside this notice.
 - Target-reachable third-party crate packages: 165 (146 normal/runtime graph; 19 build/proc-macro only, conservatively included; dev-only and off-target graph excluded).
-- First-party path packages (not licensed by this document): space-browser 0.1.1, space-browser-native-shell 0.1.1, space-browser-network 0.1.0, space-browser-raster 0.1.0, space-browser-subresources 0.1.0, space-browser-text-shaping 0.1.0, space-browser-updater 0.1.0.
+- First-party path packages (not licensed by this document): space-browser 0.1.2, space-browser-native-shell 0.1.2, space-browser-network 0.1.0, space-browser-raster 0.1.0, space-browser-subresources 0.1.0, space-browser-text-shaping 0.1.0, space-browser-updater 0.1.0.
 
 The declared licenses below are Cargo package facts, not a new license choice. All actual root and nested package license/notice files, including explicit known native backend and polyfill notices, are reproduced; identical source files are grouped by SHA-256 without dropping package attribution. The graph is the enabled Cargo target dependency graph, not a claim that every source file is linked into a particular binary. Review additional native assets, fonts, OS redistributables or other bundled binaries separately.
 
