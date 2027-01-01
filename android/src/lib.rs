@@ -13,7 +13,7 @@ const MAX_COMMANDS: usize = 4096;
 const MAX_LINKS: usize = 256;
 const MAX_HREF: usize = 2048;
 const MAX_EXTENT: u32 = 32_000;
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const MAX_IMAGE_CANDIDATES: usize = 16;
 const MAGIC: u32 = 0x5342_4131;
 const REMOTE: u32 = 4;
@@ -390,8 +390,8 @@ fn image_candidate<'a>(
     }
     None
 }
-/// Packet v3: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow. Kind 4 is a candidate image placeholder with inert source string instead of alt; at most 16, never a request by itself.
+/// Packet v4: magic, version, page, viewport width/height, page height, command count, link count,
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout, bit6 unsupported gradient text). Kind5 is actual gradient text, descriptor of four little-endian f64 line endpoints, u32 count then bounded offset/ARGB stop pairs before UTF-8.  Commands use 1-based link table IDs; length-prefixed UTF-8 links follow. Kind 4 is a candidate image placeholder with inert source string instead of alt; at most 16, never a request by itself.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -449,11 +449,12 @@ fn render_document(
     if list.page_size().height > MAX_EXTENT || list.commands().len() > MAX_COMMANDS {
         return Err("page limit");
     }
-    if !list
-        .commands()
-        .iter()
-        .any(|c| matches!(c.kind, layout::DrawKind::Text { .. }))
-    {
+    if !list.commands().iter().any(|c| {
+        matches!(
+            c.kind,
+            layout::DrawKind::Text { .. } | layout::DrawKind::GradientText { .. }
+        )
+    }) {
         return Err("no supported page text");
     }
     let mut out = Vec::new();
@@ -479,7 +480,8 @@ fn render_document(
             | (u32::from(base_restricted) << 1)
             | (if fallback { 0 } else { linked.len() as u32 } << 2)
             | (u32::from(list.stats().unsupported_positioning > 0) << 4)
-            | (u32::from(list.stats().unsupported_inline_boxes > 0) << 5),
+            | (u32::from(list.stats().unsupported_inline_boxes > 0) << 5)
+            | (u32::from(list.stats().unsupported_gradient_text > 0) << 6),
     ] {
         word(&mut out, v);
     }
@@ -498,6 +500,14 @@ fn render_document(
                 rgba(color),
                 font_px,
                 list.text(content).ok_or("text range")?,
+            ),
+            layout::DrawKind::GradientText {
+                content, font_px, ..
+            } => (
+                5,
+                0xffffffff,
+                font_px,
+                list.text(content).ok_or("gradient text range")?,
             ),
             layout::DrawKind::ImagePlaceholder { alt, clip_proven } => {
                 let candidate = (image_policy
@@ -530,7 +540,18 @@ fn render_document(
                 }
             }
         };
-        if out.len().saturating_add(36).saturating_add(content.len()) > MAX_PACKET
+        let gradient = if let layout::DrawKind::GradientText { owner, .. } = command.kind {
+            Some(list.gradient(owner).ok_or("missing gradient geometry")?)
+        } else {
+            None
+        };
+        let extra = gradient.map_or(0, |g| 36 + 8 * g.ramp.stops().len());
+        if out
+            .len()
+            .saturating_add(36)
+            .saturating_add(content.len())
+            .saturating_add(extra)
+            > MAX_PACKET
             || content.len() > 4096
         {
             return Err("packet limit");
@@ -549,9 +570,25 @@ fn render_document(
             color,
             size,
             link,
-            content.len() as u32,
+            (content.len() + extra) as u32,
         ] {
             word(&mut out, v);
+        }
+        if let Some(g) = gradient {
+            for coord in [
+                g.line.start[0],
+                g.line.start[1],
+                g.line.end[0],
+                g.line.end[1],
+            ] {
+                out.extend_from_slice(&coord.to_le_bytes());
+            }
+            word(&mut out, g.ramp.stops().len() as u32);
+            for stop in g.ramp.stops() {
+                let [r, green, b, a] = stop.rgba;
+                word(&mut out, stop.offset);
+                word(&mut out, rgba(layout::Color(r, green, b, a)));
+            }
         }
         out.extend_from_slice(content.as_bytes());
     }
@@ -795,10 +832,16 @@ mod tests {
         let mut commands = Vec::new();
         for _ in 0..read(packet, 24) {
             let len = read(packet, at + 32) as usize;
+            let kind = read(packet, at);
+            let extra = if kind == 5 {
+                36 + 8 * read(packet, at + 36 + 32) as usize
+            } else {
+                0
+            };
             commands.push((
-                read(packet, at),
+                kind,
                 read(packet, at + 28),
-                String::from_utf8(packet[at + 36..at + 36 + len].to_vec()).unwrap(),
+                String::from_utf8(packet[at + 36 + extra..at + 36 + len].to_vec()).unwrap(),
             ));
             at += 36 + len;
         }
@@ -833,6 +876,40 @@ mod tests {
                 .count(),
             MAX_IMAGE_CANDIDATES
         );
+    }
+    #[test]
+    fn actual_gradient_text_packet_contains_typed_owner_line_and_stops() {
+        let html=br#"<p>Normal <a href='https://example.com/next'><span style='background:linear-gradient(100deg,#123456 0%,#57d6a0 45%,#daeeff 100%);-webkit-background-clip:text;background-clip:text;color:transparent'>bright words</span></a> end</p>"#;
+        let packet = render_remote(html, false, 360, 600, &Measure).unwrap();
+        let runs = parse(&packet)
+            .into_iter()
+            .filter(|(k, _, _)| *k == 5)
+            .map(|(_, _, s)| s)
+            .collect::<String>();
+        assert_eq!(runs, "bright words");
+        assert_eq!(read(&packet, 32) & 64, 0);
+        let mut at = 36;
+        let mut descriptors = Vec::new();
+        for _ in 0..read(&packet, 24) {
+            let len = read(&packet, at + 32) as usize;
+            if read(&packet, at) == 5 {
+                assert!(
+                    read(&packet, at + 28) > 0,
+                    "gradient glyph retains real anchor"
+                );
+                let p = at + 36;
+                assert_eq!(read(&packet, p + 32), 3);
+                assert_eq!(read(&packet, p + 36), 0);
+                assert_eq!(read(&packet, p + 40), 0xff123456);
+                assert_eq!(read(&packet, p + 44), 45000);
+                assert_eq!(read(&packet, p + 48), 0xff57d6a0);
+                assert_eq!(read(&packet, p + 52), 100000);
+                assert_eq!(read(&packet, p + 56), 0xffdaeeff);
+                descriptors.push(packet[p..p + 60].to_vec());
+            }
+            at += 36 + len;
+        }
+        assert!(!descriptors.is_empty() && descriptors.iter().all(|d| *d == descriptors[0]));
     }
     #[test]
     fn raster_candidate_requires_normal_position_proven_clip_and_no_later_overlap() {

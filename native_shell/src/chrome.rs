@@ -657,8 +657,11 @@ mod tests {
             .display()
             .visible(b.scroll())
             .find(|v| {
-                matches!(v.command.kind, space_browser::layout::DrawKind::Text { .. })
-                    && v.clip.width > 3
+                matches!(
+                    v.command.kind,
+                    space_browser::layout::DrawKind::Text { .. }
+                        | space_browser::layout::DrawKind::GradientText { .. }
+                ) && v.clip.width > 3
                     && v.clip.height > 3
             })
             .unwrap();

@@ -40,6 +40,17 @@ pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 fn rgb(c: Color) -> u32 {
     u32::from(c.0) << 16 | u32::from(c.1) << 8 | u32::from(c.2)
 }
+fn gradient_color_at(
+    paint: &space_browser::layout::GradientPaint,
+    x: f64,
+    y: f64,
+) -> Option<Color> {
+    let [r, g, b, a] = paint
+        .line
+        .fraction(x, y)
+        .and_then(|f| paint.ramp.sample(f))?;
+    Some(Color(r, g, b, a))
+}
 pub struct Canvas {
     size: SurfaceSize,
     pixels: Vec<u32>,
@@ -479,6 +490,40 @@ impl Painter {
                                 &mut budget,
                             );
                         }
+                    }
+                }
+                DrawKind::GradientText {
+                    content: range,
+                    font_px,
+                    owner,
+                } => {
+                    if let (Some(text), Some(paint)) =
+                        (shell.display().text(range), shell.display().gradient(owner))
+                    {
+                        let scroll = shell.display().clamp_scroll(shell.scroll());
+                        let scale = f64::from(g.content_dpi.scale());
+                        // Same native glyph coverage as the ordinary shaped
+                        // text path; project each covered pixel into the
+                        // proven owner's world-space gradient line.
+                        let face = shell.page_font().unwrap_or(&self.font.page_face);
+                        face.draw(
+                            text,
+                            font_px,
+                            g.content_dpi.scale(),
+                            (rect.x as f32, rect.y as f32),
+                            clip,
+                            &mut raster_budget,
+                            |x, y, coverage| {
+                                let px = (f64::from(x) + 0.5) / scale + f64::from(scroll.x);
+                                let py = (f64::from(y - g.content_top) + 0.5) / scale
+                                    + f64::from(scroll.y);
+                                if let Some(color) = gradient_color_at(paint, px, py) {
+                                    canvas.blend(x, y, color, coverage, clip);
+                                }
+                            },
+                        )
+                        .map_err(io::Error::other)?;
+                        budget = raster_budget.glyphs;
                     }
                 }
                 DrawKind::ImagePlaceholder { alt, .. } => {
@@ -932,6 +977,68 @@ mod shaped_native_tests {
     use crate::PageId;
     use space_browser::layout::TextMeasure;
 
+    #[test]
+    fn actual_native_gradient_glyph_mask_contains_distinct_ramp_colors_only_on_glyphs() {
+        let painter = Painter::system().expect("trusted installed system font");
+        let face = painter.page_font();
+        let size = SurfaceSize {
+            width: 400,
+            height: 200,
+        };
+        let mut canvas = Canvas::new(size).unwrap();
+        canvas.clear(Color::WHITE);
+        let clip = canvas.rect();
+        let ramp =
+            space_browser::css::gradient::parse("linear-gradient(90deg,#ff0000 0%,#0000ff 100%)")
+                .unwrap();
+        let text = "Gradient";
+        let font = 32;
+        let width = face.width(text, font).unwrap();
+        let owner = space_browser::html::NodeId::from_index(1).unwrap();
+        let gradient = space_browser::layout::GradientPaint {
+            owner,
+            ramp,
+            line: ramp.line(10., 10., f64::from(width), 40.).unwrap(),
+        };
+        let mut budget = RasterBudget {
+            glyphs: 100,
+            coverage_pixels: 1_000_000,
+        };
+        face.draw(
+            text,
+            font,
+            1.0,
+            (10.0, 10.0),
+            clip,
+            &mut budget,
+            |x, y, coverage| {
+                if let Some(color) =
+                    gradient_color_at(&gradient, f64::from(x) + 0.5, f64::from(y) + 0.5)
+                {
+                    canvas.blend(x, y, color, coverage, clip)
+                }
+            },
+        )
+        .unwrap();
+        let mut red = false;
+        let mut blue = false;
+        let mut white = false;
+        for y in 10..50 {
+            for x in 10..10 + width {
+                let p = canvas.pixel(x, y).unwrap();
+                let r = (p >> 16) & 255;
+                let b = p & 255;
+                red |= r > b + 20;
+                blue |= b > r + 20;
+                white |= p == 0xffffff;
+            }
+        }
+        assert!(
+            red && blue && white,
+            "actual glyph ramp must show both colors with unpainted background"
+        );
+        assert!(budget.glyphs < 100);
+    }
     #[test]
     fn actual_native_tabs_share_measured_page_font_and_paint_real_masks() {
         let painter = Painter::system().expect("trusted installed system font");

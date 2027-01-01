@@ -831,7 +831,7 @@ impl Shell {
                 .unwrap_or("node");
             let kind = match hit.kind {
                 DrawKind::Fill(_) => "fill",
-                DrawKind::Text { .. } => "text",
+                DrawKind::Text { .. } | DrawKind::GradientText { .. } => "text",
                 DrawKind::ImagePlaceholder { .. } => "placeholder",
             };
             self.status = format!(
@@ -949,8 +949,10 @@ mod tests {
             .display()
             .visible(s.scroll())
             .find(|v| {
-                matches!(v.command.kind, DrawKind::Text { .. })
-                    && v.clip.width > 4
+                matches!(
+                    v.command.kind,
+                    DrawKind::Text { .. } | DrawKind::GradientText { .. }
+                ) && v.clip.width > 4
                     && v.clip.height > 4
             })
             .unwrap();
@@ -1007,10 +1009,14 @@ mod tests {
             s.display()
                 .commands()
                 .iter()
-                .filter_map(|c| if let DrawKind::Text { content, .. } = c.kind {
-                    s.display().text(content)
-                } else {
-                    None
+                .filter_map(|c| {
+                    if let DrawKind::Text { content, .. } | DrawKind::GradientText { content, .. } =
+                        c.kind
+                    {
+                        s.display().text(content)
+                    } else {
+                        None
+                    }
                 })
                 .all(|text| !text.contains("HIDDEN TEST STRING"))
         );
@@ -1169,7 +1175,7 @@ mod remote_link_tests {
         .unwrap()
     }
     fn text_point(b: &BrowserShell, label: &str) -> Option<(i32, i32)> {
-        let visible=b.display().visible(b.scroll()).find(|v|matches!(v.command.kind,DrawKind::Text{content,..} if b.display().text(content).is_some_and(|s|s.contains(label))))?;
+        let visible=b.display().visible(b.scroll()).find(|v|matches!(v.command.kind,DrawKind::Text{content,..}|DrawKind::GradientText{content,..} if b.display().text(content).is_some_and(|s|s.contains(label))))?;
         let r = b.geometry().content_pixels(visible.clip);
         Some((r.x + (r.width as i32 / 2), r.y + (r.height as i32 / 2)))
     }

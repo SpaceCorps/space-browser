@@ -119,3 +119,30 @@ replaced-element sizing (including auto+ratio, containing-block percentage
 height, height constraints, object-fit/crop, padding/borders and actual
 decoded intrinsic sizing) is not implied. No URL fetch, SVG rendering or
 decoded raster pixels are enabled by this increment.
+
+### Bounded linear-gradient text paint
+
+The supported author subset is a literal linear gradient with a finite
+bounded degree angle, 2–8 explicit monotonic percentage stops and literal
+hex colors, together with background-clip:text (including its legacy
+vendor alias) and transparent foreground. The actual paint lane initially
+requires opaque stops and an ordinary direct-text inline owner with no
+unmodeled position/box/nested geometry. The modeled solid/gradient/position
+background shorthand resets color, image and clip consistently. Unsupported
+multi-layer images, URLs, other gradient syntax or alpha interpolation are
+not activated.
+
+The native Rust display list retains actual text fragments, groups only
+bounded proven contiguous single-line final geometry and computes the
+angle's support-corner line. A collapsed leading blank still advances flow
+without becoming part of the glyph box. At most 128 groups/256 gradient
+commands are considered; retained output metadata counts against the
+layout limit. Ambiguous wrapped/nested/alpha-stop/over-budget gradients
+retain transparent fallback with an explicit unsupported count, never a
+guessed solid color. SVG emits real user-space gradient glyphs; native CPU
+paint samples the projected ramp through actual shaped glyph coverage; the
+Android v4 packet strictly validates finite endpoints and typed opaque stops
+before creating its real Canvas gradient shader, resetting shader state after
+each draw. Existing link/semantic text and isolated raster resource authority
+remain separate. This does not claim complete CSS background, color-space,
+bidi or multiline inline-decoration behavior.

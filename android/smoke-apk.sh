@@ -73,6 +73,14 @@ await_receipt local:home home-after-css
 address 'https://spacecorps.tech/'
 await_receipt 'https://spacecorps.tech/' public-homepage
 grep -Fq '1 CSS fetched, 1 CSS applied' "$EVIDENCE/public-homepage.xml" || { diagnostic public-homepage; exit 1; }
+# Genuine visible gradient glyph draw is required, not a solid recolor or
+# merely parsed author syntax; the original viewport contains the headline.
+grep -Eq '[1-9][0-9]* gradient text paint\(s\)' "$EVIDENCE/public-homepage.xml" || { diagnostic public-gradient; exit 1; }
+gradient_pid=$(adb shell pidof "$PACKAGE" | tr -d '\r')
+[[ "$gradient_pid" =~ ^[0-9]+$ ]]
+adb logcat -d --pid="$gradient_pid" -s SpaceBrowserGradient:I '*:S' > "$EVIDENCE/public-gradient-paint.log"
+grep -Eq 'actual canvas gradient text glyph paint: runs=[1-9][0-9]*' "$EVIDENCE/public-gradient-paint.log" || { diagnostic public-gradient; exit 1; }
+
 # The mobile details disclosure is initially closed; its hidden route must
 # not be exposed as a rendered, tappable virtual link in the visible area.
 if grep -Fq 'content-desc="Open Products"' "$EVIDENCE/public-homepage.xml"; then diagnostic public-homepage; exit 1; fi

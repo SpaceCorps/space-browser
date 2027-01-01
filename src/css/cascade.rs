@@ -29,6 +29,8 @@ properties! {
     Display:"display","inline",false;
     Color:"color","black",true;
     BackgroundColor:"background-color","transparent",false;
+    BackgroundImage:"background-image","none",false;
+    BackgroundClip:"background-clip","border-box",false;
     FontFamily:"font-family","serif",true;
     FontSize:"font-size","medium",true;
     FontWeight:"font-weight","normal",true;
@@ -384,6 +386,8 @@ fn allowed(p: Property, s: &str) -> bool {
         ),
         Color | BackgroundColor | BorderTopColor | BorderRightColor | BorderBottomColor
         | BorderLeftColor => color(s),
+        BackgroundImage => s == "none" || super::gradient::parse(s).is_some(),
+        BackgroundClip => matches!(s, "border-box" | "padding-box" | "content-box" | "text"),
         FontFamily => !s.is_empty(), // syntax checked separately below
         FontSize => {
             matches!(
@@ -875,6 +879,13 @@ fn segment(
         return Ok(());
     };
     let name = original_name.to_ascii_lowercase();
+    // Legacy spelling is an alias in this explicitly supported clip subset,
+    // so both declarations participate in the same winner/importance order.
+    let name = if name == "-webkit-background-clip" {
+        "background-clip".to_owned()
+    } else {
+        name
+    };
     let rest = syntax::trim(&t[1..]);
     if !rest.first().is_some_and(|t| t.kind == Kind::Colon) {
         b.stats.ignored_declarations += 1;
@@ -1023,11 +1034,9 @@ fn segment(
         return Ok(());
     }
     if name == "background" {
-        // This engine models only the color member of background. Accept one
-        // complete variable reference as a pending color shorthand, with the
-        // same cascade order as background-color. Valid position-only shorthand
-        // resets the modeled color. Mixed/gradient/image
-        // expressions remain unsupported (do not invent a color).
+        // Supported single-component background shorthands reset every
+        // modeled member. This does not implement other background images,
+        // placement, multiple layers or variable substitution to gradients.
         if contains_var(value) {
             b.work(value.len().saturating_mul(usize::from(MAX_VAR_DEPTH) + 1))?;
             if !valid_var_calls(value) {
@@ -1038,32 +1047,43 @@ fn segment(
                 return Err(Error::Limit("custom property bytes"));
             }
             if matches!(var_expr(s, value, 0), VarExpr::Ref { .. }) {
-                return add_variable_decl(
+                add_variable_decl(
                     out,
                     DeclarationKey::Deferred(BackgroundColor),
                     &raw,
                     important,
                     pool,
                     b,
-                );
+                )?;
+                add_decl(out, BackgroundImage, "none", important, pool, b)?;
+                add_decl(out, BackgroundClip, "border-box", important, pool, b)?;
+                return Ok(());
             }
             b.stats.ignored_declarations += 1;
             return Ok(());
         }
-        let v = if lower == "none" {
-            "transparent"
-        } else if allowed(BackgroundColor, &lower) {
-            &lower
+        let components = if wide(&lower) {
+            Some([lower.as_str(); 3])
+        } else if super::gradient::parse(&lower).is_some() {
+            Some(["transparent", lower.as_str(), "border-box"])
+        } else if lower == "none" || allowed(BackgroundColor, &lower) {
+            Some([
+                if lower == "none" {
+                    "transparent"
+                } else {
+                    lower.as_str()
+                },
+                "none",
+                "border-box",
+            ])
         } else {
             b.work(value.len())?;
-            if position_only_background(s, value) {
-                "transparent"
-            } else {
-                &lower
-            }
+            position_only_background(s, value).then_some(["transparent", "none", "border-box"])
         };
-        if allowed(BackgroundColor, v) {
-            add_decl(out, BackgroundColor, v, important, pool, b)?;
+        if let Some([color, image, clip]) = components {
+            add_decl(out, BackgroundColor, color, important, pool, b)?;
+            add_decl(out, BackgroundImage, image, important, pool, b)?;
+            add_decl(out, BackgroundClip, clip, important, pool, b)?;
         } else {
             b.stats.ignored_declarations += 1;
         }

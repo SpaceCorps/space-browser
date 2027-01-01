@@ -1,6 +1,9 @@
 //! Bounded, deterministic normal-flow layout and display-list foundation.
 //! This deliberately is not a full CSS layout engine. Hosts may supply a bounded font measurer.
-use crate::html::{Document, NodeId, NodeKind};
+use crate::{
+    css::gradient::{self, GradientLine, LinearGradient},
+    html::{Document, NodeId, NodeKind},
+};
 use std::{
     fmt,
     io::{self, Write},
@@ -92,6 +95,11 @@ pub enum DrawKind {
         color: Color,
         font_px: u32,
     },
+    GradientText {
+        content: TextRange,
+        font_px: u32,
+        owner: NodeId,
+    },
     ImagePlaceholder {
         alt: TextRange,
         /// True only when every normal-flow clipping block observed by this
@@ -127,9 +135,11 @@ pub struct Stats {
     pub unsupported_positioning: usize,
     /// Resource-visibility proof work exhausted; rendering still completes.
     pub image_clip_limit: bool,
+    pub gradient_text_groups: usize,
+    pub unsupported_gradient_text: usize,
     pub draw_items: usize,
     pub text_bytes: usize,
-    /// Retained capacities of this layout's two output arenas, not DOM or process RSS.
+    /// Retained capacities of this layout's output arenas, not DOM or process RSS.
     pub retained_bytes: usize,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,12 +182,21 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+const MAX_GRADIENT_GROUPS: usize = 128;
+pub const MAX_GRADIENT_COMMANDS: usize = 256;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientPaint {
+    pub owner: NodeId,
+    pub ramp: LinearGradient,
+    pub line: GradientLine,
+}
 #[derive(Debug)]
 pub struct DisplayList {
     viewport: Viewport,
     page: Viewport,
     commands: Vec<DrawCommand>,
     text: String,
+    gradients: Vec<GradientPaint>,
     stats: Stats,
 }
 impl DisplayList {
@@ -189,6 +208,12 @@ impl DisplayList {
     }
     pub fn commands(&self) -> &[DrawCommand] {
         &self.commands
+    }
+    pub fn gradient(&self, owner: NodeId) -> Option<&GradientPaint> {
+        self.gradients
+            .binary_search_by_key(&owner, |g| g.owner)
+            .ok()
+            .map(|i| &self.gradients[i])
     }
     pub fn stats(&self) -> Stats {
         self.stats
@@ -248,8 +273,34 @@ impl DisplayList {
         )?;
         writeln!(
             out,
-            r#"<rect width="100%" height="100%" fill="white"/><defs><clipPath id="viewport"><rect width="100%" height="100%"/></clipPath></defs><g clip-path="url(#viewport)">"#
+            r#"<rect width="100%" height="100%" fill="white"/><defs><clipPath id="viewport"><rect width="100%" height="100%"/></clipPath>"#
         )?;
+        let scroll = self.clamp_scroll(scroll);
+        for g in &self.gradients {
+            writeln!(
+                out,
+                r#"<linearGradient id="gradient-{}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}" color-interpolation="sRGB">"#,
+                g.owner.index(),
+                g.line.start[0] - scroll.x as f64,
+                g.line.start[1] - scroll.y as f64,
+                g.line.end[0] - scroll.x as f64,
+                g.line.end[1] - scroll.y as f64
+            )?;
+            for stop in g.ramp.stops() {
+                let [r, bg, b, a] = stop.rgba;
+                writeln!(
+                    out,
+                    r#"<stop offset="{}" stop-color="rgb({},{},{})" stop-opacity="{}"/>"#,
+                    stop.offset as f64 / gradient::STOP_END as f64,
+                    r,
+                    bg,
+                    b,
+                    a as f64 / 255.0
+                )?;
+            }
+            writeln!(out, "</linearGradient>")?;
+        }
+        writeln!(out, r#"</defs><g clip-path="url(#viewport)">"#)?;
         for item in self.visible(scroll) {
             let r = item.viewport_rect;
             match item.command.kind {
@@ -261,6 +312,24 @@ impl DisplayList {
                 } => {
                     if let Some(text) = self.text(content) {
                         svg_text(&mut out, r, text, color, font_px)?;
+                    }
+                }
+                DrawKind::GradientText {
+                    content,
+                    font_px,
+                    owner,
+                } => {
+                    if let Some(text) = self.text(content) {
+                        write!(
+                            out,
+                            r#"<text x="{}" y="{}" font-family="monospace" font-size="{}" textLength="{}" lengthAdjust="spacingAndGlyphs" fill="url(#gradient-{})" xml:space="preserve">"#,
+                            r.x,
+                            r.y + font_px as i32,
+                            font_px,
+                            r.width,
+                            owner.index()
+                        )?;
+                        svg_text_content(&mut out, text)?;
                     }
                 }
                 DrawKind::ImagePlaceholder { alt, .. } => {
@@ -323,6 +392,9 @@ fn svg_text(out: &mut impl Write, r: Rect, text: &str, c: Color, font: u32) -> i
         c.2,
         c.3 as f64 / 255.0
     )?;
+    svg_text_content(out, text)
+}
+fn svg_text_content(out: &mut impl Write, text: &str) -> io::Result<()> {
     for ch in text.chars() {
         match ch {
             '&' => write!(out, "&amp;")?,
@@ -367,6 +439,8 @@ struct TextStyle {
     visible: bool,
     whitespace: WhiteSpace,
     align: Align,
+    gradient_owner: Option<NodeId>,
+    gradient_unsupported: bool,
 }
 impl Default for TextStyle {
     fn default() -> Self {
@@ -377,6 +451,8 @@ impl Default for TextStyle {
             visible: true,
             whitespace: WhiteSpace::Normal,
             align: Align::Left,
+            gradient_owner: None,
+            gradient_unsupported: false,
         }
     }
 }
@@ -653,8 +729,102 @@ struct Engine<'a> {
     out: DisplayList,
 }
 impl Engine<'_> {
+    fn finish_gradients(&mut self) {
+        // Only final translated geometry may authorize a gradient. Bounded
+        // owner table, at most 128 groups; each must be one contiguous line.
+        let mut groups: Vec<(NodeId, Rect, bool)> = Vec::new();
+        if !self
+            .out
+            .commands
+            .iter()
+            .any(|c| matches!(c.kind, DrawKind::GradientText { .. }))
+        {
+            return;
+        }
+        let count = self
+            .out
+            .commands
+            .iter()
+            .filter(|c| matches!(c.kind, DrawKind::GradientText { .. }))
+            .count();
+        if count <= MAX_GRADIENT_COMMANDS && groups.try_reserve_exact(MAX_GRADIENT_GROUPS).is_ok() {
+            for c in &self.out.commands {
+                let DrawKind::GradientText { owner, .. } = c.kind else {
+                    continue;
+                };
+                let r = c.rect;
+                match groups.binary_search_by_key(&owner, |g| g.0) {
+                    Ok(i) => {
+                        let (_, prior, valid) = &mut groups[i];
+                        if r.y != prior.y
+                            || r.height != prior.height
+                            || r.x > prior.right()
+                            || r.right() < prior.x
+                            || r.width == 0
+                            || r.height == 0
+                        {
+                            *valid = false;
+                        } else {
+                            let right = prior.right().max(r.right());
+                            prior.x = prior.x.min(r.x);
+                            prior.width = (right - prior.x) as u32;
+                        }
+                    }
+                    Err(i) if groups.len() < MAX_GRADIENT_GROUPS => {
+                        groups.insert(i, (owner, r, r.width > 0 && r.height > 0))
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        let max = (self
+            .limits
+            .max_retained_bytes
+            .saturating_sub(self.retained())
+            / size_of::<GradientPaint>())
+        .min(groups.len());
+        if self.out.gradients.try_reserve_exact(max).is_ok()
+            && self.retained() <= self.limits.max_retained_bytes
+        {
+            for (owner, r, valid) in groups {
+                if self.out.gradients.len() >= max {
+                    break;
+                }
+                if !valid {
+                    continue;
+                }
+                let Some(ramp) = self
+                    .get(owner, "background-image")
+                    .and_then(gradient::parse)
+                else {
+                    continue;
+                };
+                // Native shader parity is in the opaque legacy-color lane.
+                // Keep alpha-stop text explicit unsupported until both
+                // native hosts share verified interpolation semantics.
+                if ramp.stops().iter().any(|stop| stop.rgba[3] != 255) {
+                    continue;
+                }
+                let Some(line) = ramp.line(r.x as f64, r.y as f64, r.width as f64, r.height as f64)
+                else {
+                    continue;
+                };
+                self.out.gradients.push(GradientPaint { owner, ramp, line });
+            }
+        }
+        if self.retained() > self.limits.max_retained_bytes {
+            self.out.gradients = Vec::new();
+        }
+        let retained = &self.out.gradients;
+        let before = self.out.commands.len();
+        self.out.commands.retain(|c|!matches!(c.kind,DrawKind::GradientText{owner,..} if retained.binary_search_by_key(&owner,|g|g.owner).is_err()));
+        self.out.stats.gradient_text_groups = retained.len();
+        self.out.stats.unsupported_gradient_text += before - self.out.commands.len();
+    }
     fn retained(&self) -> usize {
-        self.out.commands.capacity() * size_of::<DrawCommand>() + self.out.text.capacity()
+        self.out.commands.capacity() * size_of::<DrawCommand>()
+            + self.out.text.capacity()
+            + self.out.gradients.capacity() * size_of::<GradientPaint>()
     }
     fn reserve_item(&mut self) -> Result<(), Error> {
         if self.out.commands.len() >= self.limits.max_draw_items {
@@ -785,6 +955,57 @@ impl Engine<'_> {
         }
         if let Some(c) = self.get(id, "color").and_then(color) {
             s.color = c;
+        }
+        // This subset supports a direct-text, ordinary inline owner only.
+        // Mark nested/box/position ambiguity rather than inventing a solid
+        // foreground or a gradient on unrelated fragments.
+        s.gradient_owner = None;
+        s.gradient_unsupported = parent.gradient_unsupported;
+        if s.color.3 == 0 && self.get(id, "background-clip") == Some("text") {
+            s.gradient_unsupported = true;
+            let position = self.get(id, "position");
+            let simple_position = matches!(position, None | Some("static" | "relative"))
+                && (position != Some("relative")
+                    || ["top", "right", "bottom", "left"]
+                        .into_iter()
+                        .all(|p| matches!(self.get(id, p), None | Some("auto" | "0" | "0px"))));
+            let small_children = self.doc.children(id).take(33).count() <= 32
+                && self.doc.children(id).take(32).all(|child| {
+                    self.doc
+                        .node(child)
+                        .is_some_and(|n| matches!(n.kind, NodeKind::Text(_) | NodeKind::Comment(_)))
+                });
+            if self.get(id, "display") == Some("inline")
+                && simple_position
+                && small_children
+                && matches!(self.get(id, "opacity"), None | Some("1"))
+                && [
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                ]
+                .into_iter()
+                .all(|p| matches!(self.get(id, p), None | Some("0" | "0px")))
+                && [
+                    "border-top-style",
+                    "border-right-style",
+                    "border-bottom-style",
+                    "border-left-style",
+                ]
+                .into_iter()
+                .all(|p| matches!(self.get(id, p), None | Some("none")))
+                && self
+                    .get(id, "background-image")
+                    .is_some_and(|v| v != "none" && v.len() <= 512)
+            {
+                s.gradient_owner = Some(id);
+                s.gradient_unsupported = false;
+            }
         }
         if let Some(v) = self.get(id, "visibility") {
             s.visible = match v {
@@ -947,7 +1168,54 @@ impl Engine<'_> {
         f: &mut Flow,
     ) -> Result<(), Error> {
         let r = self.advance(f, w, s.line)?;
-        if !s.visible || s.color.3 == 0 || txt.is_empty() {
+        if !s.visible || txt.is_empty() {
+            return Ok(());
+        }
+        if s.color.3 == 0 {
+            if let Some(owner) = s.gradient_owner {
+                // A collapsed space before the first painted fragment may
+                // originate outside this inline owner. It still advances
+                // flow; remove the blank prefix from the gradient glyph box.
+                let first=!self.out.commands.last().is_some_and(|c|c.rect.y==r.y&&matches!(c.kind,DrawKind::GradientText{owner:previous,..} if previous==owner));
+                let text = if first {
+                    txt.trim_start_matches(css_space)
+                } else {
+                    txt
+                };
+                if text.is_empty() {
+                    return Ok(());
+                }
+                let mut r = r;
+                if text.len() != txt.len() {
+                    let actual = if self.measure.is_some() {
+                        self.measured_width(text, s.font)?
+                    } else {
+                        r.width.saturating_sub(
+                            (s.font * 3)
+                                .div_ceil(5)
+                                .saturating_mul((txt.len() - text.len()) as u32),
+                        )
+                    };
+                    if actual > r.width {
+                        self.out.stats.unsupported_gradient_text += 1;
+                        return Ok(());
+                    }
+                    r.x += (r.width - actual) as i32;
+                    r.width = actual;
+                }
+                let content = self.text_range(text)?;
+                self.push(DrawCommand {
+                    node: id,
+                    rect: r,
+                    kind: DrawKind::GradientText {
+                        content,
+                        font_px: s.font,
+                        owner,
+                    },
+                })?;
+            } else if s.gradient_unsupported {
+                self.out.stats.unsupported_gradient_text += 1;
+            }
             return Ok(());
         }
         let content = self.text_range(txt)?;
@@ -1872,6 +2140,9 @@ impl Engine<'_> {
                         kind: DrawKind::Fill(border_colors[i]),
                     })?;
                 }
+            }
+            if s.color.3 == 0 && (s.gradient_owner.is_some() || s.gradient_unsupported) {
+                self.out.stats.unsupported_gradient_text += 1;
             }
             if s.color.3 > 0 {
                 let content = self.text_range(&text)?;
@@ -2884,11 +3155,19 @@ impl Engine<'_> {
         &mut self,
         id: NodeId,
         tag: &str,
-        s: TextStyle,
+        mut s: TextStyle,
         parent: &mut Flow,
         depth: usize,
         sizing: BlockSizing,
     ) -> Result<BlockPaint, Error> {
+        // Flex/grid direct children are actually blockified here even when
+        // their computed display is inline. Their background box may be much
+        // wider than the glyph union. Do not authorize the inline-only ramp.
+        // Nested independent ordinary inline spans may still qualify.
+        if s.gradient_owner == Some(id) {
+            s.gradient_owner = None;
+            s.gradient_unsupported = true;
+        }
         self.flush(parent, false)?;
         self.out.stats.blocks += 1;
         if self.unsupported_relative(id) {
@@ -3334,6 +3613,7 @@ fn layout_impl(
             page: viewport,
             commands: Vec::new(),
             text: String::new(),
+            gradients: Vec::new(),
             stats: Stats::default(),
         },
     };
@@ -3362,6 +3642,7 @@ fn layout_impl(
         engine.out.commands[index].rect.width = page.width;
         engine.out.commands[index].rect.height = page.height;
     }
+    engine.finish_gradients();
     engine.out.stats.draw_items = engine.out.commands.len();
     engine.out.stats.text_bytes = engine.out.text.len();
     engine.out.stats.retained_bytes = engine.retained();
