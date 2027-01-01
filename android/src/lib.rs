@@ -317,7 +317,7 @@ fn decode_sheets<'a>(
     Ok(result)
 }
 /// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -403,7 +403,8 @@ fn render_document(
         0,
         u32::from(fallback)
             | (u32::from(base_restricted) << 1)
-            | (if fallback { 0 } else { linked.len() as u32 } << 2),
+            | (if fallback { 0 } else { linked.len() as u32 } << 2)
+            | (u32::from(list.stats().unsupported_positioning > 0) << 4),
     ] {
         word(&mut out, v);
     }
@@ -702,6 +703,28 @@ mod tests {
         }
         assert_eq!(at, packet.len());
         commands
+    }
+    #[test]
+    fn native_absolute_paint_and_explicit_partial_positioning_receipt() {
+        let html=br#"<body style='margin:0'><div style='position:relative;isolation:isolate;width:100px;padding:10px'><canvas style='position:absolute;inset:0;z-index:-1;background:red'></canvas><p style='height:20px'>Real heading</p></div><div style='position:fixed;left:0;top:0'>Unsupported</div>"#;
+        let packet = render_remote(html, false, 360, 600, &Measure).unwrap();
+        assert_eq!(read(&packet, 32) & 16, 16);
+        let mut at = 36;
+        let mut red = None;
+        let mut heading = None;
+        for i in 0..read(&packet, 24) {
+            let len = read(&packet, at + 32) as usize;
+            if read(&packet, at) == 1 && read(&packet, at + 20) == 0xffff0000 {
+                red = Some(i);
+                assert_eq!(read(&packet, at + 12), 120);
+            }
+            if read(&packet, at) == 2 && &packet[at + 36..at + 36 + len] == b"Real heading" {
+                heading = Some(i);
+                assert!(read(&packet, at + 8) < 40);
+            }
+            at += 36 + len;
+        }
+        assert!(red.unwrap() < heading.unwrap());
     }
     #[test]
     fn linked_stylesheet_plan_identity_and_actual_native_paint() {

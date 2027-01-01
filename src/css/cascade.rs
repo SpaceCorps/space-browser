@@ -69,6 +69,8 @@ properties! {
     BorderLeftColor:"border-left-color","currentcolor",false;
     BoxSizing:"box-sizing","content-box",false;
     Position:"position","static",false;
+    ZIndex:"z-index","auto",false;
+    Isolation:"isolation","auto",false;
     Top:"top","auto",false;
     Right:"right","auto",false;
     Bottom:"bottom","auto",false;
@@ -384,6 +386,12 @@ fn allowed(p: Property, s: &str) -> bool {
         BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => border_style(s),
         BoxSizing => matches!(s, "content-box" | "border-box"),
         Position => matches!(s, "static" | "relative" | "absolute" | "fixed" | "sticky"),
+        ZIndex => {
+            s == "auto"
+                || s.parse::<i32>()
+                    .is_ok_and(|n| (-32768..=32767).contains(&n))
+        }
+        Isolation => matches!(s, "auto" | "isolate"),
         OverflowX | OverflowY => matches!(s, "visible" | "hidden" | "clip" | "scroll" | "auto"),
         FlexDirection => matches!(s, "row" | "row-reverse" | "column" | "column-reverse"),
         FlexWrap => matches!(s, "nowrap" | "wrap" | "wrap-reverse"),
@@ -1024,6 +1032,7 @@ fn segment(
     let groups: Option<[Property; 4]> = match name.as_str() {
         "margin" => Some([MarginTop, MarginRight, MarginBottom, MarginLeft]),
         "padding" => Some([PaddingTop, PaddingRight, PaddingBottom, PaddingLeft]),
+        "inset" => Some([Top, Right, Bottom, Left]),
         "border-width" => Some([
             BorderTopWidth,
             BorderRightWidth,

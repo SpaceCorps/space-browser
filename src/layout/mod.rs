@@ -114,6 +114,10 @@ pub struct Stats {
     pub visited_nodes: usize,
     pub blocks: usize,
     pub lines: usize,
+    /// Real direct absolute boxes placed outside normal flow.
+    pub positioned_boxes: usize,
+    /// Unsupported positioning kept in the explicitly partial flow fallback.
+    pub unsupported_positioning: usize,
     pub draw_items: usize,
     pub text_bytes: usize,
     /// Retained capacities of this layout's two output arenas, not DOM or process RSS.
@@ -530,11 +534,29 @@ const MAX_FLEX_ITEMS: usize = 1024;
 const MAX_FLEX_INTRINSIC_BYTES: usize = 512;
 const MAX_ACTIVE_FLEX_ITEMS: usize = 4096;
 const MAX_FLEX_TRANSLATED_COMMANDS: usize = 2_000_000;
+const MAX_POSITIONED_CHILDREN: usize = 128;
+const MAX_POSITIONED_BOXES: usize = 4096;
+const MAX_POSITIONED_PAINT_WORK: usize = 2_000_000;
+#[derive(Clone, Copy)]
+struct AbsoluteItem {
+    node: NodeId,
+    z: i32,
+}
+struct AbsolutePlan {
+    items: Vec<AbsoluteItem>,
+    skip: Vec<NodeId>,
+}
+struct FlexContainer<'a> {
+    minimum_inner_height: u32,
+    definite_height: bool,
+    skip: &'a [NodeId],
+}
 #[derive(Clone, Copy)]
 struct BlockSizing {
     basis: u32,
     intrinsic_content: Option<u32>,
     flex_item: bool,
+    positioned_inner_height: Option<u32>,
 }
 #[derive(Clone, Copy)]
 struct BlockPaint {
@@ -544,6 +566,7 @@ struct BlockPaint {
     fill: Option<usize>,
     border_draw: [Option<usize>; 4],
     auto_height: bool,
+    has_positioned_children: bool,
 }
 #[derive(Clone, Copy)]
 struct FlexPlan {
@@ -611,6 +634,8 @@ struct Engine<'a> {
     measured_bytes: usize,
     active_flex_items: usize,
     translated_flex_commands: usize,
+    positioned_paint_work: usize,
+    planned_positioned_boxes: usize,
     canvas_source: Option<NodeId>,
     limits: Limits,
     out: DisplayList,
@@ -1282,6 +1307,16 @@ impl Engine<'_> {
         f: &mut Flow,
         depth: usize,
     ) -> Result<(), Error> {
+        self.children_except(id, style, f, depth, &[])
+    }
+    fn children_except(
+        &mut self,
+        id: NodeId,
+        style: TextStyle,
+        f: &mut Flow,
+        depth: usize,
+        skip: &[NodeId],
+    ) -> Result<(), Error> {
         if self.closed_details(id) {
             // Only the first direct summary is the closed disclosure's visible
             // content, even if malformed markup places other children before it.
@@ -1300,7 +1335,15 @@ impl Engine<'_> {
             return self.text(id, "Details", style, f);
         }
         for child in self.doc.children(id) {
-            self.node(child, style, f, depth + 1)?;
+            if skip
+                .binary_search_by_key(&child.index(), |id| id.index())
+                .is_ok()
+            {
+                // The deferred child still counts as a visited DOM node.
+                self.visit(depth + 1)?;
+            } else {
+                self.node(child, style, f, depth + 1)?;
+            }
         }
         Ok(())
     }
@@ -1337,6 +1380,13 @@ impl Engine<'_> {
                 let d = self.display(id, name);
                 if d == Display::None || attributes.iter().any(|a| a.name == "hidden") {
                     return Ok(());
+                }
+                if matches!(self.get(id, "position"), Some("absolute" | "fixed"))
+                    || (d != Display::Block && self.unsupported_relative(id))
+                {
+                    // A supported absolute child is deferred and never reaches this
+                    // normal-flow entry point. Other positioning is a partial fallback.
+                    self.out.stats.unsupported_positioning += 1;
                 }
                 let mut s = self.text_style(id, parent);
                 if name == "pre" && self.get(id, "white-space").is_none() {
@@ -1482,6 +1532,7 @@ impl Engine<'_> {
         style: TextStyle,
         inner: &mut Flow,
         depth: usize,
+        skip: &[NodeId],
     ) -> Result<bool, Error> {
         use crate::css::grid::{Track, parse_columns};
         let Some(columns) = self
@@ -1572,6 +1623,12 @@ impl Engine<'_> {
             .map_err(|_| Error::Limit("grid plan allocation"))?;
         let mut previous_text = false;
         for child in self.doc.children(id) {
+            if skip
+                .binary_search_by_key(&child.index(), |id| id.index())
+                .is_ok()
+            {
+                continue;
+            }
             let node = self.doc.node(child).ok_or(Error::InvalidDom)?;
             match &node.kind {
                 NodeKind::Text(text) => {
@@ -1690,6 +1747,7 @@ impl Engine<'_> {
                                 basis: width,
                                 intrinsic_content: None,
                                 flex_item: true,
+                                positioned_inner_height: None,
                             },
                         )?)
                     }
@@ -1711,6 +1769,9 @@ impl Engine<'_> {
                         && h < row_height
                     {
                         item.rect.height = self.flex_extent(&[item.rect.height, row_height - h])?;
+                        if item.has_positioned_children {
+                            self.out.stats.unsupported_positioning += 1;
+                        }
                         self.set_block_paint(item)?;
                     }
                 }
@@ -1734,9 +1795,13 @@ impl Engine<'_> {
         style: TextStyle,
         inner: &mut Flow,
         depth: usize,
-        minimum_inner_height: u32,
-        definite_height: bool,
+        sizing: FlexContainer<'_>,
     ) -> Result<bool, Error> {
+        let FlexContainer {
+            minimum_inner_height,
+            definite_height,
+            skip,
+        } = sizing;
         // Only a single, horizontal-writing-mode row or column is implemented.
         // Unsupported wrapping/reverse/complex auto-size returns to normal flow
         // before any child drawing is committed.
@@ -1782,6 +1847,12 @@ impl Engine<'_> {
         let doc = self.doc;
         let mut previous_text = false;
         for child in doc.children(id) {
+            if skip
+                .binary_search_by_key(&child.index(), |id| id.index())
+                .is_ok()
+            {
+                continue;
+            }
             let node = doc.node(child).ok_or(Error::InvalidDom)?;
             let intrinsic = match &node.kind {
                 NodeKind::Text(text) => {
@@ -1936,6 +2007,7 @@ impl Engine<'_> {
                             basis: inner.width,
                             intrinsic_content: item.intrinsic_content,
                             flex_item: true,
+                            positioned_inner_height: None,
                         },
                     )?;
                     let width = self.flex_extent(&[b.rect.width, b.margin.left, b.margin.right])?;
@@ -1982,6 +2054,9 @@ impl Engine<'_> {
                 && p.height < cross_available
             {
                 b.rect.height = self.flex_extent(&[b.rect.height, cross_available - p.height])?;
+                if b.has_positioned_children {
+                    self.out.stats.unsupported_positioning += 1;
+                }
                 self.set_block_paint(b)?;
                 p.height = cross_available;
             }
@@ -2044,9 +2119,284 @@ impl Engine<'_> {
                 basis: parent.width,
                 intrinsic_content: None,
                 flex_item: false,
+                positioned_inner_height: None,
             },
         )
         .map(|_| ())
+    }
+    // Preflight direct children only: no inferred containing block through
+    // intervening static ancestors, fixed positions or cross-context stacking.
+    fn absolute_plan(
+        &mut self,
+        id: NodeId,
+        tag: &str,
+        parent: TextStyle,
+        depth: usize,
+    ) -> Result<AbsolutePlan, Error> {
+        let mut plan = AbsolutePlan {
+            items: Vec::new(),
+            skip: Vec::new(),
+        };
+        let positioned = matches!(self.get(id, "position"), Some("relative" | "absolute"));
+        if self.closed_details(id) || !(positioned || tag == "body") {
+            return Ok(plan);
+        }
+        let isolated = self.get(id, "isolation") == Some("isolate")
+            || (positioned && !matches!(self.get(id, "z-index"), None | Some("auto")));
+        for child in self.doc.children(id) {
+            self.visit(depth + 1)?;
+            let n = self.doc.node(child).ok_or(Error::InvalidDom)?;
+            let NodeKind::Element { name, attributes } = &n.kind else {
+                continue;
+            };
+            if self.get(child, "position") != Some("absolute")
+                || self.display(child, name) == Display::None
+                || attributes.iter().any(|a| a.name == "hidden")
+                || matches!(name.as_str(), "img" | "br")
+                || self.get(child, "display") == Some("contents")
+            {
+                continue;
+            }
+            let z = match self.get(child, "z-index") {
+                None | Some("auto") => 0,
+                Some(v) if isolated => match v.parse::<i32>() {
+                    Ok(z) if (-32768..=32767).contains(&z) => z,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let font = self.text_style(child, parent).font;
+            let valid = |p| {
+                self.get(child, p).is_some_and(|v| {
+                    length(
+                        v,
+                        self.out.viewport.width.max(self.out.viewport.height),
+                        font,
+                        self.limits.max_extent,
+                        self.out.viewport,
+                    )
+                    .is_some()
+                })
+            };
+            let auto = |p| matches!(self.get(child, p), None | Some("auto"));
+            if !(valid("left") || valid("right"))
+                || !(valid("top") || valid("bottom"))
+                || !(valid("width") || (auto("width") && valid("left") && valid("right")))
+                || !(valid("height") || (auto("height") && valid("top") && valid("bottom")))
+                || ["left", "right", "top", "bottom"]
+                    .into_iter()
+                    .any(|p| !auto(p) && !valid(p))
+                || ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+                    .into_iter()
+                    .any(|p| {
+                        self.get(child, p).is_some_and(|v| {
+                            length(
+                                v,
+                                self.limits.max_extent,
+                                font,
+                                self.limits.max_extent,
+                                self.out.viewport,
+                            ) != Some(0)
+                        })
+                    })
+                || ["min-width", "min-height", "max-width", "max-height"]
+                    .into_iter()
+                    .any(|p| {
+                        !matches!(self.get(child, p), None | Some("auto" | "none")) && !valid(p)
+                    })
+            {
+                continue;
+            }
+            if plan.items.len() == MAX_POSITIONED_CHILDREN
+                || self.planned_positioned_boxes == MAX_POSITIONED_BOXES
+            {
+                return Err(Error::Limit("positioned boxes"));
+            }
+            self.planned_positioned_boxes += 1;
+            plan.items.push(AbsoluteItem { node: child, z });
+            plan.skip.push(child);
+        }
+        plan.items.sort_by_key(|item| item.z);
+        plan.skip.sort_unstable_by_key(|id| id.index());
+        Ok(plan)
+    }
+    fn charge_positioned_paint(&mut self, n: usize) -> Result<(), Error> {
+        self.positioned_paint_work = self
+            .positioned_paint_work
+            .checked_add(n)
+            .filter(|&v| v <= MAX_POSITIONED_PAINT_WORK)
+            .ok_or(Error::Limit("positioned paint work"))?;
+        Ok(())
+    }
+    fn paint_absolute(
+        &mut self,
+        item: AbsoluteItem,
+        style: TextStyle,
+        containing: Rect,
+        depth: usize,
+        clip_x: bool,
+        clip_y: bool,
+    ) -> Result<(), Error> {
+        let id = item.node;
+        let NodeKind::Element { name, .. } = &self.doc.node(id).ok_or(Error::InvalidDom)?.kind
+        else {
+            return Err(Error::InvalidDom);
+        };
+        let s = self.text_style(id, style);
+        let len = |p, b| self.len(id, p, b, s.font);
+        for (prop, basis) in [
+            ("left", containing.width),
+            ("right", containing.width),
+            ("top", containing.height),
+            ("bottom", containing.height),
+            ("width", containing.width),
+            ("height", containing.height),
+            ("min-width", containing.width),
+            ("max-width", containing.width),
+            ("min-height", containing.height),
+            ("max-height", containing.height),
+        ] {
+            if !matches!(self.get(id, prop), None | Some("auto" | "none"))
+                && len(prop, basis).is_none()
+            {
+                return Err(Error::Limit("positioned extent"));
+            }
+        }
+        let (left, right, top, bottom) = (
+            len("left", containing.width),
+            len("right", containing.width),
+            len("top", containing.height),
+            len("bottom", containing.height),
+        );
+        let p = self.edges(
+            id,
+            [
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+                "padding-left",
+            ],
+            containing.width,
+            s.font,
+            0,
+        );
+        let (border, _) = self.borders(id, s);
+        let horizontal = p.left + p.right + border[1] + border[3];
+        let vertical = p.top + p.bottom + border[0] + border[2];
+        let border_box = self.get(id, "box-sizing") == Some("border-box");
+        let intrinsic = containing
+            .width
+            .saturating_sub(left.unwrap_or(0))
+            .saturating_sub(right.unwrap_or(0))
+            .saturating_sub(horizontal);
+        let adjust = |v: u32| {
+            if border_box {
+                v.saturating_sub(vertical)
+            } else {
+                v
+            }
+        };
+        let mut h = len("height", containing.height)
+            .map(adjust)
+            .unwrap_or_else(|| {
+                containing
+                    .height
+                    .saturating_sub(top.unwrap_or(0))
+                    .saturating_sub(bottom.unwrap_or(0))
+                    .saturating_sub(vertical)
+            });
+        if let Some(max) = len("max-height", containing.height) {
+            h = h.min(adjust(max));
+        }
+        if let Some(min) = len("min-height", containing.height) {
+            h = h.max(adjust(min));
+        }
+        let start = self.out.commands.len();
+        let old_page = self.out.page;
+        let mut detached = Flow::new(0, 0, containing.width, style, start);
+        let paint = self.block_sized(
+            id,
+            name,
+            s,
+            &mut detached,
+            depth,
+            BlockSizing {
+                basis: containing.width,
+                intrinsic_content: Some(intrinsic),
+                flex_item: true,
+                positioned_inner_height: Some(h),
+            },
+        )?;
+        self.out.page = old_page;
+        let x = containing.x
+            + if let Some(l) = left {
+                l as i32
+            } else {
+                containing.width as i32 - right.unwrap_or(0) as i32 - paint.rect.width as i32
+            };
+        let y = containing.y
+            + if let Some(t) = top {
+                t as i32
+            } else {
+                containing.height as i32 - bottom.unwrap_or(0) as i32 - paint.rect.height as i32
+            };
+        let mapped = |r: Rect| -> Result<Rect, Error> {
+            let r = Rect {
+                x: r.x
+                    .checked_add(x)
+                    .ok_or(Error::Limit("positioned extent"))?,
+                y: r.y
+                    .checked_add(y)
+                    .ok_or(Error::Limit("positioned extent"))?,
+                ..r
+            };
+            if (clip_x && (r.x < containing.x || r.right() > containing.right()))
+                || (clip_y && (r.y < containing.y || r.bottom() > containing.bottom()))
+            {
+                return Err(Error::Limit("absolute clipping unsupported"));
+            }
+            Ok(r)
+        };
+        self.bound(mapped(paint.rect)?)?;
+        let own_clip_x = matches!(self.get(id, "overflow-x"), Some("hidden" | "clip"));
+        let own_clip_y = matches!(self.get(id, "overflow-y"), Some("hidden" | "clip"));
+        let own_padding = Rect {
+            x: paint.rect.x + paint.border[3] as i32,
+            y: paint.rect.y + paint.border[0] as i32,
+            width: paint
+                .rect
+                .width
+                .saturating_sub(paint.border[1] + paint.border[3]),
+            height: paint
+                .rect
+                .height
+                .saturating_sub(paint.border[0] + paint.border[2]),
+        };
+        self.charge_positioned_paint(self.out.commands.len() - start)?;
+        for i in start..self.out.commands.len() {
+            let command = &self.out.commands[i];
+            let rect = command.rect;
+            // The element's own background/borders are not its clipped content.
+            if !(command.node == id && matches!(command.kind, DrawKind::Fill(_)))
+                && ((own_clip_x && (rect.x < own_padding.x || rect.right() > own_padding.right()))
+                    || (own_clip_y
+                        && (rect.y < own_padding.y || rect.bottom() > own_padding.bottom())))
+            {
+                return Err(Error::Limit("absolute clipping unsupported"));
+            }
+            let r = mapped(rect)?;
+            self.bound(r)?;
+            self.out.commands[i].rect = r;
+        }
+        self.out.stats.positioned_boxes += 1;
+        Ok(())
+    }
+    fn unsupported_relative(&self, id: NodeId) -> bool {
+        self.get(id, "position") == Some("sticky")
+            || (self.get(id, "position") == Some("relative")
+                && ["top", "right", "bottom", "left"]
+                    .into_iter()
+                    .any(|prop| !matches!(self.get(id, prop), None | Some("auto" | "0" | "0px"))))
     }
     fn block_sized(
         &mut self,
@@ -2059,6 +2409,9 @@ impl Engine<'_> {
     ) -> Result<BlockPaint, Error> {
         self.flush(parent, false)?;
         self.out.stats.blocks += 1;
+        if self.unsupported_relative(id) {
+            self.out.stats.unsupported_positioning += 1;
+        }
         let m = self.edges(
             id,
             ["margin-top", "margin-right", "margin-bottom", "margin-left"],
@@ -2170,6 +2523,8 @@ impl Engine<'_> {
                 })?);
             }
         }
+        let plan = self.absolute_plan(id, tag, s, depth)?;
+        let content_start = self.out.commands.len();
         let inner_y = y + p.top as i32 + border[0] as i32;
         let mut inner = Flow::new(
             x + p.left as i32 + border[3] as i32,
@@ -2206,6 +2561,9 @@ impl Engine<'_> {
             } else {
                 0
             });
+        let minimum_inner_height = sizing
+            .positioned_inner_height
+            .unwrap_or(minimum_inner_height);
         // The closed disclosure has only one visible summary (or a default
         // generated one). Do not let flex/grid planners inspect the hidden
         // children as items; use this subset's normal-flow fallback.
@@ -2216,20 +2574,25 @@ impl Engine<'_> {
                 s,
                 &mut inner,
                 depth,
-                minimum_inner_height,
-                specified.is_some(),
+                FlexContainer {
+                    minimum_inner_height,
+                    definite_height: specified.is_some()
+                        || sizing.positioned_inner_height.is_some(),
+                    skip: &plan.skip,
+                },
             )?,
-            Some("grid") => self.grid_children(id, s, &mut inner, depth)?,
+            Some("grid") => self.grid_children(id, s, &mut inner, depth, &plan.skip)?,
             _ => false,
         };
         if !formatted {
-            self.children(id, s, &mut inner, depth)?;
+            self.children_except(id, s, &mut inner, depth, &plan.skip)?;
         }
         self.flush(&mut inner, false)?;
         let actual = (inner.y - inner_y).max(0) as u32;
         // Preserve the pilot's explicit-height-as-minimum overflow behavior.
-        let height = actual
-            .max(minimum_inner_height)
+        let height = sizing
+            .positioned_inner_height
+            .unwrap_or(actual.max(minimum_inner_height))
             .saturating_add(p.top)
             .saturating_add(p.bottom)
             .saturating_add(border[0])
@@ -2246,9 +2609,40 @@ impl Engine<'_> {
             border,
             fill,
             border_draw,
-            auto_height: specified.is_none(),
+            auto_height: specified.is_none() && sizing.positioned_inner_height.is_none(),
+            has_positioned_children: !plan.items.is_empty(),
         };
         self.set_block_paint(paint)?;
+        let containing = if tag == "body"
+            && !matches!(self.get(id, "position"), Some("relative" | "absolute"))
+        {
+            Rect {
+                x: 0,
+                y: 0,
+                width: self.out.viewport.width,
+                height: self.out.viewport.height,
+            }
+        } else {
+            Rect {
+                x: x + border[3] as i32,
+                y: y + border[0] as i32,
+                width: outer.saturating_sub(border[1] + border[3]),
+                height: height.saturating_sub(border[0] + border[2]),
+            }
+        };
+        let clip_x = matches!(self.get(id, "overflow-x"), Some("hidden" | "clip"));
+        let clip_y = matches!(self.get(id, "overflow-y"), Some("hidden" | "clip"));
+        let mut cursor = content_start;
+        for item in plan.items {
+            let start = self.out.commands.len();
+            self.paint_absolute(item, s, containing, depth + 1, clip_x, clip_y)?;
+            let end = self.out.commands.len();
+            if item.z < 0 {
+                self.charge_positioned_paint(end - cursor)?;
+                self.out.commands[cursor..end].rotate_right(end - start);
+                cursor += end - start;
+            }
+        }
         parent.y = y + height as i32 + m.bottom as i32;
         self.bound(Rect {
             x: parent.x,
@@ -2408,6 +2802,8 @@ fn layout_impl(
         measured_bytes: 0,
         active_flex_items: 0,
         translated_flex_commands: 0,
+        positioned_paint_work: 0,
+        planned_positioned_boxes: 0,
         canvas_source: canvas.map(|(source, _)| source),
         limits,
         out: DisplayList {

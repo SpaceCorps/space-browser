@@ -627,3 +627,173 @@ fn details_open_presence_and_missing_summary_have_visible_static_behavior() {
         "After"
     );
 }
+
+fn styled_layout(input: &str) -> (Document, layout::DisplayList) {
+    let doc = parse(input);
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout(&doc, &style, vp(411, 587), Limits::default()).unwrap();
+    (doc, out)
+}
+
+#[test]
+fn absolute_padding_box_stretch_and_normal_height() {
+    let (_, out) = styled_layout(
+        "<body style='margin:0'><div style='position:relative;width:100px;padding:10px;border:2px solid black;background:#fff;isolation:isolate'><canvas style='position:absolute;inset:0;z-index:-1;background:red'></canvas><div style='height:20px;background:green'></div><div style='position:absolute;right:5px;bottom:6px;width:10px;height:7px;background:blue'></div></div><div style='height:10px;background:yellow'></div>",
+    );
+    let fill = |color| {
+        out.commands()
+            .iter()
+            .find(|c| matches!(c.kind,DrawKind::Fill(v) if v==color))
+            .unwrap()
+            .rect
+    };
+    assert_eq!(
+        fill(Color(255, 0, 0, 255)),
+        Rect {
+            x: 2,
+            y: 2,
+            width: 120,
+            height: 40
+        }
+    );
+    assert_eq!(
+        fill(Color(0, 128, 0, 255)),
+        Rect {
+            x: 12,
+            y: 12,
+            width: 100,
+            height: 20
+        }
+    );
+    assert_eq!(
+        fill(Color(0, 0, 255, 255)),
+        Rect {
+            x: 107,
+            y: 29,
+            width: 10,
+            height: 7
+        }
+    );
+    assert_eq!(fill(Color(255, 255, 0, 255)).y, 44);
+    assert_eq!(out.stats().positioned_boxes, 2);
+    assert_eq!(out.stats().unsupported_positioning, 0);
+}
+
+#[test]
+fn absolute_stacking_keeps_negative_behind_and_topmost_link_order() {
+    let (doc, out) = styled_layout(
+        "<body style='margin:0'><div style='position:relative;isolation:isolate;width:100px;background:white'><a href='local:back' style='position:absolute;inset:0;z-index:-1;background:red'>Back</a><a href='local:flow' style='display:block;height:30px;background:green'>Flow</a><a href='local:first' style='position:absolute;left:0;top:0;width:50px;height:25px;z-index:2;background:blue'>First</a><a href='local:last' style='position:absolute;left:0;top:0;width:50px;height:25px;z-index:2;background:yellow'>Last</a></div>",
+    );
+    let hit = out.hit_test(Scroll::default(), 5, 5).unwrap().command.node;
+    let route = |mut node| loop {
+        let n = doc.node(node).unwrap();
+        if let html::NodeKind::Element { attributes, .. } = &n.kind
+            && let Some(a) = attributes.iter().find(|a| a.name == "href")
+        {
+            break a.value.as_str();
+        }
+        node = n.parent.unwrap();
+    };
+    assert_eq!(route(hit), "local:last");
+    assert_eq!(
+        route(
+            out.hit_test(Scroll::default(), 80, 20)
+                .unwrap()
+                .command
+                .node
+        ),
+        "local:flow"
+    );
+    let fs: Vec<_> = out
+        .commands()
+        .iter()
+        .filter_map(|c| {
+            if let DrawKind::Fill(v) = c.kind {
+                Some(v)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        fs,
+        vec![
+            Color::WHITE,
+            Color(255, 0, 0, 255),
+            Color(0, 128, 0, 255),
+            Color(0, 0, 255, 255),
+            Color(255, 255, 0, 255)
+        ]
+    );
+}
+
+#[test]
+fn absolute_unsupported_marks_partial_and_clipping_fails_closed() {
+    let (_, out) = styled_layout(
+        "<body><div style='position:relative'><span style='position:fixed;left:0;top:0'>Fixed</span><div><span style='position:absolute;left:0;top:0;width:20px;height:20px'>Nested</span></div><div style='position:absolute;left:0;top:0;width:20px;height:20px;margin:10%'>Margin</div></div>",
+    );
+    assert_eq!(out.stats().positioned_boxes, 0);
+    assert_eq!(out.stats().unsupported_positioning, 3);
+    let doc = parse(
+        "<div style='position:relative;overflow-x:hidden;width:40px;height:40px'><div style='position:absolute;left:35px;top:0;width:20px;height:20px;background:red'></div></div>",
+    );
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    assert!(matches!(
+        layout::layout(&doc, &style, vp(411, 587), Limits::default()),
+        Err(Error::Limit("absolute clipping unsupported"))
+    ));
+}
+
+#[test]
+fn absolute_positioned_count_is_bounded_even_without_draws() {
+    let mut html = "<div style='position:relative'>".to_string();
+    for _ in 0..129 {
+        html.push_str("<div style='position:absolute;inset:0'></div>");
+    }
+    html.push_str("</div>");
+    let doc = parse(&html);
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    assert!(matches!(
+        layout::layout(&doc, &style, vp(411, 587), Limits::default()),
+        Err(Error::Limit("positioned boxes"))
+    ));
+}
+
+#[test]
+fn absolute_own_overflow_clip_does_not_claim_unclipped_content() {
+    let doc = parse(
+        "<div style='position:relative;height:100px'><div style='position:absolute;left:0;top:0;width:10px;height:10px;overflow-x:hidden;background:blue'><div style='width:30px;height:4px;background:red'></div></div></div>",
+    );
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    assert!(matches!(
+        layout::layout(&doc, &style, vp(411, 587), Limits::default()),
+        Err(Error::Limit("absolute clipping unsupported"))
+    ));
+}
+
+#[test]
+fn absolute_nested_direct_layers_and_relative_sticky_receipt() {
+    let (_, out) = styled_layout(
+        "<body style='margin:0'><div style='position:relative;width:100px;height:100px'><div style='position:absolute;left:10px;top:20px;width:50px;height:40px;padding:2px;background:red'><div style='position:absolute;right:3px;bottom:4px;width:5px;height:6px;background:blue'></div></div></div><div style='position:sticky;top:0'>Sticky</div><span style='position:relative;left:10px'>Shift</span>",
+    );
+    let blue = out
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::Fill(Color(0, 0, 255, 255))))
+        .unwrap();
+    assert_eq!(
+        blue.rect,
+        Rect {
+            x: 56,
+            y: 54,
+            width: 5,
+            height: 6
+        }
+    );
+    assert_eq!(out.stats().positioned_boxes, 2);
+    assert_eq!(out.stats().unsupported_positioning, 2);
+}

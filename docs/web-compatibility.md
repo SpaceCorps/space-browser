@@ -16,9 +16,9 @@ The original small HTML/CSS cases in `tests/conformance.rs` run **actual** scala
 |---|---:|---|
 | HTML tree, character references, attributes | 14 | 1: formatting reconstruction/adoption agency |
 | CSS author cascade/selectors | 9 | 0 in this narrow fixture set |
-| Layout geometry | 6 | 1: absolute positioning |
+| Layout geometry | 7 | 0 in this narrow fixture set |
 | Nonexecuting script/style source suppression | 2 | 0 |
-| Total | 31 | 2 |
+| Total | 32 | 1 |
 
 Each expected gap includes its exact observed value (e.g. formatting reconstruction fails; grid children stack; unsupported selector returns default black). It is not ignored or marked conformant. An error, panic, changed output, previously working feature failure, or unexpectedly fixed gap fails CI; when implementation improves, independently verify standard behavior and promote the case to pass in the same fix. Do not change expected standards behavior to match engine output. This tiny set deliberately chooses gaps as well as successes; numbers cannot extrapolate to website market share.
 
@@ -74,3 +74,8 @@ The explicit grid-column increment promotes the existing fixed 1fr/1fr same-row 
 The bounded media-query parser also accepts single Media Queries Level 4 width/height comparisons with `<`, `<=`, `=`, `>=`, and `>` in feature-first or value-first form, using an explicit CSS-pixel viewport, literal px values, and the existing conjunction limit. This targets real modern responsive syntax such as `(width<=900px)` and `(width>=981px) and (width<=1180px)`. It intentionally does not implement chained ranges, comma/or/not, range functions or other units/features. Unknown or malformed clauses remain fail-closed, and there is no implicit viewport for older APIs. The style pass caches only exact class attribute slots for its current immutable DOM (at most four bytes per node and a fixed one-million-node cap; otherwise use the original scan), retaining no document-specific index in the parsed-sheet cache. All class token membership remains exact and bounded. Actual mobile navigation paint changes are covered by original linked-stylesheet fixtures; this does not establish full responsive fidelity.
 
 The static layout now honors closed HTML `<details>` disclosure content: only the first direct summary is painted, or a basic default label if absent. HTML boolean `open` uses attribute presence, and open details continue to paint their children. Closed descendants cannot create hidden paint or link targets; bounded sibling scans count against layout visits, and complex closed flex/grid/auto-intrinsic formatting falls back to normal flow. Interactive summary toggling, full UA marker behavior, and complete open-details generated-summary styling are not implemented.
+
+
+### Scoped direct absolute boxes
+
+The static layout now supports direct absolute children of a positioned block (padding-box containing rect), and direct static body children against the initial viewport, with nonnegative supported lengths and explicit size or opposing insets. Deferred boxes no longer affect normal block/flex/grid flow. Local isolated stacking sorts supported z-index layers stably, negative layers behind normal child paint; hit testing follows the resulting real paint order. Bounded positioned-box count, visit budget, global extent and translated paint work prevent unbounded processing. This is not complete positioning: indirect containing blocks, relative offsets, fixed/sticky, shrink-to-fit, nonzero margins, full stacking contexts, later grid/flex stretch reflow, transforms, negative coordinates and partially clipped paint are not implemented. Unsupported absolute/fixed, sticky and nonzero relative positioning fallbacks and later stretch are explicitly counted, and Android reports the positioning fallback; unsupported partial clipping against the containing rect or the positioned box’s own padding rect fails rather than claiming clipped paint. Canvas remains nonexecuting; no decorative canvas, gradient, or network image content is invented.
