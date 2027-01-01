@@ -10,7 +10,7 @@ adb install --no-streaming "$APK"
 adb shell am start -W -n "$PACKAGE/.MainActivity" | tee "$EVIDENCE/launch.txt"
 grep -q 'Status: ok' "$EVIDENCE/launch.txt"
 dump(){ adb shell uiautomator dump /sdcard/space-browser-smoke.xml >/dev/null; adb exec-out cat /sdcard/space-browser-smoke.xml > "$EVIDENCE/current.xml"; }
-await_receipt(){ local page="$1"; for _ in {1..20}; do dump; if grep -Fq "Rust rendered local:$page" "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/$page.xml"; adb exec-out screencap -p > "$EVIDENCE/$page.png"; return; fi; sleep 1; done; echo "Missing actual Rust paint receipt for $page" >&2; adb logcat -d -t 200 >&2; exit 1; }
+await_receipt(){ local page="$1"; for _ in {1..20}; do dump; if grep -Fq "Rust rendered local:$page" "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/$page.xml"; adb exec-out screencap -p > "$EVIDENCE/$page.png"; return; fi; sleep 1; done; echo "Missing actual Rust paint receipt for $page" >&2; adb exec-out screencap -p > "$EVIDENCE/failure-$page.png"; pid=$(adb shell pidof "$PACKAGE" | tr -d '\r'); if [[ "$pid" =~ ^[0-9]+$ ]]; then adb logcat -d --pid="$pid" -t 200 > "$EVIDENCE/app-failure.log"; cat "$EVIDENCE/app-failure.log" >&2; fi; exit 1; }
 click_desc(){ local label="$1"; dump; read -r x y < <(python3 - "$EVIDENCE/current.xml" "$label" <<'PY'
 import re,sys,xml.etree.ElementTree as ET
 nodes=[n for n in ET.parse(sys.argv[1]).iter('node') if n.get('content-desc')==sys.argv[2]]

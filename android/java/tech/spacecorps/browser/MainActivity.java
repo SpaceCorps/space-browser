@@ -60,8 +60,11 @@ public final class MainActivity extends Activity {
     private final class PageView extends View {
         final Paint paint=NativePage.textPaint();
         NativePage.Frame frame;int token;boolean announced;float downX,downY;
-        PageView(Context context){super(context);setClickable(true);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);}
-        void setFrame(NativePage.Frame f,int t){frame=f;token=t;announced=false;int height=f==null?dp(200):dp(f.pageHeight);setLayoutParams(new ScrollView.LayoutParams(-1,height));setContentDescription("Local Rust page");invalidate();}
+        PageView(Context context){super(context);setWillNotDraw(false);setClickable(true);setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);}
+        // ScrollView measures its child with UNSPECIFIED height. A plain View's default
+        // measurement may then collapse to zero even with a nonzero layout parameter.
+        @Override protected void onMeasure(int widthSpec,int heightSpec){int desiredWidth=frame==null?dp(320):dp(frame.width);int desiredHeight=frame==null?dp(200):dp(frame.pageHeight);setMeasuredDimension(resolveSize(desiredWidth,widthSpec),resolveSize(desiredHeight,heightSpec));}
+        void setFrame(NativePage.Frame f,int t){frame=f;token=t;announced=false;int height=f==null?dp(200):dp(f.pageHeight);setLayoutParams(new ScrollView.LayoutParams(-1,height));requestLayout();setContentDescription("Local Rust page");invalidate();}
         @Override public void onDraw(Canvas canvas){super.onDraw(canvas);if(frame==null)return;canvas.save();canvas.scale(density,density);Rect clip=canvas.getClipBounds();int textPaints=0;
             for(NativePage.Command c:frame.commands){if(c.width<=0||c.height<=0||c.x+c.width<=clip.left||c.x>=clip.right||c.y+c.height<=clip.top||c.y>=clip.bottom)continue;paint.setColor(c.color);if(c.kind==1||c.kind==3){canvas.drawRect(c.x,c.y,c.x+c.width,c.y+c.height,paint);}else{canvas.save();canvas.clipRect(c.x,c.y,c.x+c.width,c.y+c.height);paint.setTextSize(c.size);Paint.FontMetrics fm=paint.getFontMetrics();float baseline=c.y+(c.height-(fm.descent-fm.ascent))/2-fm.ascent;canvas.drawText(c.text,c.x,baseline,paint);canvas.restore();textPaints++;}}
             canvas.restore();if(!announced&&textPaints>0){announced=true;int count=frame.commands.size(),captured=token,shown=frame.page;post(()->{if(generation==captured){ready=true;String label="Rust rendered "+ADDRESSES[shown]+" · "+count+" commands";receipt.setText(label);setContentDescription(label);}});}}
