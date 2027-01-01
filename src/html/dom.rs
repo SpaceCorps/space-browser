@@ -50,7 +50,112 @@ pub struct Document {
     stats: Stats,
     tree_recoveries: u64,
 }
+/// A fixture-only edit of one existing leaf text node. No markup is parsed and no node or
+/// attribute is created. The expected old text makes a batch generation-safe within its owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixtureTextEdit {
+    pub node: NodeId,
+    pub expected: String,
+    pub replacement: String,
+}
 impl Document {
+    /// A narrow text-only subset for explicitly trusted interactive fixture documents. Only
+    /// ordinary body elements with a single existing Text child can be updated. This does not
+    /// implement the general DOM `textContent` replacement algorithm for arbitrary trees.
+    pub fn fixture_text_child(&self, element: NodeId) -> Option<NodeId> {
+        let n = self.node(element)?;
+        let NodeKind::Element { name, .. } = &n.kind else {
+            return None;
+        };
+        if !matches!(
+            name.as_str(),
+            "p" | "div"
+                | "span"
+                | "button"
+                | "label"
+                | "output"
+                | "li"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "strong"
+                | "em"
+                | "b"
+                | "i"
+                | "small"
+        ) {
+            return None;
+        }
+        let child = n.first_child?;
+        if n.last_child != Some(child) || !matches!(self.node(child)?.kind, NodeKind::Text(_)) {
+            return None;
+        }
+        let mut ancestor = n.parent;
+        // Bounded by the actual arena. Exclude head and raw/script/style/form value contexts.
+        for _ in 0..self.nodes.len() {
+            let id = ancestor?;
+            if id == self.body {
+                return Some(child);
+            }
+            let a = self.node(id)?;
+            if matches!(&a.kind, NodeKind::Element { name, .. } if matches!(name.as_str(), "script" | "style" | "textarea" | "template" | "noscript" | "svg" | "math"))
+            {
+                return None;
+            }
+            ancestor = a.parent;
+        }
+        None
+    }
+    /// Transactional, bounded fixture patch. Check the entire batch before changing any text or
+    /// payload accounting. Keep existing arena IDs/tree links; empty text remains an empty leaf.
+    pub fn apply_fixture_text_edits(&mut self, edits: &[FixtureTextEdit]) -> Result<(), Error> {
+        if edits.len() > 64 || self.nodes.len() > 1024 || self.payload_bytes > 256 * 1024 {
+            return Err(Error::Limit("fixture DOM edits"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut removed = 0usize;
+        let mut added = 0usize;
+        for edit in edits {
+            if !seen.insert(edit.node)
+                || edit.expected.len() > 4096
+                || edit.replacement.len() > 4096
+            {
+                return Err(Error::Limit("fixture text edits"));
+            }
+            let Some(n) = self.node(edit.node) else {
+                return Err(Error::Limit("fixture text target"));
+            };
+            if !matches!(&n.kind, NodeKind::Text(s) if s == &edit.expected)
+                || n.parent.and_then(|id| self.fixture_text_child(id)) != Some(edit.node)
+            {
+                return Err(Error::Limit("fixture stale or invalid text target"));
+            }
+            removed = removed
+                .checked_add(edit.expected.len())
+                .ok_or(Error::Limit("fixture text bytes"))?;
+            added = added
+                .checked_add(edit.replacement.len())
+                .ok_or(Error::Limit("fixture text bytes"))?;
+        }
+        if added > 64 * 1024 || removed > 64 * 1024 {
+            return Err(Error::Limit("fixture text bytes"));
+        }
+        let payload = self
+            .payload_bytes
+            .checked_sub(removed)
+            .and_then(|n| n.checked_add(added))
+            .filter(|n| *n <= 256 * 1024)
+            .ok_or(Error::Limit("fixture DOM bytes"))?;
+        for edit in edits {
+            self.nodes[edit.node.index() as usize].kind = NodeKind::Text(edit.replacement.clone());
+        }
+        self.payload_bytes = payload;
+        debug_assert!(self.validate_links());
+        Ok(())
+    }
     pub fn root(&self) -> NodeId {
         NodeId::ROOT
     }
