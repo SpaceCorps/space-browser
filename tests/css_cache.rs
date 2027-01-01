@@ -244,3 +244,40 @@ fn exact_document_order_linked_sources_and_cache_reuse() {
         css::Error::InvalidLinkedSheet
     );
 }
+#[test]
+fn linked_anonymous_attribute_never_authorizes_credentialed_or_unknown_values() {
+    use css::LinkedStylesheet as L;
+    use html::NodeKind;
+    for (attr, accepted) in [
+        ("", true),
+        ("crossorigin", true),
+        ("crossorigin='anonymous'", true),
+        ("crossorigin='use-credentials'", false),
+        ("crossorigin='other'", false),
+        ("crossorigin integrity='sha256-x'", false),
+        ("crossorigin disabled", false),
+    ] {
+        let d = doc(&format!(
+            "<head><link rel=stylesheet href=/a.css {attr}></head><p>Text</p>"
+        ));
+        let id = d
+            .nodes()
+            .iter()
+            .enumerate()
+            .find_map(|(i, n)| {
+                matches!(&n.kind, NodeKind::Element{name,..} if name == "link")
+                    .then(|| NodeId::from_index(i as u32).unwrap())
+            })
+            .unwrap();
+        let linked = [L {
+            node: id,
+            text: "p{color:red}",
+        }];
+        let result = css::compute_linked(&d, &linked, css::Limits::default());
+        if accepted {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.unwrap_err(), css::Error::InvalidLinkedSheet);
+        }
+    }
+}

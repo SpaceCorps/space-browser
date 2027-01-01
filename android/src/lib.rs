@@ -231,9 +231,10 @@ fn candidates(doc: &html::Document) -> Vec<(html::NodeId, &str)> {
             if name != "link"
                 || n.parent != Some(doc.head())
                 || !attr("rel").is_some_and(|r| r.trim().eq_ignore_ascii_case("stylesheet"))
-                || ["disabled", "integrity", "crossorigin", "title"]
+                || ["disabled", "integrity", "title"]
                     .iter()
                     .any(|k| attr(k).is_some())
+                || !css::anonymous_stylesheet_attribute(attr("crossorigin"))
                 || attr("media").is_some_and(|m| {
                     !m.is_empty()
                         && !m.eq_ignore_ascii_case("all")
@@ -742,6 +743,47 @@ mod tests {
         bad[4..8].copy_from_slice(&0u32.to_le_bytes());
         assert!(render_remote_with_css(html, false, 360, 600, &Measure, &bad).is_err());
         for blocked in [b"<head><base href='https://other.invalid/'><link rel='stylesheet' href='ok.css'></head>".as_slice(),br#"<head><meta http-equiv='Content-Security-Policy' content="style-src 'none'"><link rel='stylesheet' href='ok.css'></head>"#]{assert_eq!(stylesheet_plan(blocked).unwrap(),[0,0,0,0]);}
+    }
+    #[test]
+    fn anonymous_link_policy_keeps_existing_resource_guards() {
+        for attribute in ["crossorigin", "crossorigin=''", "crossorigin='ANONYMOUS'"] {
+            let html =
+                format!("<head><link rel=stylesheet href=style.css {attribute}></head><p>Text</p>");
+            let plan = stylesheet_plan(html.as_bytes()).unwrap();
+            assert_eq!(read(&plan, 0), 1);
+            let mut sheets = Vec::new();
+            word(&mut sheets, 1);
+            word(&mut sheets, read(&plan, 4));
+            let text = b"p{color:#123456}";
+            word(&mut sheets, text.len() as u32);
+            sheets.extend(text);
+            let packet =
+                render_remote_with_css(html.as_bytes(), false, 360, 600, &Measure, &sheets)
+                    .unwrap();
+            assert_eq!((read(&packet, 32) >> 2) & 3, 1);
+        }
+        for attribute in [
+            "crossorigin='use-credentials'",
+            "crossorigin='unknown'",
+            "crossorigin=' anonymous '",
+            "crossorigin integrity='sha256-x'",
+            "crossorigin disabled",
+            "crossorigin title='alternate'",
+            "crossorigin media='print'",
+        ] {
+            let html =
+                format!("<head><link rel=stylesheet href=style.css {attribute}></head><p>Text</p>");
+            assert_eq!(stylesheet_plan(html.as_bytes()).unwrap(), [0, 0, 0, 0]);
+        }
+        for policy in [
+            "<base href='/other/'>",
+            "<meta http-equiv='Content-Security-Policy' content=\"style-src 'none'\">",
+            "<meta http-equiv='Content-Security-Policy-Report-Only' content=\"style-src 'none'\">",
+        ] {
+            let html =
+                format!("<head>{policy}<link rel=stylesheet href=style.css crossorigin></head>");
+            assert_eq!(stylesheet_plan(html.as_bytes()).unwrap(), [0, 0, 0, 0]);
+        }
     }
     #[test]
     fn actual_engine_emits_text_and_local_links_for_three_pages() {

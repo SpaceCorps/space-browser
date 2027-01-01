@@ -1561,7 +1561,7 @@ fn validate_linked(doc: &Document, linked: &[LinkedStylesheet<'_>]) -> Result<()
             || attr("href").is_none()
             || attr("disabled").is_some()
             || attr("integrity").is_some()
-            || attr("crossorigin").is_some()
+            || !super::anonymous_stylesheet_attribute(attr("crossorigin"))
             || attr("media").is_some_and(|m| {
                 !m.is_empty() && !m.eq_ignore_ascii_case("all") && !m.eq_ignore_ascii_case("screen")
             })
