@@ -1,0 +1,58 @@
+name: Android native preview
+on:
+  pull_request:
+    paths:
+      - 'android/**'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'data/**'
+      - '.github/workflows/android-ci.yml'
+      - '.github/workflows/android-release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: '1.101.0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Test actual Rust mobile layout and release version rules
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy --target aarch64-linux-android --target x86_64-linux-android
+          cargo fmt --manifest-path android/Cargo.toml --check
+          cargo test --offline --locked --manifest-path android/Cargo.toml -j 2
+          cargo clippy --offline --locked --manifest-path android/Cargo.toml --all-targets -j 2 -- -D warnings
+          python3 -B -m unittest discover -s android -p 'test_version.py'
+      - name: Build actual two-ABI unsigned APK
+        run: |
+          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.1.13356709'
+          bash android/build-apk.sh
+      - name: Sign ephemeral emulator-test APK (never publish)
+        run: |
+          set -euo pipefail
+          read -r version _ < <(python3 android/version.py)
+          bt="$ANDROID_HOME/build-tools/35.0.0"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/emulator-test.jks" -storepass android -keypass android -alias emulator-test -keyalg RSA -keysize 2048 -validity 2 -dname 'CN=Space Browser CI Test Only' -storetype JKS -noprompt
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/emulator-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias emulator-test --out "$RUNNER_TEMP/android-ci-test.apk" "android/out/space-browser-v$version-android-unsigned.apk"
+          "$bt/apksigner" verify --verbose "$RUNNER_TEMP/android-ci-test.apk"
+          rm -f "$RUNNER_TEMP/emulator-test.jks"
+      - name: Install and launch exact test APK in disposable Android emulator
+        run: |
+          bash android/start-emulator.sh
+          bash android/smoke-apk.sh "$RUNNER_TEMP/android-ci-test.apk" "$RUNNER_TEMP/space-browser-android-smoke"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: android-preview-smoke-evidence
+          path: |
+            ${{ runner.temp }}/space-browser-android-smoke/
+            ${{ runner.temp }}/sb-emulator.log
+            android/out/badging.txt
+            android/out/permissions.txt
+          if-no-files-found: warn
+          retention-days: 7

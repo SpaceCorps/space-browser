@@ -1,0 +1,11 @@
+[package]
+name = "space-browser-android"
+version = "0.1.1"
+edition = "2024"
+publish = false
+[workspace]
+resolver = "3"
+[lib]
+crate-type = ["rlib", "staticlib"]
+[dependencies]
+space-browser = { path = ".." }
