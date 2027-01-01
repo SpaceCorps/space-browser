@@ -18,6 +18,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt && rustup default stable
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy && rustup default stable
+      - name: Check trusted JavaScript fixture runtime
+        run: |
+          cargo fmt --manifest-path js_runtime/Cargo.toml --check
+          cargo test --locked --manifest-path js_runtime/Cargo.toml -j 2
+          cargo clippy --locked --manifest-path js_runtime/Cargo.toml --all-targets -j 2 -- -D warnings
       - run: cargo fmt --manifest-path extension_api/Cargo.toml --check
       - run: cargo test --locked --manifest-path extension_api/Cargo.toml --features trusted-fixture -j 2

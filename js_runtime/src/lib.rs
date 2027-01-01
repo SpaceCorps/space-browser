@@ -16,7 +16,9 @@ use std::{
 };
 mod compiled;
 mod dom;
+mod interactive_dom;
 pub use compiled::{FixtureFunction, TurnSample};
+pub use interactive_dom::InteractiveFixture;
 // Trusted provider adapter can install explicitly reviewed JS bindings, not arbitrary modules.
 pub use rquickjs as engine;
 
@@ -284,6 +286,19 @@ impl Realm {
         }
         let snapshot = dom::snapshot(doc)?;
         let raw = serde_json::to_vec(&snapshot).map_err(|_| Error::DomQuota)?;
+        let mut realm = Self::empty(key.clone(), limits)?;
+        realm.run(&key, |ctx| {
+            let v = ctx.json_parse(raw)?;
+            ctx.globals().set("__spaceFixtureDocument", v)?;
+            ctx.eval::<(), _>(dom::BOOTSTRAP)?;
+            Self::check_host_api_absent(&ctx)
+        })?;
+        Ok(realm)
+    }
+    fn empty(key: DocumentKey, limits: Limits) -> Result<Self, Error> {
+        if !limits.valid() {
+            return Err(Error::InvalidLimits);
+        }
         let runtime = Runtime::new().map_err(|_| Error::Engine)?;
         runtime.set_memory_limit(limits.heap_bytes);
         runtime.set_max_stack_size(limits.stack_bytes);
@@ -316,8 +331,8 @@ impl Realm {
             next: 0,
             values: BTreeMap::new(),
         })));
-        let mut realm = Self {
-            key: key.clone(),
+        Ok(Self {
+            key,
             limits,
             callbacks,
             context,
@@ -325,9 +340,14 @@ impl Realm {
             deadline,
             cancel,
             poisoned: false,
-        };
-        realm.run(&key,|ctx|{let v=ctx.json_parse(raw)?;ctx.globals().set("__spaceFixtureDocument",v)?;ctx.eval::<(),_>(dom::BOOTSTRAP)?;let absent:bool=ctx.eval("typeof Atomics === 'undefined' && typeof SharedArrayBuffer === 'undefined' && typeof WebAssembly === 'undefined' && typeof require === 'undefined' && typeof fetch === 'undefined' && typeof std === 'undefined' && typeof os === 'undefined'")?;if !absent{return Err(Error::Engine)}Ok(())})?;
-        Ok(realm)
+        })
+    }
+    fn check_host_api_absent(ctx: &Ctx<'_>) -> Result<(), Error> {
+        let absent: bool = ctx.eval("typeof Atomics === 'undefined' && typeof SharedArrayBuffer === 'undefined' && typeof WebAssembly === 'undefined' && typeof require === 'undefined' && typeof fetch === 'undefined' && typeof std === 'undefined' && typeof os === 'undefined'")?;
+        if !absent {
+            return Err(Error::Engine);
+        }
+        Ok(())
     }
     pub fn key(&self) -> &DocumentKey {
         &self.key
