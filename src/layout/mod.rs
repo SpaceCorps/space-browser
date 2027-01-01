@@ -1255,17 +1255,60 @@ impl Engine<'_> {
                 .find(|a| a.name == name)
                 .map(|a| a.value.as_str())
         };
-        let dimension = |p: &'static str, default: u32| {
-            self.len(id, p, f.width, s.font)
-                .or_else(|| {
-                    attr(p)
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .filter(|n| *n <= self.limits.max_extent)
-                })
-                .unwrap_or(default)
+        let authored = |p: &'static str| {
+            attr(p)
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|&n| n <= self.limits.max_extent)
         };
-        let w = dimension("width", 96);
-        let h = dimension("height", 64);
+        let (aw, ah) = (authored("width"), authored("height"));
+        let (cw, ch) = (
+            self.len(id, "width", f.width, s.font),
+            self.len(id, "height", f.width, s.font),
+        );
+        let authored_ratio = aw
+            .zip(ah)
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| f64::from(w) / f64::from(h));
+        let preferred_ratio = self
+            .get(id, "aspect-ratio")
+            .and_then(crate::css::aspect::parse)
+            .or(authored_ratio);
+        let derive = |n: f64| -> Result<u32, Error> {
+            if !n.is_finite() || n < 0.0 || n > f64::from(self.limits.max_extent) {
+                return Err(Error::Limit("image aspect extent"));
+            }
+            Ok(if n == 0.0 {
+                0
+            } else {
+                n.round().max(1.0) as u32
+            })
+        };
+        let mut w = cw.or(aw).unwrap_or(96);
+        let mut h = ch.or(ah).unwrap_or(64);
+        // A single definite height derives an auto width from the known
+        // authored/preferred ratio. Width constraints still apply afterward.
+        if cw.is_none()
+            && ch.is_some()
+            && let Some(ratio) = preferred_ratio
+        {
+            w = derive(f64::from(h) * ratio)?;
+        }
+        let unconstrained_width = w;
+        if let Some(max) = self.len(id, "max-width", f.width, s.font) {
+            w = w.min(max);
+        }
+        if let Some(min) = self.len(id, "min-width", f.width, s.font) {
+            w = w.max(min);
+        }
+        // A definite CSS width or a width clamped by min/max-width derives its
+        // auto height from the preferred ratio. If neither dimension changes,
+        // retain both authored dimensions. An explicitly sized height wins.
+        if ch.is_none()
+            && (cw.is_some() || w != unconstrained_width || ah.is_none())
+            && let Some(ratio) = preferred_ratio
+        {
+            h = derive(f64::from(w) / ratio)?;
+        }
         if f.pending_space && f.used > 0 {
             let a = if self.measure.is_some() {
                 self.measured_width(" ", s.font)?

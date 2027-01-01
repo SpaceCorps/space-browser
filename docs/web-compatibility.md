@@ -104,3 +104,18 @@ Invalid axis combinations and unsupported mixed/image/multilayer syntax
 retain the prior valid color rather than inventing a background. This restores
 actual transparent secondary inline-button paint and foreground contrast;
 it does not implement background positioning, images, or gradients.
+
+### Authored static image geometry (no resource fetching)
+
+Rendered image placeholders use bounded authored width/height ratios and a
+small positive numeric CSS `aspect-ratio` subset (literal one number or
+`number / number`, finite and bounded). A definite CSS width and a clamped
+width via supported min/max-width derive auto height from the preferred
+ratio, while a definite height can derive auto width. Two explicit dimensions
+remain explicit. This corrects tall/stretched placeholder geometry before
+any image bytes are fetched. Zero or hidden geometry produces no placeholder;
+derived extents outside the existing layout bound fail closed. Complete CSS
+replaced-element sizing (including auto+ratio, containing-block percentage
+height, height constraints, object-fit/crop, padding/borders and actual
+decoded intrinsic sizing) is not implied. No URL fetch, SVG rendering or
+decoded raster pixels are enabled by this increment.
