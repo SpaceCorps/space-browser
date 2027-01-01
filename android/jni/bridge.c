@@ -7,6 +7,10 @@ typedef int32_t (*measure_fn)(void *, const uint8_t *, size_t, uint32_t);
 extern size_t sb_android_render(uint32_t, uint32_t, uint32_t, measure_fn, void *, uint8_t *, size_t);
 #define MAX_PACKET (1024u * 1024u)
 #define MAX_DOCUMENT (512u * 1024u)
+#define MAX_CSS_PACKET (4u + 2u * (8u + 32u * 1024u))
+#define MAX_PLAN (4u + 2u * (8u + 2048u))
+extern size_t sb_android_stylesheet_plan(const uint8_t *, size_t, uint8_t *, size_t);
+extern size_t sb_android_render_remote_css(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, const uint8_t *, size_t, measure_fn, void *, uint8_t *, size_t);
 extern size_t sb_android_render_remote(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, measure_fn, void *, uint8_t *, size_t);
 struct measure_context { JNIEnv *env; jclass owner; jmethodID method; };
 static int32_t measure(void *opaque, const uint8_t *text, size_t length, uint32_t size) {
@@ -38,26 +42,45 @@ JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_NativePage_render(JNIE
     return result;
 }
 
-JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_NativePage_renderRemote(JNIEnv *env, jclass owner, jbyteArray source, jboolean plain, jint width, jint height) {
-    if (source == NULL || width < 160 || width > 1600 || height < 64 || height > 1600) return NULL;
+JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_NativePage_renderRemote(JNIEnv *env, jclass owner, jbyteArray source, jboolean plain, jbyteArray sheets, jint width, jint height) {
+    if (source == NULL || sheets == NULL || width < 160 || width > 1600 || height < 64 || height > 1600) return NULL;
     jsize length = (*env)->GetArrayLength(env, source);
-    if (length <= 0 || (size_t)length > MAX_DOCUMENT || (*env)->ExceptionCheck(env)) return NULL;
+    jsize sheet_length = (*env)->GetArrayLength(env, sheets);
+    if (sheet_length < 0 || (size_t)sheet_length > MAX_CSS_PACKET || length <= 0 || (size_t)length > MAX_DOCUMENT || (*env)->ExceptionCheck(env)) return NULL;
     jmethodID method = (*env)->GetStaticMethodID(env, owner, "measure", "([BI)I");
     if (method == NULL || (*env)->ExceptionCheck(env)) return NULL;
     uint8_t *input = malloc((size_t)length);
+    uint8_t *style = sheet_length > 0 ? malloc((size_t)sheet_length) : NULL;
     uint8_t *buffer = malloc(MAX_PACKET);
-    if (input == NULL || buffer == NULL) { free(input); free(buffer); return NULL; }
+    if (input == NULL || buffer == NULL || (sheet_length > 0 && style == NULL)) { free(input); free(style); free(buffer); return NULL; }
     (*env)->GetByteArrayRegion(env, source, 0, length, (jbyte *)input);
-    if ((*env)->ExceptionCheck(env)) { free(input); free(buffer); return NULL; }
+    if (sheet_length > 0 && !(*env)->ExceptionCheck(env)) (*env)->GetByteArrayRegion(env, sheets, 0, sheet_length, (jbyte *)style);
+    if ((*env)->ExceptionCheck(env)) { free(input); free(style); free(buffer); return NULL; }
     struct measure_context context = { env, owner, method };
-    size_t written = sb_android_render_remote(input, (size_t)length, plain == JNI_TRUE ? 1u : 0u,
-        (uint32_t)width, (uint32_t)height, measure, &context, buffer, MAX_PACKET);
-    free(input);
+    size_t written = sb_android_render_remote_css(input, (size_t)length, plain == JNI_TRUE ? 1u : 0u,
+        (uint32_t)width, (uint32_t)height, style, (size_t)sheet_length, measure, &context, buffer, MAX_PACKET);
+    free(input); free(style);
     jbyteArray result = NULL;
     if (written > 0 && written <= MAX_PACKET && !(*env)->ExceptionCheck(env)) {
         result = (*env)->NewByteArray(env, (jsize)written);
         if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)written, (const jbyte *)buffer);
     }
     free(buffer);
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_NativePage_stylesheetPlan(JNIEnv *env, jclass owner, jbyteArray source) {
+    (void)owner;
+    if (source == NULL) return NULL;
+    jsize length = (*env)->GetArrayLength(env, source);
+    if (length <= 0 || (size_t)length > MAX_DOCUMENT || (*env)->ExceptionCheck(env)) return NULL;
+    uint8_t *input = malloc((size_t)length); uint8_t buffer[MAX_PLAN];
+    if (input == NULL) return NULL;
+    (*env)->GetByteArrayRegion(env, source, 0, length, (jbyte *)input);
+    if ((*env)->ExceptionCheck(env)) { free(input); return NULL; }
+    size_t written = sb_android_stylesheet_plan(input, (size_t)length, buffer, MAX_PLAN); free(input);
+    if (!written || written > MAX_PLAN || (*env)->ExceptionCheck(env)) return NULL;
+    jbyteArray result = (*env)->NewByteArray(env, (jsize)written);
+    if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)written, (const jbyte *)buffer);
     return result;
 }

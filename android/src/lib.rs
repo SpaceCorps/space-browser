@@ -4,6 +4,10 @@ use std::{cell::Cell, ffi::c_void};
 
 pub const MAX_PACKET: usize = 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 512 * 1024;
+const MAX_CSS_SHEETS: usize = 2;
+const MAX_CSS_BYTES: usize = 32 * 1024;
+const MAX_CSS_PACKET: usize = 4 + MAX_CSS_SHEETS * (8 + MAX_CSS_BYTES);
+const MAX_PLAN: usize = 4 + MAX_CSS_SHEETS * (8 + MAX_HREF);
 const MAX_COMMANDS: usize = 4096;
 const MAX_LINKS: usize = 256;
 const MAX_HREF: usize = 2048;
@@ -156,7 +160,7 @@ pub fn render(
     height: u32,
     measure: &dyn layout::TextMeasure,
 ) -> Result<Vec<u8>, &'static str> {
-    render_document(page as u32, page.html(), width, height, measure)
+    render_document(page as u32, page.html(), width, height, measure, &[])
 }
 /// Bytes are fetched/verified by the platform host; Rust never initiates I/O or executes scripts.
 pub fn render_remote(
@@ -166,31 +170,32 @@ pub fn render_remote(
     height: u32,
     measure: &dyn layout::TextMeasure,
 ) -> Result<Vec<u8>, &'static str> {
+    render_remote_with_css(input, plain, width, height, measure, &[])
+}
+pub fn render_remote_with_css(
+    input: &[u8],
+    plain: bool,
+    width: u32,
+    height: u32,
+    measure: &dyn layout::TextMeasure,
+    sheets: &[u8],
+) -> Result<Vec<u8>, &'static str> {
     if input.is_empty() || input.len() > MAX_DOCUMENT {
         return Err("document size limit");
     }
     let text = std::str::from_utf8(input).map_err(|_| "document encoding")?;
     if plain {
         let escaped = plain_document(text)?;
-        render_document(REMOTE, escaped.as_bytes(), width, height, measure)
+        if !sheets.is_empty() {
+            return Err("plain stylesheet");
+        }
+        render_document(REMOTE, escaped.as_bytes(), width, height, measure, &[])
     } else {
-        render_document(REMOTE, input, width, height, measure)
+        render_document(REMOTE, input, width, height, measure, sheets)
     }
 }
-/// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
-fn render_document(
-    page: u32,
-    input: &[u8],
-    width: u32,
-    height: u32,
-    measure: &dyn layout::TextMeasure,
-) -> Result<Vec<u8>, &'static str> {
-    if !(160..=1600).contains(&width) || !(64..=1600).contains(&height) {
-        return Err("viewport limit");
-    }
-    let remote = page == REMOTE;
-    let doc = html::parse(
+fn parse_document(input: &[u8]) -> Result<html::Document, &'static str> {
+    html::parse(
         input,
         html::Limits {
             max_input_bytes: 2 * 1024 * 1024,
@@ -203,7 +208,128 @@ fn render_document(
         },
         html::ScanMode::Auto,
     )
-    .map_err(|_| "parse limit")?;
+    .map_err(|_| "parse limit")
+}
+fn attribute<'a>(attributes: &'a [html::Attribute], key: &str) -> Option<&'a str> {
+    attributes
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(key))
+        .map(|a| a.value.as_str())
+}
+/// Exact parsed head link nodes only; no regex/second parser and no requests from Rust.
+/// Any base or CSP meta disables automatic CSS until full policy interpretation is supported.
+fn candidates(doc: &html::Document) -> Vec<(html::NodeId, &str)> {
+    if doc.nodes().iter().any(|node| matches!(&node.kind, html::NodeKind::Element {name,attributes} if (name=="base" && attribute(attributes,"href").is_some()) || (name=="meta" && attribute(attributes,"http-equiv").is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")||v.trim().eq_ignore_ascii_case("content-security-policy-report-only"))))) { return Vec::new(); }
+    doc.nodes()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            let html::NodeKind::Element { name, attributes } = &n.kind else {
+                return None;
+            };
+            let attr = |k| attribute(attributes, k);
+            if name != "link"
+                || n.parent != Some(doc.head())
+                || !attr("rel").is_some_and(|r| r.trim().eq_ignore_ascii_case("stylesheet"))
+                || ["disabled", "integrity", "crossorigin", "title"]
+                    .iter()
+                    .any(|k| attr(k).is_some())
+                || attr("media").is_some_and(|m| {
+                    !m.is_empty()
+                        && !m.eq_ignore_ascii_case("all")
+                        && !m.eq_ignore_ascii_case("screen")
+                })
+                || attr("type")
+                    .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css"))
+            {
+                return None;
+            }
+            let href = attr("href")?.trim();
+            if href.is_empty() || href.len() > MAX_HREF || href.chars().any(|c| c.is_control()) {
+                return None;
+            }
+            Some((html::NodeId::from_index(i as u32)?, href))
+        })
+        .take(MAX_CSS_SHEETS)
+        .collect()
+}
+pub fn stylesheet_plan(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if input.is_empty() || input.len() > MAX_DOCUMENT {
+        return Err("document size limit");
+    }
+    let doc = parse_document(input)?;
+    let links = candidates(&doc);
+    let mut result = Vec::new();
+    word(&mut result, links.len() as u32);
+    for (node, href) in links {
+        word(&mut result, node.index());
+        word(&mut result, href.len() as u32);
+        result.extend(href.as_bytes());
+    }
+    Ok(result)
+}
+fn read_word(bytes: &mut &[u8]) -> Result<u32, &'static str> {
+    let (a, b) = bytes.split_at_checked(4).ok_or("stylesheet framing")?;
+    *bytes = b;
+    Ok(u32::from_le_bytes(
+        a.try_into().map_err(|_| "stylesheet framing")?,
+    ))
+}
+fn decode_sheets<'a>(
+    doc: &html::Document,
+    mut bytes: &'a [u8],
+) -> Result<Vec<css::LinkedStylesheet<'a>>, &'static str> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() > MAX_CSS_PACKET {
+        return Err("stylesheet packet limit");
+    }
+    let count = read_word(&mut bytes)? as usize;
+    if count > MAX_CSS_SHEETS {
+        return Err("stylesheet count");
+    }
+    let links = candidates(doc);
+    let mut result = Vec::new();
+    let mut last = None;
+    for _ in 0..count {
+        let node = html::NodeId::from_index(read_word(&mut bytes)?).ok_or("stylesheet id")?;
+        let len = read_word(&mut bytes)? as usize;
+        if len == 0
+            || len > MAX_CSS_BYTES
+            || last.is_some_and(|p| p >= node)
+            || !links.iter().any(|(id, _)| *id == node)
+        {
+            return Err("stylesheet identity");
+        }
+        let (text, rest) = bytes.split_at_checked(len).ok_or("stylesheet framing")?;
+        bytes = rest;
+        last = Some(node);
+        result.push(css::LinkedStylesheet {
+            node,
+            text: std::str::from_utf8(text).map_err(|_| "stylesheet utf8")?,
+        });
+    }
+    if !bytes.is_empty() {
+        return Err("stylesheet trailing bytes");
+    }
+    Ok(result)
+}
+/// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
+fn render_document(
+    page: u32,
+    input: &[u8],
+    width: u32,
+    height: u32,
+    measure: &dyn layout::TextMeasure,
+    sheets: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    if !(160..=1600).contains(&width) || !(64..=1600).contains(&height) {
+        return Err("viewport limit");
+    }
+    let remote = page == REMOTE;
+    let doc = parse_document(input)?;
     // Until validated base-URL resolution is implemented, never reinterpret a relative link from a page that declares a base.
     let base_restricted = remote && doc.nodes().iter().any(|node| matches!(&node.kind, html::NodeKind::Element { name, attributes } if name == "base" && attributes.iter().any(|a| a.name == "href")));
     let limits = css::Limits {
@@ -216,7 +342,8 @@ fn render_document(
         max_value_bytes: 512 * 1024,
         ..Default::default()
     };
-    let style = css::compute(&doc, &[], limits);
+    let linked = decode_sheets(&doc, sheets)?;
+    let style = css::compute_linked(&doc, &linked, limits);
     // Large or unsupported author sheets must not turn a readable static document into a blank page.
     // The host indicates fallback explicitly; local fixtures retain strict CSS correctness.
     let (source, fallback): (&dyn layout::StyleSource, bool) = match &style {
@@ -453,6 +580,88 @@ pub unsafe extern "C" fn sb_android_render_remote(
     )
 }
 
+/// # Safety
+/// Input and output valid, nonoverlapping for supplied bounded lengths; no pointer retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_android_stylesheet_plan(
+    input: *const u8,
+    length: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if input.is_null()
+        || length == 0
+        || length > MAX_DOCUMENT
+        || out.is_null()
+        || capacity == 0
+        || capacity > MAX_PLAN
+    {
+        return 0;
+    }
+    // SAFETY: checked lengths and caller contract.
+    let input = unsafe { std::slice::from_raw_parts(input, length) };
+    write_result(
+        std::panic::catch_unwind(|| stylesheet_plan(input)),
+        out,
+        capacity,
+    )
+}
+/// # Safety
+/// Input/sheets/out valid and nonoverlapping; callback/context synchronous and cannot unwind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_android_render_remote_css(
+    input: *const u8,
+    length: usize,
+    plain: u32,
+    width: u32,
+    height: u32,
+    sheets: *const u8,
+    sheet_length: usize,
+    callback: Option<Measure>,
+    context: *mut c_void,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    let Some(callback) = callback else { return 0 };
+    if input.is_null()
+        || length == 0
+        || length > MAX_DOCUMENT
+        || plain > 1
+        || out.is_null()
+        || capacity == 0
+        || capacity > MAX_PACKET
+        || sheet_length > MAX_CSS_PACKET
+        || (sheet_length > 0 && sheets.is_null())
+    {
+        return 0;
+    }
+    // SAFETY: checked lengths + caller contract. Empty slices do not borrow null.
+    let input = unsafe { std::slice::from_raw_parts(input, length) };
+    let sheets = if sheet_length == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(sheets, sheet_length) }
+    };
+    write_result(
+        std::panic::catch_unwind(|| {
+            render_remote_with_css(
+                input,
+                plain == 1,
+                width,
+                height,
+                &HostMeasure {
+                    callback,
+                    context,
+                    calls: Cell::new(0),
+                },
+                sheets,
+            )
+        }),
+        out,
+        capacity,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +694,42 @@ mod tests {
         }
         assert_eq!(at, packet.len());
         commands
+    }
+    #[test]
+    fn linked_stylesheet_plan_identity_and_actual_native_paint() {
+        let html=br#"<html><head><style>p{color:#111111}</style><link rel='stylesheet' href='site.css'><link rel='stylesheet' href='skip.css' integrity='sha256-x'><link rel='stylesheet' href='print.css' media='print'></head><body><p>Styled body</p></body></html>"#;
+        let plan = stylesheet_plan(html).unwrap();
+        assert_eq!(read(&plan, 0), 1);
+        let id = read(&plan, 4);
+        assert_eq!(&plan[12..], b"site.css");
+        let mut sheets = Vec::new();
+        word(&mut sheets, 1);
+        word(&mut sheets, id);
+        let text = b"p{color:#123456}";
+        word(&mut sheets, text.len() as u32);
+        sheets.extend(text);
+        let packet = render_remote_with_css(html, false, 360, 600, &Measure, &sheets).unwrap();
+        assert_ne!(
+            packet,
+            render_remote(html, false, 360, 600, &Measure).unwrap()
+        );
+        let mut at = 36;
+        let mut colored = false;
+        for _ in 0..read(&packet, 24) {
+            let len = read(&packet, at + 32) as usize;
+            if read(&packet, at) == 2 && read(&packet, at + 20) == 0xff123456 {
+                colored = true;
+            }
+            at += 36 + len;
+        }
+        assert!(
+            colored,
+            "linked CSS must affect actual native display color"
+        );
+        let mut bad = sheets.clone();
+        bad[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(render_remote_with_css(html, false, 360, 600, &Measure, &bad).is_err());
+        for blocked in [b"<head><base href='https://other.invalid/'><link rel='stylesheet' href='ok.css'></head>".as_slice(),br#"<head><meta http-equiv='Content-Security-Policy' content="style-src 'none'"><link rel='stylesheet' href='ok.css'></head>"#]{assert_eq!(stylesheet_plan(blocked).unwrap(),[0,0,0,0]);}
     }
     #[test]
     fn actual_engine_emits_text_and_local_links_for_three_pages() {

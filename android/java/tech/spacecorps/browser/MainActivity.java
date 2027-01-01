@@ -31,7 +31,7 @@ public final class MainActivity extends Activity {
         State(int local){this.local=local;this.remote=null;}
         State(SafeHttps.Document remote){this.local=0;this.remote=remote;}
         String address(){return remote==null?ADDRESSES[local]:remote.uri.toString();}
-        int bytes(){return remote==null?0:remote.utf8.length;}
+        int bytes(){return remote==null?0:remote.utf8.length+remote.sheets.length;}
         NativePage.Frame layout(int w,int h){return remote==null?NativePage.layout(local,w,h):NativePage.layout(remote,w,h);}
     }
     private static final class History { final State state;final int scroll;History(State s,int y){state=s;scroll=y;} }
@@ -79,10 +79,10 @@ public final class MainActivity extends Activity {
         try{URI base=current.remote==null?null:current.remote.uri;URI next=SafeHttps.link(base,href);if(base!=null&&base.equals(next)){receipt.setText("Same-document fragment links are not supported in this preview.");return;}start(null,next,Action.NORMAL,0);}catch(SafeHttps.Refused rejected){refuse(rejected.getMessage());}}
     private void start(State target,URI uri,Action action,int restore){if(renderedWidth<160||renderedHeight<64||destroyed)return;stopWork();int token=++generation;loading=true;ready=false;cancel=new SafeHttps.Cancel();if(uri!=null){address.setText(uri.toString());receipt.setText("Loading "+uri.getHost()+" (HTTPS)...");}else receipt.setText("Preparing Rust page...");updateButtons();submit(token,target,uri,action,restore,renderedWidth,renderedHeight,cancel);}
     private void submit(int token,State target,URI uri,Action action,int restore,int width,int height,SafeHttps.Cancel cancellation){
-        try{active=worker.submit(()->{try{State chosen=uri==null?target:new State(SafeHttps.fetch(uri,cancellation));cancellation.check();NativePage.Frame frame=chosen.layout(width,height);cancellation.check();runOnUiThread(()->complete(token,chosen,frame,action,restore,width,height,cancellation));}
+        try{active=worker.submit(()->{try{State chosen=uri==null?target:new State(NativePage.loadStyles(SafeHttps.fetch(uri,cancellation),cancellation));cancellation.check();NativePage.Frame frame=chosen.layout(width,height);cancellation.check();runOnUiThread(()->complete(token,chosen,frame,action,restore,width,height,cancellation));}
             catch(SafeHttps.Refused error){runOnUiThread(()->failed(token,"Navigation refused: "+error.getMessage()));}
             catch(java.io.IOException error){runOnUiThread(()->failed(token,"Load failed: "+(error.getMessage()==null?"Network error.":error.getMessage())));}
-            catch(RuntimeException|LinkageError failure){runOnUiThread(()->failed(token,"Load failed: This static page has no supported content or exceeds preview limits. JavaScript and external resources are not supported."));}});
+            catch(RuntimeException|LinkageError failure){runOnUiThread(()->failed(token,"Load failed: This static page has no supported content or exceeds preview limits. JavaScript and most external resources are not supported."));}});
         }catch(RejectedExecutionException error){failed(token,"Load failed: Page worker busy; try again.");}}
     private void complete(int token,State chosen,NativePage.Frame frame,Action action,int restore,int width,int height,SafeHttps.Cancel cancellation){
         if(destroyed||token!=generation)return;

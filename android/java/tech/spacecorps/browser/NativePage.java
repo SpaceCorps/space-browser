@@ -8,6 +8,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 
 final class NativePage {
     static final int MAX_PACKET = 1024 * 1024;
@@ -28,7 +30,20 @@ final class NativePage {
         return Float.isFinite(width) && width >= 0 && width <= 12000 ? (int)Math.ceil(width) : -1;
     }
     private static native byte[] render(int page, int width, int height);
-    private static native byte[] renderRemote(byte[] source, boolean plain, int width, int height);
+    private static native byte[] renderRemote(byte[] source, boolean plain, byte[] sheets, int width, int height);
+    private static native byte[] stylesheetPlan(byte[] source);
+    private static void word(ByteArrayOutputStream out,int v){for(int i=0;i<4;i++)out.write(v>>>(i*8));}
+    static SafeHttps.Document loadStyles(SafeHttps.Document document,SafeHttps.Cancel cancel) throws IOException {
+        if(document.plain||document.csp)return document;
+        byte[] raw=stylesheetPlan(document.utf8);if(raw==null||raw.length<4||raw.length>4+SafeHttps.MAX_CSS_REQUESTS*(8+SafeHttps.MAX_URL))return document;
+        ByteBuffer plan=ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);int count=plan.getInt();if(count<0||count>SafeHttps.MAX_CSS_REQUESTS)return document;
+        ArrayList<Integer> ids=new ArrayList<>(count);ArrayList<String> hrefs=new ArrayList<>(count);int last=-1;
+        for(int i=0;i<count;i++){if(plan.remaining()<8)return document;int id=plan.getInt(),n=plan.getInt();if(id<=last||n<=0||n>SafeHttps.MAX_URL||n>plan.remaining())return document;last=id;byte[] b=new byte[n];plan.get(b);ids.add(id);hrefs.add(new String(b,StandardCharsets.UTF_8));}
+        if(plan.hasRemaining())return document;
+        long deadline=SafeHttps.cssDeadline();ByteArrayOutputStream out=new ByteArrayOutputStream();word(out,0);int loaded=0;
+        for(int i=0;i<count;i++){cancel.check();if(System.nanoTime()>=deadline)break;try{byte[] css=SafeHttps.fetchCss(document.uri,hrefs.get(i),deadline,cancel);if(css.length==0||css.length>SafeHttps.MAX_CSS)continue;word(out,ids.get(i));word(out,css.length);out.write(css,0,css.length);loaded++;}catch(IOException skipped){cancel.check();}}
+        if(loaded==0)return document;byte[] packet=out.toByteArray();packet[0]=(byte)loaded;return document.withSheets(packet);
+    }
     static final class Command {
         final int kind, x, y, width, height, color, size, destination;
         final String text;
@@ -62,5 +77,5 @@ final class NativePage {
         String destination(int id){return id>=1&&id<=destinations.size()?destinations.get(id-1):null;}
     }
     static Frame layout(int page, int width, int height) { return new Frame(render(page,width,height),page,width,height); }
-    static Frame layout(SafeHttps.Document document,int width,int height){return new Frame(renderRemote(document.utf8,document.plain,width,height),REMOTE,width,height);}
+    static Frame layout(SafeHttps.Document document,int width,int height){return new Frame(renderRemote(document.utf8,document.plain,document.sheets,width,height),REMOTE,width,height);}
 }

@@ -36,6 +36,12 @@ click_desc Forward
 await_receipt 'https://example.com/' public-https-forward
 click_desc Back
 await_receipt local:home home-after-forward
+address 'https://play.spacecorps.tech/mods/'
+await_receipt 'https://play.spacecorps.tech/mods/' public-css
+# Confirm actual bounded stylesheet loading in the native page receipt rather than a guessed style.
+grep -Eq '[12] CSS fetched' "$EVIDENCE/public-css.xml" || { diagnostic public-css; exit 1; }
+click_desc Back
+await_receipt local:home home-after-css
 address 'http://example.com/'
 await_refusal http-refused
 address 'file:///space-browser-denied-fixture.html'
@@ -52,4 +58,4 @@ adb shell dumpsys package "$PACKAGE" > "$EVIDENCE/package.txt"
 grep -Fq 'android.permission.INTERNET' "$EVIDENCE/package.txt"
 adb shell am force-stop "$PACKAGE"
 adb uninstall "$PACKAGE"
-printf 'PASS: actual APK install, native launch, Rust paint, real touch link and public HTTPS page, back/forward history, blocked non-HTTPS/file/loopback, network failure, uninstall\n' | tee "$EVIDENCE/result.txt"
+printf 'PASS: actual APK install, native launch, Rust paint, real touch link, public HTTPS page and same-origin linked CSS, back/forward history, blocked non-HTTPS/file/loopback, network failure, uninstall\n' | tee "$EVIDENCE/result.txt"
