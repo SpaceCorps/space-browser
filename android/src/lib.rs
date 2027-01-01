@@ -5,7 +5,7 @@ use std::{cell::Cell, ffi::c_void};
 pub const MAX_PACKET: usize = 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 512 * 1024;
 const MAX_CSS_SHEETS: usize = 2;
-const MAX_CSS_BYTES: usize = 32 * 1024;
+const MAX_CSS_BYTES: usize = 64 * 1024;
 const MAX_CSS_PACKET: usize = 4 + MAX_CSS_SHEETS * (8 + MAX_CSS_BYTES);
 const MAX_PLAN: usize = 4 + MAX_CSS_SHEETS * (8 + MAX_HREF);
 const MAX_COMMANDS: usize = 4096;
@@ -784,6 +784,46 @@ mod tests {
                 format!("<head>{policy}<link rel=stylesheet href=style.css crossorigin></head>");
             assert_eq!(stylesheet_plan(html.as_bytes()).unwrap(), [0, 0, 0, 0]);
         }
+    }
+    #[test]
+    fn linked_css_exact_64_kib_boundary() {
+        let html = b"<head><link rel=stylesheet href=style.css></head><p>Text</p>";
+        let id = read(&stylesheet_plan(html).unwrap(), 4);
+        let mut text = b"p{color:#123456}/*".to_vec();
+        text.resize(MAX_CSS_BYTES - 2, b' ');
+        text.extend(b"*/");
+        let mut packet = Vec::new();
+        word(&mut packet, 1);
+        word(&mut packet, id);
+        word(&mut packet, text.len() as u32);
+        packet.extend(&text);
+        let rendered = render_remote_with_css(html, false, 360, 600, &Measure, &packet).unwrap();
+        assert_eq!((read(&rendered, 32) >> 2) & 3, 1);
+        packet[8..12].copy_from_slice(&((MAX_CSS_BYTES + 1) as u32).to_le_bytes());
+        packet.push(b' ');
+        assert_eq!(
+            render_remote_with_css(html, false, 360, 600, &Measure, &packet).unwrap_err(),
+            "stylesheet identity"
+        );
+        let two = b"<head><link rel=stylesheet href=a.css><link rel=stylesheet href=b.css></head><p>Text</p>";
+        let plan = stylesheet_plan(two).unwrap();
+        let next = 12 + read(&plan, 8) as usize;
+        assert_eq!(read(&plan, 0), 2);
+        let mut both = Vec::new();
+        word(&mut both, 2);
+        for id in [read(&plan, 4), read(&plan, next)] {
+            word(&mut both, id);
+            word(&mut both, text.len() as u32);
+            both.extend(&text);
+        }
+        assert_eq!(both.len(), MAX_CSS_PACKET);
+        let rendered = render_remote_with_css(two, false, 360, 600, &Measure, &both).unwrap();
+        assert_eq!((read(&rendered, 32) >> 2) & 3, 2);
+        both.push(b' ');
+        assert_eq!(
+            render_remote_with_css(two, false, 360, 600, &Measure, &both).unwrap_err(),
+            "stylesheet packet limit"
+        );
     }
     #[test]
     fn actual_engine_emits_text_and_local_links_for_three_pages() {

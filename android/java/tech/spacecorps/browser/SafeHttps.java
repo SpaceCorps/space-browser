@@ -11,7 +11,7 @@ import javax.net.ssl.*;
 /** A bounded, explicit top-level HTTPS transport. No WebView, cookies, proxy, auth or local access. */
 final class SafeHttps {
     static final int MAX_BODY = 512 * 1024, MAX_URL = 2048;
-    static final int MAX_CSS = 32 * 1024, MAX_CSS_REQUESTS=2;
+    static final int MAX_CSS = 64 * 1024, MAX_CSS_REQUESTS=2;
     static final long CSS_PHASE_MS=6000;
     private static final int MAX_HEADERS = 32 * 1024, MAX_LINE = 8192, MAX_REDIRECTS = 4;
     private static final long TOTAL_MS = 25000;

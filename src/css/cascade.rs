@@ -561,7 +561,8 @@ fn add_decl(
 // may be a literal or one complete var() with recursively nested fallbacks;
 // arbitrary token concatenation and shorthand substitution are not implemented.
 const MAX_CUSTOM_VALUE: usize = 4096;
-const MAX_CUSTOM_NAMES: usize = 128;
+const MAX_CUSTOM_NAMES: usize = 160;
+const MAX_CUSTOM_REFS: usize = 128;
 const MAX_CUSTOM_ENTRIES: usize = 65_536;
 const MAX_VAR_DEPTH: u8 = 16;
 fn custom_name(s: &str) -> bool {
@@ -677,7 +678,7 @@ fn parsed_var(raw: &str, b: &mut Budget) -> Result<ParsedVar, Error> {
                 .and_then(syntax::ident)
                 .filter(|s| custom_name(s))
         {
-            if refs.len() >= MAX_CUSTOM_NAMES {
+            if refs.len() >= MAX_CUSTOM_REFS {
                 return Err(Error::Limit("custom property references"));
             }
             refs.push(n.to_owned());

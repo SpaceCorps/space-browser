@@ -496,10 +496,16 @@ impl Compound {
                     let Some(a) = attribute(attributes, "class", b)? else {
                         return Ok(false);
                     };
+                    // Class splitting scans the attribute once. String equality rejects
+                    // unequal lengths without comparing bytes; equal-length comparisons
+                    // consume at most the disjoint token lengths in this same attribute.
+                    // Include a per-token bound as well, rather than charging a quadratic
+                    // substring search which this exact-token algorithm does not perform.
                     b.work(
                         a.len()
-                            .checked_mul(value.len().max(1))
-                            .ok_or(Error::Limit("selector/cascade work"))?,
+                            .saturating_mul(3)
+                            .saturating_add(value.len())
+                            .saturating_add(1),
                     )?;
                     if !classes(a).any(|c| c == value) {
                         return Ok(false);

@@ -306,3 +306,26 @@ fn unsupported_media_non_css_and_disabled_embedded_sheets_are_not_applied() {
     assert_eq!(value(&s, &d, "x", Property::Color), "red");
     assert_eq!(s.stats().skipped_style_elements, 4);
 }
+#[test]
+fn long_exact_class_tokens_use_linear_budget_and_still_fail_closed() {
+    let target = "a".repeat(128);
+    let unmatched = "b".repeat(128);
+    let classes = format!("{}\n{}\t{}", unmatched, "other ".repeat(90), target);
+    let rule = format!(
+        ".{target}{{color:red}} .{unmatched}.{target}{{padding:7px}} .{target}x{{color:blue}}"
+    );
+    let d = doc(&format!("<p id=x class='{classes}'>Text</p>"));
+    let limits = css::Limits {
+        max_match_work: 20_000,
+        ..Default::default()
+    };
+    let s = css::compute(&d, &[&rule], limits).unwrap();
+    assert_eq!(value(&s, &d, "x", Property::Color), "red");
+    assert_eq!(value(&s, &d, "x", Property::PaddingTop), "7px");
+    assert!(s.stats().match_work < 20_000);
+    let too_many = doc(&format!("<p class='{classes}'>Text</p>").repeat(50));
+    assert_eq!(
+        css::compute(&too_many, &[&rule], limits).unwrap_err(),
+        css::Error::Limit("selector/cascade work")
+    );
+}
