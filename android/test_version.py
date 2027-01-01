@@ -3,6 +3,7 @@ from version import version_code, current_version
 class VersionTests(unittest.TestCase):
     def test_numeric_and_monotonic(self):
         self.assertEqual(version_code("0.1.1"), 1001)
+        self.assertEqual(version_code("0.1.2"), 1002)
         self.assertLess(version_code("0.1.9"), version_code("0.2.0"))
         self.assertLess(version_code("0.999.999"), version_code("1.0.0"))
         self.assertGreater(version_code(current_version()), 0)

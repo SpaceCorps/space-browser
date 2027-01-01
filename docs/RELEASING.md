@@ -114,3 +114,14 @@ provenance records and attests the independently verified final files.
 The installer was built and signed externally; this is a verification
 attestation, not a claim that the hosted runner compiled the installer.
 Publication still requires an independent final sealed-draft review.
+
+For every subsequent signed Setup release, the hosted seal must install the exact
+prior official signed Setup on its disposable Windows runner before attempting
+an in-place upgrade. The reviewed `Get-PreviousSetupFixture` pins the prior tag,
+source commit, Setup checksum and installed executable checksum. A new release
+without an explicitly reviewed prior fixture fails before candidate execution.
+The v0.1.2 readiness gate uses the official v0.1.1 predecessor, including the
+prior updater-enabled preview identity and existing empty running-lock file;
+unknown-file and held-lock refusal, profile preservation, successful normal
+upgrade, registration, native launch and exact uninstall remain mandatory.
+No installer is run on the signing workstation or a personal device.

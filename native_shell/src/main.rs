@@ -762,11 +762,11 @@ mod version_tests {
     use super::*;
     #[test]
     fn exact_source_version_contract() {
-        assert_eq!(version_for(None), "space-browser 0.1.1 (local)");
+        assert_eq!(version_for(None), "space-browser 0.1.2 (local)");
         assert_eq!(
             version_for(Some("0123456789abcdef0123456789abcdef01234567")),
-            "space-browser 0.1.1 (0123456789ab)"
+            "space-browser 0.1.2 (0123456789ab)"
         );
-        assert_eq!(version_for(Some("bad")), "space-browser 0.1.1 (local)");
+        assert_eq!(version_for(Some("bad")), "space-browser 0.1.2 (local)");
     }
 }

@@ -160,11 +160,11 @@ dependencies = [
 
 [[package]]
 name = "space-browser"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "space-browser-android"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "space-browser",
  "space-browser-raster",

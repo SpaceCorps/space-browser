@@ -5,6 +5,30 @@ $script:Support = Join-Path $PSScriptRoot 'release_support.py'
 function Assert-ReleaseIdentity([string]$Tag,[string]$Commit,[string]$Sha256) {
     if ($Tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' -or $Commit -cnotmatch '^[0-9a-f]{40}$' -or $Sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Expected an exact release tag, commit and SHA-256.' }
 }
+# Exact immutable prior signed Setup/app identity. Every future release must
+# explicitly add its audited predecessor; never silently skip the upgrade gate.
+function Get-PreviousSetupFixture([string]$Tag) {
+    switch -CaseSensitive ($Tag) {
+        'v0.1.0' { return $null }
+        'v0.1.1' {
+            return @{
+                Tag='v0.1.0'; Version='0.1.0'; Commit='227ca89ec322cfc851cdb6e28ab0ede67ddb6e2f'
+                SetupSha256='d56daf2b4c0d6bec7abcc684f1d90352a6e0bc1a67b5b297ec4077d7e06133ff'
+                ExeSha256='a32dd964e542af168df5df3d612eeb2c6bc9b315698f61089630aab8dde23ca8'
+                ExpectedRunningLock=$false
+            }
+        }
+        'v0.1.2' {
+            return @{
+                Tag='v0.1.1'; Version='0.1.1'; Commit='3796933d3336aaa9d9a4847a4fcac4707737e538'
+                SetupSha256='976d71e8c438ff40967a7285db93408ca16e66817de0a21d99abad5815585d9e'
+                ExeSha256='189ce44313ae2ad4749c9aee427e467cad056564e031c4a76a853b38f4e05841'
+                ExpectedRunningLock=$true
+            }
+        }
+        default { throw 'No reviewed previous signed Setup fixture for this release.' }
+    }
+}
 function Get-SdkTool([string]$Name,[string]$Explicit) {
     if ($Name -notin @('signtool.exe','makeappx.exe')) { throw 'Unexpected SDK tool.' }
     if ($Explicit) {

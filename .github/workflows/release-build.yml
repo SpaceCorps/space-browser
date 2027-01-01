@@ -38,6 +38,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release validation tests failed.' }
           pwsh -NoLogo -NoProfile -File scripts/release/Test-CandidateEnvironment.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Candidate environment regression failed.' }
+          pwsh -NoLogo -NoProfile -File scripts/release/Test-PreviousSetupFixture.ps1 -Tag $env:TAG
+          if ($LASTEXITCODE -ne 0) { throw 'Previous signed release fixture regression failed.' }
       - name: Build exact native desktop executable and verify its local entrypoint
         id: build
         shell: pwsh
