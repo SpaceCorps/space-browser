@@ -554,7 +554,13 @@ fn number(s: &str) -> Option<f64> {
 }
 fn length(s: &str, basis: u32, font: u32, max: u32, viewport: Viewport) -> Option<u32> {
     let t = s.trim();
-    let n = if let Some(v) = t.strip_suffix("px") {
+    let n = if let Some(math) = crate::css::math::parse(t) {
+        math.resolve(
+            f64::from(basis),
+            f64::from(font),
+            Some((viewport.width, viewport.height)),
+        )?
+    } else if let Some(v) = t.strip_suffix("px") {
         number(v)?
     } else if let Some(v) = t.strip_suffix('%') {
         number(v)? * basis as f64 / 100.0
@@ -1070,13 +1076,11 @@ impl Engine<'_> {
         font: u32,
         grid: bool,
     ) -> Option<(u32, u32)> {
-        let mut values = self
-            .get(id, "gap")
-            .unwrap_or("normal")
-            .split_ascii_whitespace();
-        let row = values.next()?;
-        let column = values.next().unwrap_or(row);
-        if values.next().is_some() || grid && (row.ends_with('%') || column.ends_with('%')) {
+        let (values, count) =
+            crate::css::math::parts::<2>(self.get(id, "gap").unwrap_or("normal"))?;
+        let row = values[0];
+        let column = if count == 2 { values[1] } else { row };
+        if grid && (crate::css::math::has_percent(row) || crate::css::math::has_percent(column)) {
             return None;
         }
         let resolve = |value, basis| {
@@ -1815,7 +1819,7 @@ impl Engine<'_> {
                     .iter()
                     .find(|a| a.name == p)
                     .and_then(|a| a.value.parse::<u32>().ok()),
-                Some(v) if !v.ends_with('%') => self.len(id, p, basis, style.font),
+                Some(v) if !crate::css::math::has_percent(v) => self.len(id, p, basis, style.font),
                 _ => None,
             };
             v.filter(|&n| n > 0 && n <= 128)
@@ -2000,7 +2004,7 @@ impl Engine<'_> {
                 && self.len(id, p, f.width, s.font).is_none()
         }) || height_props.into_iter().any(|p| {
             !matches!(self.get(id, p), None | Some("auto" | "none"))
-                && (self.get(id, p).is_some_and(|v| v.ends_with('%'))
+                && (self.get(id, p).is_some_and(crate::css::math::has_percent)
                     || self.len(id, p, self.out.viewport.height, s.font).is_none())
         }) {
             return Ok(false);

@@ -192,6 +192,9 @@ fn number(s: &str, min: f64, max: f64) -> bool {
     finite(s).is_some_and(|x| x >= min && x <= max)
 }
 fn length(s: &str, negative: bool, auto: bool, percent: bool) -> bool {
+    if super::math::is_math(s) {
+        return super::math::parse(s).is_some_and(|m| percent || !m.has_percent());
+    }
     if auto && s == "auto" {
         return true;
     }
@@ -484,13 +487,11 @@ fn allowed(p: Property, s: &str) -> bool {
                 | "stretch"
                 | "baseline"
         ),
-        Gap => {
-            let mut values = s.split_ascii_whitespace();
-            let valid = |v: &str| v == "normal" || length(v, false, false, true);
-            values.next().is_some_and(valid)
-                && values.next().is_none_or(valid)
-                && values.next().is_none()
-        }
+        Gap => super::math::parts::<2>(s).is_some_and(|(values, count)| {
+            values[..count]
+                .iter()
+                .all(|v| *v == "normal" || length(v, false, false, true))
+        }),
         GridTemplateColumns => s == "none" || grid_track_hint(s),
         // Keep recognized unsupported row/area/implicit settings so layout
         // selects readable normal-flow fallback rather than pretending to place.
@@ -916,6 +917,9 @@ fn segment(
     }
     let raw = canonical(s, value);
     let lower = raw.to_ascii_lowercase();
+    if lower.contains("min(") || lower.contains("max(") || lower.contains("clamp(") {
+        b.work(lower.len())?;
+    }
     if custom_name(original_name) {
         let custom = pool.intern(original_name, b)?;
         return add_variable_decl(
@@ -1145,7 +1149,22 @@ fn segment(
         _ => None,
     };
     if let Some(props) = groups {
-        if let Some(values) = four(&lower) {
+        let length_group = matches!(
+            name.as_str(),
+            "margin" | "padding" | "inset" | "border-width"
+        );
+        let expanded = if length_group {
+            super::math::parts::<4>(&lower).map(|(values, count)| {
+                let a = values[0];
+                let b = if count > 1 { values[1] } else { a };
+                let c = if count > 2 { values[2] } else { a };
+                let d = if count > 3 { values[3] } else { b };
+                [a, b, c, d]
+            })
+        } else {
+            four(&lower)
+        };
+        if let Some(values) = expanded {
             let has_wide = values.iter().any(|s| wide(s));
             if (!has_wide || wide(&lower)) && props.iter().zip(values).all(|(&p, v)| allowed(p, v))
             {
@@ -1191,7 +1210,14 @@ fn segment(
             .iter()
             .filter(|tok| !syntax::space(tok))
             .all(|tok| matches!(tok.kind, Kind::String(_)));
+    // The style cache's context-free path must not reinterpret an unresolved
+    // inherited viewport font size at each layout descendant. Preserve its
+    // prior fallback until the host supplies an actual CSS viewport.
+    let unresolved_font_math = p == FontSize
+        && b.viewport.is_none()
+        && super::math::parse(output).is_some_and(super::math::Math::needs_viewport);
     if !allowed(p, output)
+        || unresolved_font_math
         || (p == FontFamily && !wide(&lower) && !font_family(value))
         || invalid_grid_areas
     {
@@ -1620,9 +1646,11 @@ fn font_px(value: &str) -> Option<f64> {
         _ => finite(value.strip_suffix("px")?),
     }
 }
-fn relative_font_px(value: &str, parent: &str) -> Option<f64> {
+fn relative_font_px(value: &str, parent: &str, viewport: Option<MediaViewport>) -> Option<f64> {
     let factor = font_px(parent)?;
-    let result = if value == "larger" {
+    let result = if let Some(math) = super::math::parse(value) {
+        math.resolve(factor, factor, viewport.map(|v| (v.width, v.height)))?
+    } else if value == "larger" {
         factor * 1.2
     } else if value == "smaller" {
         factor / 1.2
@@ -2215,7 +2243,17 @@ fn finish(
                         } else {
                             true
                         };
-                        if allowed(p, &value) && family_ok {
+                        if value.contains("min(")
+                            || value.contains("max(")
+                            || value.contains("clamp(")
+                        {
+                            b.work(value.len())?;
+                        }
+                        let unresolved_font_math = p == Property::FontSize
+                            && b.viewport.is_none()
+                            && super::math::parse(&value)
+                                .is_some_and(super::math::Math::needs_viewport);
+                        if allowed(p, &value) && family_ok && !unresolved_font_math {
                             Some(pool.intern(&value, &b)?)
                         } else {
                             None
@@ -2261,8 +2299,18 @@ fn finish(
         // Resolve supported relative sizes once, before they can be inherited by
         // nested inline elements. Preserve all absolute and unsupported tokens.
         let fi = Property::FontSize.index();
-        if let Some(px) = relative_font_px(pool.get(values[fi]), pool.get(inherited[fi])) {
+        let font_math = super::math::is_math(pool.get(values[fi]));
+        if font_math {
+            b.work(pool.get(values[fi]).len())?;
+        }
+        if let Some(px) =
+            relative_font_px(pool.get(values[fi]), pool.get(inherited[fi]), b.viewport)
+        {
             values[fi] = pool.intern(&format!("{px:.3}px"), &b)?;
+        } else if font_math {
+            // Valid math outside the existing 256px/known-parent/context
+            // font lane never leaks an unresolved inherited expression.
+            values[fi] = inherited[fi];
         }
         // CSS currentcolor for color itself means inherited color. Other supported color
         // properties use this element's resolved color, without doing RGB/unit conversion.
