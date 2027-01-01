@@ -432,6 +432,56 @@ impl Painter {
     pub fn font_source(&self) -> &Path {
         self.font.source()
     }
+    /// Developer fixture paint only: one exact device-pixel viewport, no
+    /// chrome, network, images, gradients, or external script authority.
+    pub fn paint_trusted_fixture(
+        &self,
+        list: &space_browser::layout::DisplayList,
+        canvas: &mut Canvas,
+    ) -> io::Result<PaintStats> {
+        let viewport = list.viewport();
+        if viewport.width != canvas.size().width || viewport.height != canvas.size().height {
+            return Err(io::Error::other("fixture viewport mismatch"));
+        }
+        canvas.clear(Color::WHITE);
+        let mut budget = RasterBudget {
+            glyphs: MAX_GLYPHS,
+            coverage_pixels: 64 * 1024 * 1024,
+        };
+        let mut commands = 0;
+        for v in list.visible(space_browser::layout::Scroll::default()) {
+            commands += 1;
+            match v.command.kind {
+                DrawKind::Fill(c) => canvas.fill(v.viewport_rect, c, v.clip),
+                DrawKind::Text {
+                    content,
+                    color,
+                    font_px,
+                } => {
+                    let text = list
+                        .text(content)
+                        .ok_or_else(|| io::Error::other("invalid fixture text"))?;
+                    self.font
+                        .page_face
+                        .draw(
+                            text,
+                            font_px,
+                            1.,
+                            (v.viewport_rect.x as f32, v.viewport_rect.y as f32),
+                            v.clip,
+                            &mut budget,
+                            |x, y, coverage| canvas.blend(x, y, color, coverage, v.clip),
+                        )
+                        .map_err(io::Error::other)?;
+                }
+                _ => return Err(io::Error::other("unsupported fixture draw command")),
+            }
+        }
+        Ok(PaintStats {
+            commands,
+            glyphs: MAX_GLYPHS - budget.glyphs,
+        })
+    }
     pub fn paint(&self, shell: &BrowserShell, canvas: &mut Canvas) -> io::Result<PaintStats> {
         let g = shell.geometry();
         if canvas.size() != g.size {

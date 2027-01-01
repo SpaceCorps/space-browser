@@ -1,0 +1,16 @@
+[package]
+name = "space-browser-native-fixture"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Developer-only executable, excluded from the ordinary browser distribution.
+[workspace]
+resolver = "3"
+
+[target.'cfg(windows)'.dependencies]
+space-browser = { path = ".." }
+space-browser-native-shell = { path = "../native_shell" }
+space-browser-renderer-process = { path = "../renderer_process" }
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+softbuffer = { version = "=0.4.8", default-features = false }

@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'native_shell/**'
+      - 'native_fixture/**'
       - '.github/workflows/native-static.yml'
   workflow_dispatch:
 permissions:
@@ -23,3 +24,33 @@ jobs:
       - run: cargo test --locked --manifest-path native_shell/Cargo.toml -j 2
       - run: cargo clippy --locked --manifest-path native_shell/Cargo.toml --all-targets -j 2 -- -D warnings
       - run: cargo run --locked --manifest-path native_shell/Cargo.toml --bin space-browser -j 2 -- --render-ppm preview.ppm
+      # Separate developer-only fixture, not a release target or remote script lane.
+      # Reuse the native target directory rather than compiling the desktop graph twice.
+      - name: Trusted native interactive fixture (Windows)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/native_shell/target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0 fmt --manifest-path native_fixture/Cargo.toml -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0 test --locked --manifest-path renderer_process/Cargo.toml -j 2 -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0 build --locked --manifest-path renderer_process/Cargo.toml --bin space-browser-renderer-worker -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0 test --locked --manifest-path native_fixture/Cargo.toml -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0 clippy --locked --manifest-path native_fixture/Cargo.toml --all-targets -j 2 -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0 build --locked --manifest-path native_fixture/Cargo.toml -j 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:CARGO_TARGET_DIR/debug/space-browser-native-fixture.exe" --trusted-fixture-smoke "$env:RUNNER_TEMP/trusted-native-fixture"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: trusted-native-fixture-framebuffers
+          path: ${{ runner.temp }}/trusted-native-fixture/count-*.ppm
+          if-no-files-found: error
+          retention-days: 7
