@@ -343,7 +343,12 @@ fn render_document(
         ..Default::default()
     };
     let linked = decode_sheets(&doc, sheets)?;
-    let style = css::compute_linked_with_viewport(&doc, &linked, limits, css::MediaViewport {width,height});
+    let style = css::compute_linked_with_viewport(
+        &doc,
+        &linked,
+        limits,
+        css::MediaViewport { width, height },
+    );
     // Large or unsupported author sheets must not turn a readable static document into a blank page.
     // The host indicates fallback explicitly; local fixtures retain strict CSS correctness.
     let (source, fallback): (&dyn layout::StyleSource, bool) = match &style {
@@ -752,17 +757,17 @@ mod tests {
     #[test]
     fn actual_remote_packet_uses_responsive_media_width() {
         let html=br#"<style>p{font-size:12px}@media (max-width:400px){p{font-size:22px}}</style><p>Responsive text</p>"#;
-        for (width, expected) in [(360,22),(768,12)] {
-            let packet=render_remote(html,false,width,600,&Measure).unwrap();
-            let mut at=36;
-            let mut found=false;
-            for _ in 0..read(&packet,24) {
-                let len=read(&packet,at+32) as usize;
-                if read(&packet,at)==2 {
-                    assert_eq!(read(&packet,at+24),expected);
-                    found=true;
+        for (width, expected) in [(360, 22), (768, 12)] {
+            let packet = render_remote(html, false, width, 600, &Measure).unwrap();
+            let mut at = 36;
+            let mut found = false;
+            for _ in 0..read(&packet, 24) {
+                let len = read(&packet, at + 32) as usize;
+                if read(&packet, at) == 2 {
+                    assert_eq!(read(&packet, at + 24), expected);
+                    found = true;
                 }
-                at+=36+len;
+                at += 36 + len;
             }
             assert!(found);
         }
