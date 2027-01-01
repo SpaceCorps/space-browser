@@ -19,6 +19,10 @@ a,b,c,d=map(int,re.findall(r'\d+',nodes[0].get('bounds',''))); print((a+c)//2,(b
 PY
 ); adb shell input tap "$x" "$y"; }
 await_receipt home
+click_desc 'Open layout laboratory'
+await_receipt layout
+click_desc Back
+await_receipt home
 click_desc 'Local page address'
 adb shell input text 'local:guide'
 click_desc 'Go to local page'
@@ -35,4 +39,4 @@ adb shell dumpsys package "$PACKAGE" > "$EVIDENCE/package.txt"
 ! grep -Fq 'android.permission.INTERNET' "$EVIDENCE/package.txt"
 adb shell am force-stop "$PACKAGE"
 adb uninstall "$PACKAGE"
-printf 'PASS: actual APK install, native launch, Rust paint, local navigation, history, remote rejection, uninstall\n' | tee "$EVIDENCE/result.txt"
+printf 'PASS: actual APK install, native launch, Rust paint, real touch link, local address navigation, history, remote rejection, uninstall\n' | tee "$EVIDENCE/result.txt"

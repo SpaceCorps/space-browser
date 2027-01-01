@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-: "${ANDROID_HOME:?Android SDK required}"
+source "$(dirname "$0")/sdk-env.sh"
 IMAGE='system-images;android-35;google_apis;x86_64'
 [[ -c /dev/kvm ]] || { echo 'KVM is unavailable: actual emulator smoke cannot be certified' >&2; exit 1; }
 sudo chmod a+rw /dev/kvm

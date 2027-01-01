@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   candidate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       TAG: ${{ github.ref_name }}
@@ -48,8 +48,15 @@ jobs:
           cargo test --offline --locked --manifest-path android/Cargo.toml -j 2
           cargo clippy --offline --locked --manifest-path android/Cargo.toml --all-targets -j 2 -- -D warnings
           python3 -B -m unittest discover -s android -p 'test_version.py'
-          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.1.13356709'
+          source android/sdk-env.sh
+          sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;29.0.14206865'
           bash android/build-apk.sh "$TAG"
+      - name: Verify that any previous official Android APK uses this certificate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source android/sdk-env.sh
+          python3 android/check_previous_release.py "$TAG" "$CERT" "$ANDROID_HOME/build-tools/35.0.0/apksigner"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: android-unsigned-candidate
@@ -60,7 +67,7 @@ jobs:
           retention-days: 7
   sign:
     needs: candidate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Configure tag-only branch protection and required reviewers before adding credentials.
     environment: android-release
@@ -82,7 +89,7 @@ jobs:
           file="space-browser-$TAG-android-unsigned.apk"
           test "$(find . -maxdepth 1 -type f | wc -l)" -eq 2
           sha256sum "$file" | cmp - "$file.sha256"
-          sdkmanager --install 'build-tools;35.0.0'
+          test -x "$ANDROID_HOME/build-tools/35.0.0/zipalign"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$file"
       - name: Sign with protected stable Android release identity
         env:
@@ -122,7 +129,7 @@ jobs:
           retention-days: 14
   smoke:
     needs: sign
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       TAG: ${{ github.ref_name }}
@@ -143,6 +150,7 @@ jobs:
           test "$GITHUB_SHA" = "$EXPECTED"
           file="space-browser-$TAG-android.apk"
           (cd signed && sha256sum "$file" | cmp - "$file.sha256")
+          source android/sdk-env.sh
           sdkmanager --install 'build-tools;35.0.0'
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "signed/$file" | tee "$RUNNER_TEMP/android-signature.txt"
           grep -Fxq "Signer #1 certificate SHA-256 digest: $CERT" "$RUNNER_TEMP/android-signature.txt"
@@ -160,7 +168,7 @@ jobs:
           retention-days: 14
   attest:
     needs: smoke
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -188,7 +196,7 @@ jobs:
   attach:
     needs: attest
     if: inputs.attach_to_existing_release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -211,11 +219,43 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$EXPECTED"
           file="space-browser-$TAG-android.apk"
           (cd signed && sha256sum "$file" | cmp - "$file.sha256")
-          gh attestation verify "signed/$file" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/android-release.yml"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets > release.json
-          jq -e --arg tag "$TAG" --arg file "$file" '.tagName==$tag and .isDraft==false and all(.assets[]; .name!=$file and .name!=($file+".sha256"))' release.json >/dev/null
+          test "$GITHUB_REPOSITORY" = SpaceCorps/space-browser
+          gh attestation verify "signed/$file" --repo "$GITHUB_REPOSITORY" --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/android-release.yml@refs/tags/$TAG" --source-digest "$EXPECTED" --deny-self-hosted-runners
+          # Installed v0.1.1 Windows updater requires Windows assets on every newer numeric release.
+          # Require the exact new shared Windows prerelease, never add an Android-only version.
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release-before.json
+          jq -e --arg tag "$TAG" --arg file "$file" '.tag_name==$tag and .draft==false and .prerelease==true and all(.assets[]; .name!=$file and .name!=($file+".sha256"))' release-before.json >/dev/null
+          mkdir windows-seal
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir windows-seal --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --pattern RELEASE-PROVENANCE.json --pattern RELEASE-PROVENANCE.json.sigstore.json
+          python3 - "$TAG" "$EXPECTED" <<'PY'
+          import hashlib,json,re,sys
+          from pathlib import Path
+          tag,expected=sys.argv[1:]
+          release=json.loads(Path('release-before.json').read_text())
+          assets=release['assets']; by_name={a['name']:a for a in assets}
+          assert len(assets)==len(by_name)
+          windows={f'space-browser-{tag}-windows-x64-setup.exe',f'space-browser-{tag}-windows-x64.zip'}
+          sealed={'SHA256SUMS','SHA256SUMS.sigstore.json','RELEASE-PROVENANCE.json','RELEASE-PROVENANCE.json.sigstore.json'}
+          for name in windows|sealed:
+              a=by_name[name]; assert a['state']=='uploaded' and a['size']>0 and re.fullmatch(r'sha256:[0-9a-f]{64}',a.get('digest') or '')
+          for name in sealed:
+              data=(Path('windows-seal')/name).read_bytes(); assert len(data)==by_name[name]['size'] and 'sha256:'+hashlib.sha256(data).hexdigest()==by_name[name]['digest']
+          manifest=Path('windows-seal/SHA256SUMS').read_bytes()
+          entries={}
+          for line in manifest.decode('ascii').splitlines():
+              m=re.fullmatch(r'([0-9a-f]{64})  ([^/\\]+)',line); assert m and m[2] not in entries; entries[m[2]]='sha256:'+m[1]
+          assert set(entries)==windows and all(entries[name]==by_name[name]['digest'] for name in windows)
+          provenance=json.loads(Path('windows-seal/RELEASE-PROVENANCE.json').read_text())
+          assert provenance['release']==tag and provenance['release_source_commit']==expected and provenance['setup_recipe_commit']==expected and provenance['seal_workflow_commit']==expected
+          assert provenance['verified_manifest_sha256']==hashlib.sha256(manifest).hexdigest()
+          PY
+          for subject in SHA256SUMS RELEASE-PROVENANCE.json; do
+            gh attestation verify "windows-seal/$subject" --bundle "windows-seal/$subject.sigstore.json" --repo "$GITHUB_REPOSITORY" --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release-seal-setup.yml@refs/tags/$TAG" --source-digest "$EXPECTED" --deny-self-hosted-runners
+          done
           gh release upload "$TAG" "signed/$file" "signed/$file.sha256" --repo "$GITHUB_REPOSITORY"
           for name in "$file" "$file.sha256"; do
             digest="sha256:$(sha256sum "signed/$name" | cut -d' ' -f1)"
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" | jq -e --arg name "$name" --arg digest "$digest" '[.assets[]|select(.name==$name and .digest==$digest and .state=="uploaded")]|length==1' >/dev/null
           done
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release-after.json
+          jq -e --slurpfile before release-before.json --arg file "$file" '.id==$before[0].id and .tag_name==$before[0].tag_name and .draft==$before[0].draft and .prerelease==$before[0].prerelease and ([.assets[]|select(.name!=$file and .name!=($file+".sha256"))|{id,name,digest,size,state,label,content_type,created_at,updated_at,browser_download_url}]|sort_by(.id))==([$before[0].assets[]|{id,name,digest,size,state,label,content_type,created_at,updated_at,browser_download_url}]|sort_by(.id))' release-after.json >/dev/null
