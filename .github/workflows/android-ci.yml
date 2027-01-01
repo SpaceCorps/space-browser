@@ -28,6 +28,11 @@ jobs:
           cargo test --offline --locked --manifest-path android/Cargo.toml -j 2
           cargo clippy --offline --locked --manifest-path android/Cargo.toml --all-targets -j 2 -- -D warnings
           python3 -B -m unittest discover -s android -p 'test_*.py'
+      - name: Test Java HTTPS policy and bounded response parser
+        run: |
+          mkdir -p "$RUNNER_TEMP/space-browser-java-tests"
+          javac --release 8 -Xlint:all -Werror -d "$RUNNER_TEMP/space-browser-java-tests" android/java/tech/spacecorps/browser/SafeHttps.java android/tests/tech/spacecorps/browser/SafeHttpsTest.java
+          java -cp "$RUNNER_TEMP/space-browser-java-tests" tech.spacecorps.browser.SafeHttpsTest
       - name: Build actual two-ABI unsigned APK
         run: |
           source android/sdk-env.sh
@@ -51,7 +56,7 @@ jobs:
           grep -Fq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$dir/signature.txt"
           (cd "$dir" && sha256sum "$file" > "$file.sha256")
           cp android/out/badging.txt android/out/permissions.txt "$dir/"
-          printf 'TEST APK ONLY. Local developer preview, ephemeral CI signing certificate. Uninstall before official release or another CI-test build. Not distributed via GitHub Releases. Check the terminal emulator smoke evidence for this exact run; this candidate artifact alone does not prove installation.\nExact source: %s\nCI run: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$dir/README.txt"
+          printf 'TEST APK ONLY. Static public HTTPS developer preview, ephemeral CI signing certificate. Uninstall before official release or another CI-test build. Not distributed via GitHub Releases. Check the terminal emulator smoke evidence for this exact run; this candidate artifact alone does not prove installation.\nExact source: %s\nCI run: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$dir/README.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: success() && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         with:

@@ -275,7 +275,7 @@ jobs:
             cosign verify-blob --bundle "windows-seal/$subject.sigstore.json" --certificate-identity "$identity" --certificate-oidc-issuer https://token.actions.githubusercontent.com "windows-seal/$subject"
           done
           for subject in "$setup" "$portable"; do
-            gh attestation verify "windows-seal/$subject" --repo "$GITHUB_REPOSITORY" --cert-identity "$identity" --source-digest "$EXPECTED" --deny-self-hosted-runners
+            gh attestation verify "windows-seal/$subject" --repo "$GITHUB_REPOSITORY" --cert-identity "$identity" --cert-oidc-issuer https://token.actions.githubusercontent.com --source-digest "$EXPECTED" --deny-self-hosted-runners
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -314,7 +314,7 @@ jobs:
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$EXPECTED"
           file="space-browser-$TAG-android.apk"
           (cd signed && sha256sum "$file" | cmp - "$file.sha256")
-          gh attestation verify "signed/$file" --repo "$GITHUB_REPOSITORY" --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/android-release.yml@refs/tags/$TAG" --source-digest "$EXPECTED" --deny-self-hosted-runners
+          gh attestation verify "signed/$file" --repo "$GITHUB_REPOSITORY" --cert-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/android-release.yml@refs/tags/$TAG" --cert-oidc-issuer https://token.actions.githubusercontent.com --source-digest "$EXPECTED" --deny-self-hosted-runners
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release-now.json
           # Ignore only mutable download counters; verify unchanged exact original asset ledger before attachment.
           jq -e --slurpfile before verified/release-before.json --arg tag "$TAG" --arg file "$file" 'def ledger: [.assets[]|{id,name,digest,size,state,label,content_type,created_at,updated_at,browser_download_url}]|sort_by(.id); .id==$before[0].id and .tag_name==$tag and .tag_name==$before[0].tag_name and .draft==false and .prerelease==true and all(.assets[]; .name!=$file and .name!=($file+".sha256")) and ledger==($before[0]|ledger)' release-now.json >/dev/null

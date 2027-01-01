@@ -46,7 +46,8 @@ FILE="space-browser-v$VERSION-android-unsigned.apk"
 grep -Fq "package: name='tech.spacecorps.browser' versionCode='$CODE' versionName='$VERSION'" "$OUT/badging.txt"
 grep -Fq "launchable-activity: name='tech.spacecorps.browser.MainActivity'" "$OUT/badging.txt"
 "$BT/aapt2" dump permissions "$OUT/$FILE" | tee "$OUT/permissions.txt"
-! grep -q 'uses-permission' "$OUT/permissions.txt"
+[[ "$(grep '^uses-permission:' "$OUT/permissions.txt")" == "uses-permission: name='android.permission.INTERNET'" ]]
+! grep -q '^uses-permission-sdk-' "$OUT/permissions.txt"
 python3 - "$OUT/$FILE" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:

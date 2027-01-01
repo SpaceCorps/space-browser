@@ -1,11 +1,16 @@
-//! Bounded Android host bridge; only embedded trusted local documents.
+//! Bounded Android host bridge: trusted local fixture and fetched inert HTML/text bytes.
 use space_browser::{css, html, layout};
-use std::ffi::c_void;
+use std::{cell::Cell, ffi::c_void};
 
-pub const MAX_PACKET: usize = 256 * 1024;
-const MAX_COMMANDS: usize = 1024;
-const VERSION: u32 = 1;
+pub const MAX_PACKET: usize = 1024 * 1024;
+pub const MAX_DOCUMENT: usize = 512 * 1024;
+const MAX_COMMANDS: usize = 4096;
+const MAX_LINKS: usize = 256;
+const MAX_HREF: usize = 2048;
+const MAX_EXTENT: u32 = 32_000;
+const VERSION: u32 = 2;
 const MAGIC: u32 = 0x5342_4131;
+const REMOTE: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
@@ -39,38 +44,72 @@ impl Page {
         }
     }
 }
-fn local_destination(doc: &html::Document, node: html::NodeId) -> u32 {
-    let mut at = Some(node);
-    let mut destination = None;
+
+/// Resolve only a painted node's anchor ancestry. The Java transport owns URL/DNS/TLS policy.
+/// Remote links are inert strings until an explicit human action; no form/event/script execution.
+fn anchor(
+    doc: &html::Document,
+    node: html::NodeId,
+    remote: bool,
+    base_restricted: bool,
+) -> Option<&str> {
+    let mut at = node;
+    let mut found = None;
     for _ in 0..doc.nodes().len() {
-        let Some(current) = at.and_then(|id| doc.node(id)) else {
-            break;
-        };
+        let current = doc.node(at)?;
         if let html::NodeKind::Element { name, attributes } = &current.kind {
             if attributes.iter().any(|a| a.name.starts_with("on")) {
-                return 0;
+                return None;
             }
             if name == "a" {
-                if destination.is_some()
+                if found.is_some()
                     || attributes.iter().any(|a| {
                         a.name == "download"
-                            || (a.name == "target" && a.value != "_self" && !a.value.is_empty())
+                            || (a.name == "target"
+                                && !a.value.is_empty()
+                                && !a.value.eq_ignore_ascii_case("_self"))
                     })
                 {
-                    return 0;
+                    return None;
                 }
-                destination = attributes
-                    .iter()
-                    .find(|a| a.name == "href")
-                    .and_then(|a| Page::address(&a.value));
-                if destination.is_none() {
-                    return 0;
+                let href = attributes.iter().find(|a| a.name == "href")?.value.trim();
+                if href.is_empty() || href.len() > MAX_HREF || href.chars().any(|c| c.is_control())
+                {
+                    return None;
                 }
+                if remote {
+                    if base_restricted
+                        && !href
+                            .get(..8)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                    {
+                        return None;
+                    }
+                    // For a remote document, only relative references or explicit HTTPS. Never local app routes.
+                    let first = href.split(['/', '?', '#']).next().unwrap_or("");
+                    if first.contains(':')
+                        && !href
+                            .get(..8)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                    {
+                        return None;
+                    }
+                } else if Page::address(href).is_none()
+                    && !href
+                        .get(..8)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                {
+                    return None;
+                }
+                found = Some(href);
             }
         }
-        at = current.parent;
+        match current.parent {
+            Some(p) => at = p,
+            None => return found,
+        }
     }
-    destination.map_or(0, |p| p as u32)
+    None
 }
 fn rgba(color: layout::Color) -> u32 {
     u32::from_be_bytes([color.3, color.0, color.1, color.2])
@@ -78,12 +117,71 @@ fn rgba(color: layout::Color) -> u32 {
 fn word(out: &mut Vec<u8>, value: u32) {
     out.extend(value.to_le_bytes());
 }
-
-/// Encode actual shared engine paint commands, not HTML or a WebView request.
-/// Header: magic, protocol, page, viewport width/height, page height, command count.
-/// Command: kind, signed x/y, width/height, ARGB, font size, local destination, UTF-8 length + bytes.
+fn pack_link(links: &mut Vec<String>, href: Option<&str>) -> u32 {
+    let Some(href) = href else {
+        return 0;
+    };
+    if let Some(i) = links.iter().position(|v| v == href) {
+        return i as u32 + 1;
+    }
+    if links.len() >= MAX_LINKS {
+        return 0;
+    }
+    links.push(href.to_owned());
+    links.len() as u32
+}
+fn plain_document(text: &str) -> Result<String, &'static str> {
+    let mut out = String::from(
+        "<!doctype html><html><head><style>body{margin:12px;color:#172333}pre{white-space:pre-wrap;font-size:16px;line-height:24px}</style></head><body><pre>",
+    );
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\0' => return Err("invalid plain text"),
+            _ => out.push(c),
+        }
+        if out.len() > 2 * 1024 * 1024 {
+            return Err("plain text limit");
+        }
+    }
+    out.push_str("</pre></body></html>");
+    Ok(out)
+}
+/// Local fixtures use the same actual parser, cascade and layout as bounded remote documents.
 pub fn render(
     page: Page,
+    width: u32,
+    height: u32,
+    measure: &dyn layout::TextMeasure,
+) -> Result<Vec<u8>, &'static str> {
+    render_document(page as u32, page.html(), width, height, measure)
+}
+/// Bytes are fetched/verified by the platform host; Rust never initiates I/O or executes scripts.
+pub fn render_remote(
+    input: &[u8],
+    plain: bool,
+    width: u32,
+    height: u32,
+    measure: &dyn layout::TextMeasure,
+) -> Result<Vec<u8>, &'static str> {
+    if input.is_empty() || input.len() > MAX_DOCUMENT {
+        return Err("document size limit");
+    }
+    let text = std::str::from_utf8(input).map_err(|_| "document encoding")?;
+    if plain {
+        let escaped = plain_document(text)?;
+        render_document(REMOTE, escaped.as_bytes(), width, height, measure)
+    } else {
+        render_document(REMOTE, input, width, height, measure)
+    }
+}
+/// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
+fn render_document(
+    page: u32,
+    input: &[u8],
     width: u32,
     height: u32,
     measure: &dyn layout::TextMeasure,
@@ -91,56 +189,86 @@ pub fn render(
     if !(160..=1600).contains(&width) || !(64..=1600).contains(&height) {
         return Err("viewport limit");
     }
+    let remote = page == REMOTE;
     let doc = html::parse(
-        page.html(),
+        input,
         html::Limits {
-            max_input_bytes: 32 * 1024,
-            max_nodes: 1024,
-            max_dom_bytes: 256 * 1024,
-            max_depth: 64,
-            ..Default::default()
+            max_input_bytes: 2 * 1024 * 1024,
+            max_token_bytes: 64 * 1024,
+            max_attributes: 128,
+            text_chunk_bytes: 4096,
+            max_nodes: 8192,
+            max_dom_bytes: 4 * 1024 * 1024,
+            max_depth: 96,
         },
         html::ScanMode::Auto,
     )
-    .map_err(|_| "parse")?;
-    let style = css::compute(
-        &doc,
-        &[],
-        css::Limits {
-            max_source_bytes: 32 * 1024,
-            max_styles: 512,
-            max_match_work: 500_000,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "style")?;
+    .map_err(|_| "parse limit")?;
+    // Until validated base-URL resolution is implemented, never reinterpret a relative link from a page that declares a base.
+    let base_restricted = remote && doc.nodes().iter().any(|node| matches!(&node.kind, html::NodeKind::Element { name, attributes } if name == "base" && attributes.iter().any(|a| a.name == "href")));
+    let limits = css::Limits {
+        max_source_bytes: 128 * 1024,
+        max_styles: 8192,
+        max_match_work: 2_000_000,
+        max_rules: 4096,
+        max_selectors: 8192,
+        max_declarations: 16384,
+        max_value_bytes: 512 * 1024,
+        ..Default::default()
+    };
+    let style = css::compute(&doc, &[], limits);
+    // Large or unsupported author sheets must not turn a readable static document into a blank page.
+    // The host indicates fallback explicitly; local fixtures retain strict CSS correctness.
+    let (source, fallback): (&dyn layout::StyleSource, bool) = match &style {
+        Ok(s) => (s, false),
+        Err(_) if remote => (&layout::Unstyled, true),
+        Err(_) => return Err("style limit"),
+    };
     let list = layout::layout_with_measurer(
         &doc,
-        &style,
+        source,
         layout::Viewport { width, height },
         layout::Limits {
-            max_nodes: 1024,
-            max_depth: 64,
+            max_nodes: 8192,
+            max_depth: 96,
             max_draw_items: MAX_COMMANDS,
-            max_text_bytes: 64 * 1024,
+            max_text_bytes: 256 * 1024,
             max_retained_bytes: MAX_PACKET,
-            max_extent: 12_000,
+            max_extent: MAX_EXTENT,
         },
         measure,
     )
-    .map_err(|_| "layout")?;
-    if list.page_size().height > 12_000 || list.commands().len() > MAX_COMMANDS {
+    .map_err(|_| "layout limit")?;
+    if list.page_size().height > MAX_EXTENT || list.commands().len() > MAX_COMMANDS {
         return Err("page limit");
     }
+    if !list
+        .commands()
+        .iter()
+        .any(|c| matches!(c.kind, layout::DrawKind::Text { .. }))
+    {
+        return Err("no supported page text");
+    }
     let mut out = Vec::new();
+    let mut links = if remote {
+        Vec::new()
+    } else {
+        vec![
+            "local:home".into(),
+            "local:layout".into(),
+            "local:guide".into(),
+        ]
+    };
     for v in [
         MAGIC,
         VERSION,
-        page as u32,
+        page,
         width,
         height,
         list.page_size().height,
         list.commands().len() as u32,
+        0,
+        u32::from(fallback) | (u32::from(base_restricted) << 1),
     ] {
         word(&mut out, v);
     }
@@ -167,6 +295,10 @@ pub fn render(
             return Err("packet limit");
         }
         let r = command.rect;
+        let link = pack_link(
+            &mut links,
+            anchor(&doc, command.node, remote, base_restricted),
+        );
         for v in [
             kind,
             r.x as u32,
@@ -175,12 +307,20 @@ pub fn render(
             r.height,
             color,
             size,
-            local_destination(&doc, command.node),
+            link,
             content.len() as u32,
         ] {
             word(&mut out, v);
         }
         out.extend_from_slice(content.as_bytes());
+    }
+    out[28..32].copy_from_slice(&(links.len() as u32).to_le_bytes());
+    for href in links {
+        if out.len().saturating_add(4).saturating_add(href.len()) > MAX_PACKET {
+            return Err("link packet limit");
+        }
+        word(&mut out, href.len() as u32);
+        out.extend_from_slice(href.as_bytes());
     }
     Ok(out)
 }
@@ -189,10 +329,16 @@ type Measure = unsafe extern "C" fn(*mut c_void, *const u8, usize, u32) -> i32;
 struct HostMeasure {
     callback: Measure,
     context: *mut c_void,
+    calls: Cell<u32>,
 }
 impl layout::TextMeasure for HostMeasure {
     fn width(&self, text: &str, font_px: u32) -> Result<u32, layout::Error> {
-        // SAFETY: bridge supplies synchronous callback and live context; Rust owns `text` for call duration.
+        let calls = self.calls.get();
+        if calls >= 50_000 {
+            return Err(layout::Error::Limit("host measure calls"));
+        }
+        self.calls.set(calls + 1);
+        // SAFETY: bridge supplies synchronous callback and live context; Rust owns the text.
         let width = unsafe { (self.callback)(self.context, text.as_ptr(), text.len(), font_px) };
         if !(0..=12000).contains(&width) {
             return Err(layout::Error::Limit("host measure"));
@@ -200,8 +346,24 @@ impl layout::TextMeasure for HostMeasure {
         Ok(width as u32)
     }
 }
-/// Writes a complete packet or returns zero. No pointer is retained across the call.
-///
+fn write_result(
+    result: Result<Result<Vec<u8>, &'static str>, Box<dyn std::any::Any + Send>>,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    let Ok(Ok(packet)) = result else {
+        return 0;
+    };
+    if packet.len() > capacity {
+        return 0;
+    }
+    // SAFETY: both public FFI callers validate their output capacity and require a writable nonoverlapping buffer.
+    unsafe {
+        std::ptr::copy_nonoverlapping(packet.as_ptr(), out, packet.len());
+    }
+    packet.len()
+}
+/// Writes a complete local packet or zero. No pointer is retained across the call.
 /// # Safety
 /// `out` must point to `capacity` writable bytes, not overlapping Rust state;
 /// callback/context must remain valid synchronously, and cannot unwind into Rust.
@@ -224,19 +386,71 @@ pub unsafe extern "C" fn sb_android_render(
     if out.is_null() || capacity == 0 || capacity > MAX_PACKET {
         return 0;
     }
-    let Ok(Ok(packet)) = std::panic::catch_unwind(|| {
-        render(page, width, height, &HostMeasure { callback, context })
-    }) else {
+    write_result(
+        std::panic::catch_unwind(|| {
+            render(
+                page,
+                width,
+                height,
+                &HostMeasure {
+                    callback,
+                    context,
+                    calls: Cell::new(0),
+                },
+            )
+        }),
+        out,
+        capacity,
+    )
+}
+/// Writes a complete remote static packet or zero. Input bytes are borrowed only synchronously.
+/// # Safety
+/// `input` must point to `length` readable bytes, `out` to `capacity` writable nonoverlapping bytes;
+/// callback/context must remain valid synchronously and cannot unwind into Rust.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_android_render_remote(
+    input: *const u8,
+    length: usize,
+    plain: u32,
+    width: u32,
+    height: u32,
+    callback: Option<Measure>,
+    context: *mut c_void,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    let Some(callback) = callback else {
         return 0;
     };
-    if packet.len() > capacity {
+    if input.is_null()
+        || length == 0
+        || length > MAX_DOCUMENT
+        || plain > 1
+        || out.is_null()
+        || capacity == 0
+        || capacity > MAX_PACKET
+    {
         return 0;
     }
-    // SAFETY: contract requires writable non-overlapping capacity; length checked above.
-    unsafe {
-        std::ptr::copy_nonoverlapping(packet.as_ptr(), out, packet.len());
-    }
-    packet.len()
+    // SAFETY: input pointer/length contract is enforced by the C bridge and bounded above.
+    let input = unsafe { std::slice::from_raw_parts(input, length) };
+    write_result(
+        std::panic::catch_unwind(|| {
+            render_remote(
+                input,
+                plain == 1,
+                width,
+                height,
+                &HostMeasure {
+                    callback,
+                    context,
+                    calls: Cell::new(0),
+                },
+            )
+        }),
+        out,
+        capacity,
+    )
 }
 
 #[cfg(test)]
@@ -254,7 +468,7 @@ mod tests {
     fn parse(packet: &[u8]) -> Vec<(u32, u32, String)> {
         assert_eq!(read(packet, 0), MAGIC);
         assert_eq!(read(packet, 4), VERSION);
-        let mut at = 28;
+        let mut at = 36;
         let mut commands = Vec::new();
         for _ in 0..read(packet, 24) {
             let len = read(packet, at + 32) as usize;
@@ -264,6 +478,10 @@ mod tests {
                 String::from_utf8(packet[at + 36..at + 36 + len].to_vec()).unwrap(),
             ));
             at += 36 + len;
+        }
+        for _ in 0..read(packet, 28) {
+            let len = read(packet, at) as usize;
+            at += 4 + len;
         }
         assert_eq!(at, packet.len());
         commands
@@ -383,5 +601,101 @@ mod tests {
             );
         }
         assert_eq!(b, [9u8; 32]);
+    }
+
+    fn links(packet: &[u8]) -> Vec<String> {
+        let mut at = 36;
+        for _ in 0..read(packet, 24) {
+            at += 36 + read(packet, at + 32) as usize;
+        }
+        let mut result = Vec::new();
+        for _ in 0..read(packet, 28) {
+            let n = read(packet, at) as usize;
+            at += 4;
+            result.push(std::str::from_utf8(&packet[at..at + n]).unwrap().into());
+            at += n;
+        }
+        assert_eq!(at, packet.len());
+        result
+    }
+    #[test]
+    fn remote_html_real_text_and_relative_links_inert_active_content() {
+        let page=br#"<!doctype html><html><head><style>body{color:#123456}</style><script>window.alert('never paint this')</script></head><body><h1>Example Domain</h1><p>Real static HTML text.</p><a href='../next?q=2'>Next page</a><a href='https://iana.org/domains/example'>Public page</a><a href='javascript:alert(1)'>No script</a><a href='local:home'>No local route</a><a href='https://example.com' onclick='alert(1)'>No handler</a></body></html>"#;
+        let packet = render_remote(page, false, 360, 600, &Measure).unwrap();
+        assert_eq!(read(&packet, 8), REMOTE);
+        let commands = parse(&packet);
+        let content = commands
+            .iter()
+            .filter(|(k, _, _)| *k == 2)
+            .map(|(_, _, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(content.contains("Example Domain") && content.contains("Real static HTML text"));
+        assert!(!content.contains("never paint this"));
+        let links = links(&packet);
+        assert_eq!(links, ["../next?q=2", "https://iana.org/domains/example"]);
+        assert!(
+            commands
+                .iter()
+                .any(|(k, id, s)| *k == 2 && *id == 1 && s.contains("Next"))
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|(k, id, s)| *k == 2 && *id == 0 && s.contains("No script"))
+        );
+    }
+    #[test]
+    fn remote_plain_escapes_markup_and_ffi_refuses_overflow() {
+        let text = b"A literal <script> and <a href='https://example.com'> text";
+        let packet = render_remote(text, true, 360, 600, &Measure).unwrap();
+        let content = parse(&packet)
+            .iter()
+            .map(|(_, _, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(content.contains("<script>"));
+        assert!(links(&packet).is_empty());
+        assert!(render_remote(&[0xff], false, 360, 600, &Measure).is_err());
+        assert!(render_remote(&vec![b'x'; MAX_DOCUMENT + 1], true, 360, 600, &Measure).is_err());
+        let mut out = [0xA5; 64];
+        let n = unsafe {
+            sb_android_render_remote(
+                text.as_ptr(),
+                text.len(),
+                1,
+                360,
+                600,
+                Some(host_measure),
+                std::ptr::null_mut(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        assert_eq!(n, 0);
+        assert_eq!(out, [0xA5; 64]);
+    }
+
+    #[test]
+    fn remote_base_disables_relative_links_and_css_limit_falls_back() {
+        let packet=render_remote(br#"<html><head><base href='https://other.example.org/path/'></head><body><h1>Page with base</h1><a href='relative'>Relative</a><a href='https://example.com/absolute'>Absolute</a></body></html>"#,false,360,600,&Measure).unwrap();
+        assert_eq!(read(&packet, 32) & 2, 2);
+        assert_eq!(links(&packet), ["https://example.com/absolute"]);
+        let mut html = String::from("<html><head>");
+        for _ in 0..6 {
+            html.push_str("<style>");
+            html.push_str(&"p{color:red}".repeat(2500));
+            html.push_str("</style>");
+        }
+        html.push_str("</head><body><p>Readable fallback</p></body></html>");
+        let packet = render_remote(html.as_bytes(), false, 360, 600, &Measure).unwrap();
+        assert_eq!(read(&packet, 32) & 1, 1);
+        assert!(
+            parse(&packet)
+                .iter()
+                .any(|(k, _, s)| *k == 2 && s.contains("Readable"))
+        );
+        let deep = "<div>".repeat(200) + "too deep" + &"</div>".repeat(200);
+        assert!(render_remote(deep.as_bytes(), false, 360, 600, &Measure).is_err());
     }
 }
