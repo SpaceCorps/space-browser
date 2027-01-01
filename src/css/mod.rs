@@ -233,6 +233,12 @@ pub fn query_basic(
     let Some(list) = selectors::parse_list(&tokens, &mut budget)? else {
         return Ok(None);
     };
+    // Keep the existing restricted trusted query API unchanged: its input
+    // allowlist excludes sibling combinators/structural pseudo-classes.
+    let ctx = selectors::MatchContext {
+        doc,
+        siblings: None,
+    };
     let mut result = Vec::new();
     for (index, node) in doc.nodes().iter().enumerate() {
         if !matches!(node.kind, crate::html::NodeKind::Element { .. }) {
@@ -240,7 +246,7 @@ pub fn query_basic(
         }
         let id = crate::html::NodeId::from_index(index as u32).expect("bounded DOM index");
         for selector in &list {
-            if selector.matches(doc, id, &mut budget)? {
+            if selector.matches(&ctx, id, &mut budget)? {
                 result.push(id);
                 break;
             }

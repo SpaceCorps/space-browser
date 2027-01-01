@@ -177,19 +177,17 @@ const CASES: &[Case] = &[
         Style("x", Color),
         "green",
     ),
-    gap(
+    pass(
         "css.adjacent-sibling",
         "<style>h1+p{color:green}</style><h1>Title</h1><p id=x>Text",
         Style("x", Color),
         "green",
-        "black",
     ),
-    gap(
+    pass(
         "css.first-child",
         "<style>p:first-child{color:green}</style><div><p id=x>Text</p></div>",
         Style("x", Color),
         "green",
-        "black",
     ),
     pass(
         "css.media-width",

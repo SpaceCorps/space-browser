@@ -10,6 +10,8 @@ pub struct Specificity(pub u32, pub u32, pub u32);
 enum Combinator {
     Descendant,
     Child,
+    Adjacent,
+    Subsequent,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttrOp {
@@ -24,6 +26,9 @@ enum AttrOp {
 #[derive(Clone, Debug)]
 enum Simple {
     Root,
+    FirstChild,
+    LastChild,
+    OnlyChild,
     Id(String),
     Class(String),
     Attribute {
@@ -67,7 +72,7 @@ impl Selector {
                 );
             for simple in &part.simples {
                 bytes = bytes.saturating_add(match simple {
-                    Simple::Root => 0,
+                    Simple::Root | Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => 0,
                     Simple::Id(s) | Simple::Class(s) => s.capacity(),
                     Simple::Attribute { name, value, .. } => {
                         name.capacity().saturating_add(value.capacity())
@@ -215,11 +220,17 @@ fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
                 }
                 Some(Kind::Colon) => {
                     c.next();
-                    if !c.ident().is_some_and(|v| v.eq_ignore_ascii_case("root")) {
+                    let Some(name) = c.ident() else {
                         return Ok(None);
-                    }
+                    };
                     specificity.1 = specificity.1.saturating_add(1);
-                    Simple::Root
+                    match name.to_ascii_lowercase().as_str() {
+                        "root" => Simple::Root,
+                        "first-child" => Simple::FirstChild,
+                        "last-child" => Simple::LastChild,
+                        "only-child" => Simple::OnlyChild,
+                        _ => return Ok(None),
+                    }
                 }
                 Some(Kind::Lbracket) => {
                     c.next();
@@ -252,6 +263,12 @@ fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
         if c.delim('>') {
             c.ws();
             combinators.push(Combinator::Child);
+        } else if c.delim('+') {
+            c.ws();
+            combinators.push(Combinator::Adjacent);
+        } else if c.delim('~') {
+            c.ws();
+            combinators.push(Combinator::Subsequent);
         } else if had_space {
             combinators.push(Combinator::Descendant);
         } else {
@@ -369,9 +386,70 @@ fn attr_match(
         AttrOp::Contains => !v.is_empty() && a.windows(v.len()).any(|x| eq(x, v, insensitive)),
     })
 }
+// Build only when a parsed selector needs sibling relations. Direct sibling
+// links come from the actual tree (not arena creation order: HTML recovery can
+// reparent nodes). Two compact NodeId-niche arrays, at most 8 MiB decimal.
+const MAX_SIBLING_NODES: usize = 1_000_000;
+pub(crate) struct SiblingIndex {
+    previous: Vec<Option<NodeId>>,
+    next: Vec<Option<NodeId>>,
+}
+impl SiblingIndex {
+    pub(crate) fn build(doc: &Document, b: &mut Budget) -> Result<Self, Error> {
+        let count = doc.nodes().len();
+        if count > MAX_SIBLING_NODES {
+            return Err(Error::Limit("sibling index nodes"));
+        }
+        b.work(count)?;
+        let mut previous = Vec::new();
+        let mut next = Vec::new();
+        previous
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Limit("sibling index allocation"))?;
+        next.try_reserve_exact(count)
+            .map_err(|_| Error::Limit("sibling index allocation"))?;
+        previous.resize(count, None);
+        next.resize(count, None);
+        for (i, node) in doc.nodes().iter().enumerate() {
+            if node.first_child.is_none() {
+                continue;
+            }
+            let Some(parent) = NodeId::from_index(i as u32) else {
+                return Err(Error::Limit("sibling index nodes"));
+            };
+            let mut last: Option<NodeId> = None;
+            for child in doc.children(parent) {
+                b.work(1)?;
+                if !matches!(
+                    doc.node(child).map(|n| &n.kind),
+                    Some(NodeKind::Element { .. })
+                ) {
+                    continue;
+                }
+                previous[child.index() as usize] = last;
+                if let Some(p) = last {
+                    next[p.index() as usize] = Some(child);
+                }
+                last = Some(child);
+            }
+        }
+        Ok(Self { previous, next })
+    }
+    fn previous(&self, id: NodeId) -> Option<NodeId> {
+        self.previous.get(id.index() as usize).copied().flatten()
+    }
+    fn next(&self, id: NodeId) -> Option<NodeId> {
+        self.next.get(id.index() as usize).copied().flatten()
+    }
+}
+pub(crate) struct MatchContext<'a> {
+    pub doc: &'a Document,
+    pub siblings: Option<&'a SiblingIndex>,
+}
 impl Compound {
-    fn matches(&self, doc: &Document, id: NodeId, b: &mut Budget) -> Result<bool, Error> {
+    fn matches(&self, ctx: &MatchContext<'_>, id: NodeId, b: &mut Budget) -> Result<bool, Error> {
         b.work(1)?;
+        let doc = ctx.doc;
         let Some(NodeKind::Element { name, attributes }) = doc.node(id).map(|n| &n.kind) else {
             return Ok(false);
         };
@@ -395,6 +473,22 @@ impl Compound {
                 }
                 Simple::Root => {
                     if id != doc.html() {
+                        return Ok(false);
+                    }
+                }
+                Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => {
+                    let Some(siblings) = ctx.siblings else {
+                        return Ok(false);
+                    };
+                    let matched = match simple {
+                        Simple::FirstChild => siblings.previous(id).is_none(),
+                        Simple::LastChild => siblings.next(id).is_none(),
+                        Simple::OnlyChild => {
+                            siblings.previous(id).is_none() && siblings.next(id).is_none()
+                        }
+                        _ => unreachable!(),
+                    };
+                    if !matched {
                         return Ok(false);
                     }
                 }
@@ -434,6 +528,19 @@ fn parent(doc: &Document, id: NodeId) -> Option<NodeId> {
     matches!(doc.node(p)?.kind, NodeKind::Element { .. }).then_some(p)
 }
 impl Selector {
+    pub(crate) fn needs_siblings(&self) -> bool {
+        self.combinators
+            .iter()
+            .any(|c| matches!(c, Combinator::Adjacent | Combinator::Subsequent))
+            || self.parts.iter().any(|part| {
+                part.simples.iter().any(|s| {
+                    matches!(
+                        s,
+                        Simple::FirstChild | Simple::LastChild | Simple::OnlyChild
+                    )
+                })
+            })
+    }
     pub(crate) fn key(&self) -> Key {
         let c = self.parts.last().unwrap();
         if let Some(id) = c.simples.iter().find_map(|s| {
@@ -461,14 +568,21 @@ impl Selector {
     }
     pub(crate) fn matches(
         &self,
-        doc: &Document,
+        ctx: &MatchContext<'_>,
         id: NodeId,
         b: &mut Budget,
     ) -> Result<bool, Error> {
-        self.at(doc, self.parts.len() - 1, id, b)
+        self.at(ctx, self.parts.len() - 1, id, b)
     }
-    fn at(&self, doc: &Document, index: usize, id: NodeId, b: &mut Budget) -> Result<bool, Error> {
-        if !self.parts[index].matches(doc, id, b)? {
+    fn at(
+        &self,
+        ctx: &MatchContext<'_>,
+        index: usize,
+        id: NodeId,
+        b: &mut Budget,
+    ) -> Result<bool, Error> {
+        let doc = ctx.doc;
+        if !self.parts[index].matches(ctx, id, b)? {
             return Ok(false);
         }
         if index == 0 {
@@ -477,17 +591,38 @@ impl Selector {
         match self.combinators[index - 1] {
             Combinator::Child => {
                 if let Some(p) = parent(doc, id) {
-                    self.at(doc, index - 1, p, b)
+                    self.at(ctx, index - 1, p, b)
                 } else {
                     Ok(false)
                 }
+            }
+            Combinator::Adjacent => {
+                if let Some(p) = ctx.siblings.and_then(|s| s.previous(id)) {
+                    self.at(ctx, index - 1, p, b)
+                } else {
+                    Ok(false)
+                }
+            }
+            Combinator::Subsequent => {
+                let Some(siblings) = ctx.siblings else {
+                    return Ok(false);
+                };
+                let mut prev = siblings.previous(id);
+                while let Some(p) = prev {
+                    b.work(1)?;
+                    if self.at(ctx, index - 1, p, b)? {
+                        return Ok(true);
+                    }
+                    prev = siblings.previous(p);
+                }
+                Ok(false)
             }
             Combinator::Descendant => {
                 let mut ancestor = parent(doc, id);
                 while let Some(p) = ancestor {
                     b.work(1)?;
                     // Backtrack across matching ancestors: the nearest match may fail a prior child combinator.
-                    if self.at(doc, index - 1, p, b)? {
+                    if self.at(ctx, index - 1, p, b)? {
                         return Ok(true);
                     }
                     ancestor = parent(doc, p);
