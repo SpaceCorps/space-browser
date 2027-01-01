@@ -164,6 +164,49 @@ impl Renderer {
         policy: Policy,
         budgets: Budgets,
     ) -> Result<Self, Error> {
+        let init = Command::Init {
+            html: fixture.html,
+            turn_ms: budgets.engine_turn.as_millis() as u64,
+        };
+        Self::spawn_inner(
+            worker_path,
+            fixture.frame,
+            fixture.navigation,
+            fixture.name,
+            policy,
+            budgets,
+            init,
+        )
+    }
+    pub(crate) fn spawn_interactive(
+        worker_path: &Path,
+        frame: u64,
+        navigation: u64,
+        policy: Policy,
+    ) -> Result<Self, Error> {
+        Self::spawn_inner(
+            worker_path,
+            frame,
+            navigation,
+            protocol::COUNTER_FIXTURE.into(),
+            policy,
+            Budgets {
+                request: Duration::from_secs(1),
+                engine_turn: Duration::from_millis(100),
+            },
+            Command::InitInteractive {},
+        )
+    }
+    fn spawn_inner(
+        worker_path: &Path,
+        frame: u64,
+        navigation: u64,
+        name: String,
+        policy: Policy,
+        budgets: Budgets,
+        init: Command,
+    ) -> Result<Self, Error> {
+        let interactive = matches!(&init, Command::InitInteractive {});
         if policy != Policy::TrustedLocalFixture {
             return Err(Error::UnsupportedSandbox);
         }
@@ -171,12 +214,14 @@ impl Renderer {
             return Err(Error::InvalidBudget);
         }
         let token = Token {
-            frame: fixture.frame,
-            navigation: fixture.navigation,
-            fixture: fixture.name,
+            frame,
+            navigation,
+            fixture: name,
             session: next()?,
         };
-        if token.key().is_none() || fixture.html.len() > protocol::MAX_HTML {
+        if token.key().is_none()
+            || matches!(&init, Command::Init { html, .. } if html.len() > protocol::MAX_HTML)
+        {
             return Err(Error::InvalidFixture);
         }
         let exe = worker_path
@@ -248,15 +293,15 @@ impl Renderer {
             .map_err(|_| Error::Spawn)?;
         r.threads.push(reader);
         // Startup parse/engine creation gets a fixed bounded maximum, separate from each evaluation.
-        let answer = r.exchange(
-            Command::Init {
-                html: fixture.html,
-                turn_ms: budgets.engine_turn.as_millis() as u64,
-            },
-            Duration::from_secs(5),
-        )?;
-        match answer {
-            Answer::Ready { diagnostics }
+        let answer = r.exchange(init, Duration::from_secs(5))?;
+        let diagnostics = match answer {
+            Answer::Ready { diagnostics } if !interactive => diagnostics,
+            Answer::InteractiveReady { diagnostics } if interactive => diagnostics,
+            Answer::Failed { fault } => return Err(Error::Remote(fault)),
+            _ => return Err(Error::Protocol),
+        };
+        match diagnostics {
+            diagnostics
                 if diagnostics.pid == r.pid().ok_or(Error::Protocol)?
                     && !diagnostics.unexpected_environment
                     && diagnostics.empty_cwd
@@ -265,9 +310,11 @@ impl Renderer {
                 r.ready = Some(diagnostics);
                 Ok(r)
             }
-            Answer::Failed { fault } => Err(Error::Remote(fault)),
             _ => Err(Error::Protocol),
         }
+    }
+    pub(crate) fn paint_identity(&self) -> (u64, u64, u64) {
+        (self.token.frame, self.token.navigation, self.token.session)
     }
     pub fn cancellation(&self) -> Cancellation {
         self.cancel.clone()
@@ -319,7 +366,11 @@ impl Renderer {
             Err(e) => Err(e),
         }
     }
-    fn exchange(&mut self, command: Command, timeout: Duration) -> Result<Answer, Error> {
+    pub(crate) fn exchange(
+        &mut self,
+        command: Command,
+        timeout: Duration,
+    ) -> Result<Answer, Error> {
         if self.cancel.cancelled() {
             self.terminate();
             return Err(Error::Cancelled);
@@ -419,13 +470,13 @@ impl Renderer {
             Err(e) => Err(e),
         }
     }
-    fn terminate(&mut self) {
+    pub(crate) fn terminate(&mut self) {
         // Drop channels first so even a worker flooding stdout cannot leave a join blocked on send.
         self.tx.take();
         self.rx.take();
         if let Some(job) = self.job.take() {
             job.terminate();
-            drop(job)
+            // The owned handle leaves scope here before direct-child cleanup.
         }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();

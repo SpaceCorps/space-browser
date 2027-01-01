@@ -9,6 +9,17 @@ pub const MAX_FRAME: usize = 512 * 1024;
 pub const MAX_HTML: usize = 64 * 1024;
 pub const MAX_SOURCE: usize = 64 * 1024;
 pub const MAX_TURNS: u64 = 128;
+pub const INTERACTIVE_TURNS: u64 = 32;
+pub const MAX_RECEIPT: usize = 128 * 1024;
+/// The only interactive document accepted by both compiled host and worker.
+pub const COUNTER_FIXTURE: &str = "bundled-counter-v1";
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextEdit {
+    pub node: u32,
+    pub expected: String,
+    pub replacement: String,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Token {
@@ -43,6 +54,8 @@ pub struct Request {
 pub enum Command {
     Init { html: String, turn_ms: u64 },
     Eval { source: String },
+    InitInteractive {},
+    FixtureClick { revision: u64, node: u32 },
     Stop {},
 }
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -120,6 +133,8 @@ pub struct Response {
 pub enum Answer {
     Ready { diagnostics: Ready },
     Value { output: Output },
+    InteractiveReady { diagnostics: Ready },
+    TextReceipt { revision: u64, edits: Vec<TextEdit> },
     Failed { fault: Fault },
     Closed {},
 }
