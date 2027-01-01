@@ -368,7 +368,9 @@ mod tests {
             .commands()
             .iter()
             .filter_map(|c| match c.kind {
-                DrawKind::Text { content, .. } => display.text(content),
+                DrawKind::Text { content, .. } | DrawKind::GradientText { content, .. } => {
+                    display.text(content)
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()

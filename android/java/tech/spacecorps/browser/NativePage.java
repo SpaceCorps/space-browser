@@ -2,6 +2,8 @@ package tech.spacecorps.browser;
 
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.LinearGradient;
+import android.graphics.Shader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -13,7 +15,7 @@ import java.io.IOException;
 
 final class NativePage {
     static final int MAX_PACKET = 1024 * 1024;
-    static final int MAX_COMMANDS = 4096, MAX_LINKS=256, MAX_IMAGES=16, MAX_EXTENT=32000, REMOTE=4;
+    static final int MAX_COMMANDS = 4096, MAX_LINKS=256, MAX_IMAGES=16, MAX_GRADIENT_COMMANDS=GradientWire.MAX_COMMANDS, MAX_EXTENT=32000, REMOTE=4;
     // Layout can run on a bounded worker, and every thread owns its own Paint metrics.
     private static final ThreadLocal<Paint> METRICS = new ThreadLocal<Paint>() { @Override protected Paint initialValue(){return textPaint();} };
     static { System.loadLibrary("space_browser_android"); }
@@ -47,11 +49,21 @@ final class NativePage {
     static final class Command {
         final int kind, x, y, width, height, color, size, destination;
         final String text;
+        final LinearGradient gradient;
         Command(ByteBuffer bytes,int linkCount) {
             kind=bytes.getInt(); x=bytes.getInt(); y=bytes.getInt(); width=bytes.getInt(); height=bytes.getInt(); color=bytes.getInt(); size=bytes.getInt(); destination=bytes.getInt();
             int length=bytes.getInt();
-            if (kind<1||kind>4||x< -MAX_EXTENT||x>MAX_EXTENT||y< -MAX_EXTENT||y>MAX_EXTENT||width<0||width>MAX_EXTENT||height<0||height>MAX_EXTENT||size<0||size>512||destination<0||destination>linkCount||length<0||length>4096||length>bytes.remaining()||(kind==2&&size==0)||(kind==4&&(length==0||length>SafeHttps.MAX_URL||size!=0||width==0||height==0))) throw new IllegalArgumentException("Invalid paint command");
-            byte[] data=new byte[length]; bytes.get(data); text=new String(data, StandardCharsets.UTF_8);
+            if (kind<1||kind>5||x< -MAX_EXTENT||x>MAX_EXTENT||y< -MAX_EXTENT||y>MAX_EXTENT||width<0||width>MAX_EXTENT||height<0||height>MAX_EXTENT||size<0||size>512||destination<0||destination>linkCount||length<0||length>(kind==5?GradientWire.MAX_DESCRIPTOR+GradientWire.MAX_TEXT:4096)||length>bytes.remaining()||((kind==2||kind==5)&&size==0)||(kind==5&&(width==0||height==0))||(kind==4&&(length==0||length>SafeHttps.MAX_URL||size!=0||width==0||height==0))) throw new IllegalArgumentException("Invalid paint command");
+            int contentLength=length;
+            LinearGradient shader=null;
+            if(kind==5){
+                if(color!=0xffffffff)throw new IllegalArgumentException("Invalid gradient color");
+                GradientWire.Ramp ramp=GradientWire.parse(bytes,length,MAX_EXTENT);
+                contentLength=ramp.textBytes;
+                shader=new LinearGradient(ramp.x1,ramp.y1,ramp.x2,ramp.y2,ramp.colors,ramp.offsets,Shader.TileMode.CLAMP);
+            }
+            gradient=shader;
+            byte[] data=new byte[contentLength]; bytes.get(data); text=new String(data, StandardCharsets.UTF_8);
         }
         boolean contains(float px, float py) { return px>=x && px<x+width && py>=y && py<y+height; }
     }
@@ -60,18 +72,18 @@ final class NativePage {
         final List<Command> commands;
         final List<Integer> imageIndices;
         final List<String> destinations;
-        final boolean basicStyle,baseRestricted,positioningFallback,inlineFallback;
+        final boolean basicStyle,baseRestricted,positioningFallback,inlineFallback,gradientFallback;
         final int linkedApplied;
         Frame(byte[] packet, int expectedPage, int expectedWidth, int expectedHeight) {
             if(packet==null||packet.length<36||packet.length>MAX_PACKET) throw new IllegalArgumentException("No supported Rust page content or preview limit exceeded.");
             ByteBuffer bytes=ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
-            if(bytes.getInt()!=0x53424131||bytes.getInt()!=3) throw new IllegalArgumentException("Unsupported paint packet");
+            if(bytes.getInt()!=0x53424131||bytes.getInt()!=4) throw new IllegalArgumentException("Unsupported paint packet");
             page=bytes.getInt(); width=bytes.getInt(); viewportHeight=bytes.getInt(); pageHeight=bytes.getInt(); int count=bytes.getInt(),linkCount=bytes.getInt(),flags=bytes.getInt();
-            if(page!=expectedPage||width!=expectedWidth||viewportHeight!=expectedHeight||pageHeight<viewportHeight||pageHeight>MAX_EXTENT||count<1||count>MAX_COMMANDS||linkCount<0||linkCount>MAX_LINKS||(flags&~63)!=0) throw new IllegalArgumentException("Invalid paint header");
-            basicStyle=(flags&1)!=0;baseRestricted=(flags&2)!=0;linkedApplied=(flags>>>2)&3;positioningFallback=(flags&16)!=0;inlineFallback=(flags&32)!=0;
+            if(page!=expectedPage||width!=expectedWidth||viewportHeight!=expectedHeight||pageHeight<viewportHeight||pageHeight>MAX_EXTENT||count<1||count>MAX_COMMANDS||linkCount<0||linkCount>MAX_LINKS||(flags&~127)!=0) throw new IllegalArgumentException("Invalid paint header");
+            basicStyle=(flags&1)!=0;baseRestricted=(flags&2)!=0;linkedApplied=(flags>>>2)&3;positioningFallback=(flags&16)!=0;inlineFallback=(flags&32)!=0;gradientFallback=(flags&64)!=0;
             if(linkedApplied>SafeHttps.MAX_CSS_REQUESTS||(basicStyle&&linkedApplied!=0)||(page!=REMOTE&&linkedApplied!=0))throw new IllegalArgumentException("Invalid linked stylesheet receipt");
             ArrayList<Command> list=new ArrayList<>(count);
-            ArrayList<Integer> imageIds=new ArrayList<>();for(int i=0;i<count;i++) { if(bytes.remaining()<36) throw new IllegalArgumentException("Truncated paint packet"); Command c=new Command(bytes,linkCount);if(c.kind==4){if(page!=REMOTE||imageIds.size()>=MAX_IMAGES)throw new IllegalArgumentException("Invalid image candidate count");imageIds.add(i);}list.add(c); }
+            ArrayList<Integer> imageIds=new ArrayList<>();int gradients=0;for(int i=0;i<count;i++) { if(bytes.remaining()<36) throw new IllegalArgumentException("Truncated paint packet"); if(bytes.getInt(bytes.position())==5&&gradients>=MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit"); Command c=new Command(bytes,linkCount);if(c.kind==4){if(page!=REMOTE||imageIds.size()>=MAX_IMAGES)throw new IllegalArgumentException("Invalid image candidate count");imageIds.add(i);}if(c.kind==5&&++gradients>MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit");list.add(c); }
             ArrayList<String> links=new ArrayList<>(linkCount);
             for(int i=0;i<linkCount;i++){if(bytes.remaining()<4)throw new IllegalArgumentException("Truncated link table");int n=bytes.getInt();if(n<1||n>SafeHttps.MAX_URL||n>bytes.remaining())throw new IllegalArgumentException("Invalid link length");byte[] data=new byte[n];bytes.get(data);links.add(new String(data,StandardCharsets.UTF_8));}
             if(bytes.hasRemaining()) throw new IllegalArgumentException("Trailing paint data");

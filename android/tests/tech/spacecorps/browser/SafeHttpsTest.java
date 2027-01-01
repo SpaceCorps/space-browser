@@ -11,6 +11,12 @@ public final class SafeHttpsTest {
     private static void deny(String address){try{SafeHttps.address(address);throw new AssertionError("accepted "+address);}catch(SafeHttps.Refused expected){}}
     private static byte[] latin(String text){return text.getBytes(StandardCharsets.ISO_8859_1);}
     private static void denyWire(String wire) throws Exception {try{SafeHttps.testResponse(SafeHttps.address("example.com"),latin(wire));throw new AssertionError("accepted invalid HTTP framing");}catch(IOException expected){}}
+    private static java.nio.ByteBuffer gradientWire(){
+        return java.nio.ByteBuffer.allocate(61).order(java.nio.ByteOrder.LITTLE_ENDIAN).putDouble(0).putDouble(0).putDouble(100).putDouble(20).putInt(3).putInt(0).putInt(0xff123456).putInt(45000).putInt(0xff57d6a0).putInt(100000).putInt(0xffdaeeff).put((byte)'X');
+    }
+    private static void denyGradient(java.nio.ByteBuffer b,int length){
+        b.position(0);try{GradientWire.parse(b,length,32000);throw new AssertionError("Invalid gradient descriptor accepted");}catch(IllegalArgumentException expected){}
+    }
     public static void main(String[] args) throws Exception {
         URI base=SafeHttps.address("Example.COM/a/b?old=1");
         check(base.toString().equals("https://example.com/a/b?old=1"),"canonical HTTPS");
@@ -43,6 +49,15 @@ public final class SafeHttpsTest {
         byte[] fullCss=new byte[SafeHttps.MAX_CSS];Arrays.fill(fullCss,(byte)' ');ByteArrayOutputStream fullWire=new ByteArrayOutputStream();fullWire.write(latin("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: "+fullCss.length+"\r\n\r\n"));fullWire.write(fullCss);check(Arrays.equals(SafeHttps.testCssResponse(fullWire.toByteArray()),fullCss),"CSS exact 64 KiB boundary");
         check(SafeHttps.testResponse(uri,latin("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: style-src 'none'\r\nContent-Length: 3\r\n\r\n<p>")).csp,"CSP automatic resource denial signal");
         ByteArrayOutputStream larger=new ByteArrayOutputStream();try(GZIPOutputStream zip=new GZIPOutputStream(larger)){zip.write(new byte[SafeHttps.MAX_CSS+1]);}ByteArrayOutputStream cssWire=new ByteArrayOutputStream();cssWire.write(latin("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Encoding: gzip\r\nContent-Length: "+larger.size()+"\r\n\r\n"));larger.writeTo(cssWire);try{SafeHttps.testCssResponse(cssWire.toByteArray());throw new AssertionError("CSS gzip decoded cap bypass");}catch(IOException expected){}
+        java.nio.ByteBuffer g=gradientWire();g.position(0);GradientWire.Ramp ramp=GradientWire.parse(g,61,32000);
+        check(ramp.colors.length==3&&ramp.colors[1]==0xff57d6a0&&ramp.offsets[1]==0.45f&&ramp.textBytes==1&&g.get()==(byte)'X',"exact gradient descriptor and text boundary");
+        denyGradient(gradientWire().putInt(32,9),61);
+        denyGradient(gradientWire().putDouble(0,Double.NaN),61);
+        denyGradient(gradientWire().putDouble(16,0).putDouble(24,0),61);
+        denyGradient(gradientWire().putInt(44,-1),61);
+        denyGradient(gradientWire().putInt(48,0x0057d6a0),61);
+        denyGradient(gradientWire(),59);
+        denyGradient(gradientWire(),62);
         check(ImageRetention.overlaps(0,0,40,40,0,0,40,40),"fully covered candidate");
         check(ImageRetention.overlaps(-10,0,40,40,25,0,40,40),"partial ambiguous overlap");
         check(!ImageRetention.overlaps(0,0,40,40,40,0,40,40)&&!ImageRetention.overlaps(0,0,0,40,0,0,40,40),"exclusive edge and empty paint");

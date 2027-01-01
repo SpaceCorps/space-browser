@@ -349,7 +349,12 @@ mod tests {
         let v = b
             .display()
             .visible(b.scroll())
-            .find(|v| matches!(v.command.kind, layout::DrawKind::Text { .. }))
+            .find(|v| {
+                matches!(
+                    v.command.kind,
+                    layout::DrawKind::Text { .. } | layout::DrawKind::GradientText { .. }
+                )
+            })
             .unwrap();
         let r = b.geometry().content_pixels(v.clip);
         b.click(r.x + 1, r.y + 1).unwrap();

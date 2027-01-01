@@ -396,6 +396,14 @@ impl Session {
             } => {
                 json!({"type":"text","text":shortened(self.paint.text(content).unwrap_or(""),384),"rgba":[color.0,color.1,color.2,color.3],"font_px":font_px})
             }
+            DrawKind::GradientText {
+                content,
+                font_px,
+                owner,
+            } => {
+                let gradient=self.paint.gradient(owner).map(|g|json!({"angle_mdeg":g.ramp.angle_mdeg(),"stops":g.ramp.stops().iter().map(|s|json!({"offset":s.offset,"rgba":s.rgba})).collect::<Vec<_>>()}));
+                json!({"type":"gradient_text","text":shortened(self.paint.text(content).unwrap_or(""),384),"font_px":font_px,"gradient":gradient})
+            }
             DrawKind::ImagePlaceholder { .. } => json!({"type":"image_placeholder"}),
         };
         json!({"node":draw.node.index(),"rect":rect(item.viewport_rect),"clip":rect(item.clip),"paint":kind})
@@ -479,7 +487,10 @@ impl Session {
                     .visible(self.scroll)
                     .filter(|i| {
                         name != "browser.visible_text"
-                            || matches!(i.command.kind, DrawKind::Text { .. })
+                            || matches!(
+                                i.command.kind,
+                                DrawKind::Text { .. } | DrawKind::GradientText { .. }
+                            )
                     })
                     .skip(off)
                     .take(lim + 1)
