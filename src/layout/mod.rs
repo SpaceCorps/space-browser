@@ -1281,14 +1281,21 @@ impl Engine<'_> {
         }
         Ok(())
     }
-    fn visit(&mut self, depth: usize) -> Result<(), Error> {
-        if depth > self.limits.max_depth {
+    fn check_visits(&self, count: usize, depth: usize) -> Result<(), Error> {
+        if count > 0 && depth > self.limits.max_depth {
             return Err(Error::Limit("layout depth"));
         }
+        self.out
+            .stats
+            .visited_nodes
+            .checked_add(count)
+            .filter(|&n| n <= self.limits.max_nodes)
+            .ok_or(Error::Limit("layout nodes"))?;
+        Ok(())
+    }
+    fn visit(&mut self, depth: usize) -> Result<(), Error> {
+        self.check_visits(1, depth)?;
         self.out.stats.visited_nodes += 1;
-        if self.out.stats.visited_nodes > self.limits.max_nodes {
-            return Err(Error::Limit("layout nodes"));
-        }
         Ok(())
     }
     fn node(
@@ -1380,7 +1387,19 @@ impl Engine<'_> {
         &mut self,
         id: NodeId,
         style: TextStyle,
+        depth: usize,
     ) -> Result<Option<u32>, Error> {
+        // Only direct children are examined, never a recursive speculative layout.
+        // Check the next level before inspecting it, just as ordinary flow will.
+        if self
+            .doc
+            .node(id)
+            .ok_or(Error::InvalidDom)?
+            .first_child
+            .is_some()
+        {
+            self.check_visits(1, depth + 1)?;
+        }
         let mut text = None;
         for child in self.doc.children(id) {
             match &self.doc.node(child).ok_or(Error::InvalidDom)?.kind {
@@ -1471,6 +1490,10 @@ impl Engine<'_> {
         if count > MAX_FLEX_ITEMS || self.active_flex_items + count > MAX_ACTIVE_FLEX_ITEMS {
             return Ok(false);
         }
+        // Verify all direct children, including text/hidden/comment nodes that
+        // produce no flex item, before any intrinsic preflight. If we fall
+        // back, normal flow performs its own visits; do not charge twice.
+        self.check_visits(count, depth + 1)?;
         let mut plan = Vec::new();
         plan.try_reserve_exact(count)
             .map_err(|_| Error::Limit("flex plan allocation"))?;
@@ -1530,7 +1553,8 @@ impl Engine<'_> {
                     if width.is_none()
                         && (axis == FlexAxis::Row || !matches!(align, FlexAlign::Stretch))
                     {
-                        let Some(w) = self.simple_item_intrinsic(child, child_style)? else {
+                        let Some(w) = self.simple_item_intrinsic(child, child_style, depth + 1)?
+                        else {
                             return Ok(false);
                         };
                         Some(w)
@@ -1545,6 +1569,9 @@ impl Engine<'_> {
                 intrinsic_content: intrinsic,
             });
         }
+        // The plan is accepted. Count each direct child exactly once, not
+        // just painted flex items. Descendants are counted by their real layout.
+        self.out.stats.visited_nodes += count;
         // Keep both temporary vectors bounded across nested flex containers.
         self.active_flex_items += count;
         let gap = self
@@ -1600,7 +1627,6 @@ impl Engine<'_> {
         let mut used = 0;
         let mut cross = 0;
         for item in plan {
-            self.visit(depth + 1)?;
             let id = item.node;
             let node = self.doc.node(id).ok_or(Error::InvalidDom)?;
             let start = self.out.commands.len();

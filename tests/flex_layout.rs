@@ -414,3 +414,58 @@ fn bounded_flex_plan_and_unsupported_anonymous_runs_fall_back_without_partial_pa
         }
     );
 }
+
+#[test]
+fn skipped_flex_children_keep_normal_visit_and_depth_budgets() {
+    let skipped = "<!--x--><span hidden>unvisited descendant</span> \n ".repeat(16);
+    let flex = format!(
+        "<body style='margin:0'><div style='display:flex'><div>Visible</div>{skipped}</div>"
+    );
+    let normal = flex.replace("display:flex", "display:block");
+    let render_bounded = |markup: &str, depth: usize| {
+        let doc = parse(markup);
+        let style = css::compute(&doc, &[], css::Limits::default()).unwrap();
+        layout::layout(
+            &doc,
+            &style,
+            Viewport {
+                width: 360,
+                height: 640,
+            },
+            layout::Limits {
+                max_nodes: doc.nodes().len(),
+                max_depth: depth,
+                ..Default::default()
+            },
+        )
+    };
+    let a = render_bounded(&flex, 32).unwrap();
+    let b = render_bounded(&normal, 32).unwrap();
+    assert_eq!(a.stats().visited_nodes, b.stats().visited_nodes);
+    // A flex containing only ignored children must reject exactly as a block
+    // when visiting their depth is out of budget.
+    for display in ["flex", "block"] {
+        let markup = format!(
+            "<body><div style='display:{display}'><!--ignored--><span hidden>hidden</span> </div>"
+        );
+        assert!(
+            matches!(
+                render_bounded(&markup, 3),
+                Err(layout::Error::Limit("layout depth"))
+            ),
+            "{display}"
+        );
+    }
+    // A successful plan counts direct children before descending into an
+    // intrinsic text item, and fallbacks still count through ordinary flow.
+    assert!(matches!(
+        render_bounded(&flex, 4),
+        Err(layout::Error::Limit("layout depth"))
+    ));
+    let fallback = flex.replace("display:flex", "display:flex;flex-wrap:wrap");
+    let fallback_paint = render_bounded(&fallback, 32).unwrap();
+    assert_eq!(
+        fallback_paint.stats().visited_nodes,
+        b.stats().visited_nodes
+    );
+}
