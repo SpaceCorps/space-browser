@@ -18,14 +18,26 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Arrays;
+import java.security.MessageDigest;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Separate emulator-only fixture APK. No production debug entry point. */
 public final class DecoderInstrumentation extends Instrumentation {
     private static final byte[] PNG={(byte)137,(byte)80,(byte)78,(byte)71,(byte)13,(byte)10,(byte)26,(byte)10,(byte)0,(byte)0,(byte)0,(byte)13,(byte)73,(byte)72,(byte)68,(byte)82,(byte)0,(byte)0,(byte)0,(byte)1,(byte)0,(byte)0,(byte)0,(byte)1,(byte)8,(byte)2,(byte)0,(byte)0,(byte)0,(byte)144,(byte)119,(byte)83,(byte)222,(byte)0,(byte)0,(byte)0,(byte)12,(byte)73,(byte)68,(byte)65,(byte)84,(byte)120,(byte)156,(byte)99,(byte)248,(byte)207,(byte)192,(byte)0,(byte)0,(byte)3,(byte)1,(byte)1,(byte)0,(byte)201,(byte)254,(byte)146,(byte)239,(byte)0,(byte)0,(byte)0,(byte)0,(byte)73,(byte)69,(byte)78,(byte)68,(byte)174,(byte)66,(byte)96,(byte)130};
-    private static final byte[] WIDE={(byte)137,(byte)80,(byte)78,(byte)71,(byte)13,(byte)10,(byte)26,(byte)10,(byte)0,(byte)0,(byte)0,(byte)13,(byte)73,(byte)72,(byte)68,(byte)82,(byte)0,(byte)0,(byte)2,(byte)1,(byte)0,(byte)0,(byte)0,(byte)1,(byte)8,(byte)2,(byte)0,(byte)0,(byte)0,(byte)200,(byte)27,(byte)234,(byte)31,(byte)0,(byte)0,(byte)0,(byte)22,(byte)73,(byte)68,(byte)65,(byte)84,(byte)120,(byte)156,(byte)99,(byte)248,(byte)207,(byte)192,(byte)48,(byte)138,(byte)70,(byte)209,(byte)40,(byte)26,(byte)69,(byte)163,(byte)104,(byte)100,(byte)34,(byte)0,(byte)90,(byte)46,(byte)255,(byte)15,(byte)9,(byte)30,(byte)215,(byte)71,(byte)0,(byte)0,(byte)0,(byte)0,(byte)73,(byte)69,(byte)78,(byte)68,(byte)174,(byte)66,(byte)96,(byte)130};
+    private static byte[] asset(Context context,String name)throws IOException{
+        try(InputStream in=context.getAssets().open(name);ByteArrayOutputStream out=new ByteArrayOutputStream()){
+            byte[] buf=new byte[8192];
+            for(int n;(n=in.read(buf))!=-1;){
+                if(n>DecodeWire.MAX_INPUT-out.size())throw new IOException("Fixture encoded limit");
+                out.write(buf,0,n);
+            }
+            return out.toByteArray();
+        }
+    }
     @Override public void onCreate(Bundle args){super.onCreate(args);start();}
     private static void require(boolean value,String what){if(!value)throw new AssertionError(what);}
     private static void denied(Throwing call,String reason)throws Exception{
@@ -90,12 +102,24 @@ public final class DecoderInstrumentation extends Instrumentation {
             require(Arrays.equals(expectedPath,first.canaryPathDigest),"Worker private fixture path identity mismatch");
             require(DecodeWire.fixtureDenied(expectedPath,first.canaryPathDigest,first.flags),"Decoder private fixture denial unproven");
             String canaryOutcome=(first.flags&DecodeWire.PRIVATE_CANARY_DENIED)!=0?"access-denied":"not-visible-in-isolated-mount";
-            require(first.frame.width==1&&first.frame.height==1&&Arrays.equals(first.frame.rgba,new byte[]{(byte)255,0,0,(byte)255}),"Wrong actual Rust pixels");
-            require(first.encodedBytes==PNG.length&&first.decodedBytes==4&&first.pipeBytes==PNG.length+DecodeWire.HEADER+12&&first.elapsedMs>=0&&first.elapsedMs<=6000,"Incorrect decode accounting");
+            require(first.frame.sourceWidth==1&&first.frame.sourceHeight==1&&first.frame.width==1&&first.frame.height==1&&Arrays.equals(first.frame.rgba,new byte[]{(byte)255,0,0,(byte)255}),"Wrong actual Rust pixels");
+            require(first.encodedBytes==PNG.length&&first.decodedBytes==4&&first.pipeBytes==PNG.length+DecodeWire.HEADER+20&&first.elapsedMs>=0&&first.elapsedMs<=6000,"Incorrect decode accounting");
             denied(()->DecodeBroker.decode(c,1,Arrays.copyOf(PNG,35),2,()->2,6000),"Raster rejected");
             denied(()->DecodeBroker.decode(c,2,PNG,3,()->3,6000),"Raster rejected");
-            denied(()->DecodeBroker.decode(c,1,WIDE,9,()->9,6000),"Raster rejected");
-            denied(()->new DecodeWire.PixelFrame(new byte[12]),"Invalid RGBA dimensions");
+            byte[] wide=asset(getContext(),"synthetic-over-width.png"),many=asset(getContext(),"synthetic-over-pixels.png");
+            denied(()->DecodeBroker.decode(c,1,wide,9,()->9,6000),"Raster rejected");
+            denied(()->DecodeBroker.decode(c,1,many,11,()->11,6000),"Raster rejected");
+            denied(()->new DecodeWire.PixelFrame(new byte[20]),"Invalid RGBA dimensions");
+            byte[] largeBytes=asset(getContext(),"synthetic-1180x760.webp");
+            DecodeBroker.Result large=DecodeBroker.decode(c,3,largeBytes,12,()->12,6000);
+            require(large.frame.sourceWidth==1180&&large.frame.sourceHeight==760&&large.frame.width==512&&large.frame.height==329,"Wrong bounded source scale");
+            require(large.encodedBytes==largeBytes.length&&large.decodedBytes==512*329*4&&large.pipeBytes==largeBytes.length+DecodeWire.HEADER+16+large.decodedBytes,
+                "Incorrect scaled byte accounting");
+            require(large.rssBeforeKiB>0&&large.rssAfterKiB>=large.rssBeforeKiB&&large.decodeNs>0&&large.elapsedMs<=6000,"Invalid actual resource observation");
+            require((large.frame.rgba[3]&255)==255&&(large.frame.rgba[large.frame.rgba.length-1]&255)==255&&
+                !Arrays.equals(Arrays.copyOfRange(large.frame.rgba,0,4),Arrays.copyOfRange(large.frame.rgba,large.frame.rgba.length-4,large.frame.rgba.length)),
+                "Invalid scaled real pixels");
+            require(Arrays.equals(MessageDigest.getInstance("SHA-256").digest(large.frame.rgba),new byte[]{(byte)0xb3,(byte)0xb7,(byte)0xa5,(byte)0xa7,(byte)0x8c,(byte)0x2d,(byte)0x09,(byte)0x4f,(byte)0xed,(byte)0x66,(byte)0xb2,(byte)0x8b,(byte)0xbb,(byte)0x6b,(byte)0x00,(byte)0xbe,(byte)0x49,(byte)0xaa,(byte)0x21,(byte)0xa9,(byte)0x18,(byte)0x53,(byte)0x40,(byte)0xcd,(byte)0x7c,(byte)0x91,(byte)0xc9,(byte)0x3c,(byte)0xb5,(byte)0x06,(byte)0x5d,(byte)0xc7}),"Scaled synthetic pixel fingerprint changed");
             denied(()->DecodeBroker.decode(c,1,new byte[DecodeWire.MAX_INPUT+1],4,()->4,6000),"request refused");
             AtomicInteger calls=new AtomicInteger();
             denied(()->DecodeBroker.decode(c,1,PNG,5,()->calls.incrementAndGet()<=2?5:6,6000),"Stale decoder result");
@@ -106,7 +130,9 @@ public final class DecoderInstrumentation extends Instrumentation {
             require(again.workerUid!=Process.myUid()&&Arrays.equals(again.frame.rgba,first.frame.rgba),"Decoder recovery failed");
             require(canary.isFile()&&canary.length()==3,"Private canary changed");
             try(FileInputStream file=new FileInputStream(canary)){require(file.read()==1&&file.read()==2&&file.read()==3&&file.read()==-1,"Host fixture content changed");}
-            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", canary="+canaryOutcome+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs);
+            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", canary="+canaryOutcome+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs+", largeSource=1180x760, scaled=512x329, largeEncoded="+large.encodedBytes+
+                ", largeRetainedRgba="+large.decodedBytes+", largePipeBytes="+large.pipeBytes+", workerPeakBeforeKiB="+large.rssBeforeKiB+
+                ", workerPeakAfterKiB="+large.rssAfterKiB+", codecScaleNs="+large.decodeNs+", largeWallMs="+large.elapsedMs);
             finish(-1,out);
         }catch(Throwable failure){
             out.putString("stream","FAIL: "+failure.getClass().getName()+": "+failure.getMessage());finish(1,out);

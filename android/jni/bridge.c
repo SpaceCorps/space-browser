@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 
 typedef int32_t (*measure_fn)(void *, const uint8_t *, size_t, uint32_t);
 extern size_t sb_android_render(uint32_t, uint32_t, uint32_t, measure_fn, void *, uint8_t *, size_t);
@@ -87,7 +88,7 @@ JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_NativePage_stylesheetP
 
 /* Only the non-exported isolated service declares this JNI method. */
 #define MAX_IMAGE_INPUT (256u * 1024u)
-#define MAX_IMAGE_OUTPUT (8u + 512u * 512u * 4u)
+#define MAX_IMAGE_OUTPUT (16u + 512u * 512u * 4u)
 extern size_t sb_android_isolated_decode(uint32_t, const uint8_t *, size_t, uint8_t *, size_t);
 JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_DecodeService_decodeNative(JNIEnv *env, jclass owner, jint format, jbyteArray encoded) {
     (void)owner;
@@ -101,10 +102,19 @@ JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_DecodeService_decodeNa
     size_t written = (*env)->ExceptionCheck(env) ? 0 : sb_android_isolated_decode((uint32_t)format, input, (size_t)length, output, MAX_IMAGE_OUTPUT);
     free(input);
     jbyteArray result = NULL;
-    if (written >= 12 && written <= MAX_IMAGE_OUTPUT && !(*env)->ExceptionCheck(env)) {
+    if (written >= 20 && written <= MAX_IMAGE_OUTPUT && !(*env)->ExceptionCheck(env)) {
         result = (*env)->NewByteArray(env, (jsize)written);
         if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)written, (const jbyte *)output);
     }
     free(output);
     return result;
+}
+
+/* Linux/Android getrusage reports process peak resident set in KiB.
+ * Observation only, not a process memory quota. No filesystem access. */
+JNIEXPORT jlong JNICALL Java_tech_spacecorps_browser_DecodeService_peakRssKiB(JNIEnv *env, jclass owner) {
+    (void)env; (void)owner;
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0 || usage.ru_maxrss <= 0) return -1;
+    return (jlong)usage.ru_maxrss;
 }

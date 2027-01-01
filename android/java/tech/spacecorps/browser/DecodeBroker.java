@@ -32,13 +32,13 @@ final class DecodeBroker {
     static final class Result {
         final DecodeWire.PixelFrame frame;
         final int workerUid,flags,encodedBytes,decodedBytes,pipeBytes;
-        final long elapsedMs;
+        final long elapsedMs,rssBeforeKiB,rssAfterKiB,decodeNs;
         final byte[] canaryPathDigest;
-        Result(DecodeWire.PixelFrame frame,int workerUid,int flags,int encodedBytes,long elapsedMs,byte[] canaryPathDigest){
+        Result(DecodeWire.PixelFrame frame,int workerUid,int flags,int encodedBytes,long elapsedMs,byte[] canaryPathDigest,long rssBeforeKiB,long rssAfterKiB,long decodeNs){
             this.frame=frame;this.workerUid=workerUid;this.flags=flags;
             this.encodedBytes=encodedBytes;this.decodedBytes=frame.rgba.length;
-            this.pipeBytes=encodedBytes+DecodeWire.HEADER+8+decodedBytes;
-            this.elapsedMs=elapsedMs;this.canaryPathDigest=canaryPathDigest.clone();
+            this.pipeBytes=encodedBytes+DecodeWire.HEADER+16+decodedBytes;
+            this.elapsedMs=elapsedMs;this.canaryPathDigest=canaryPathDigest.clone();this.rssBeforeKiB=rssBeforeKiB;this.rssAfterKiB=rssAfterKiB;this.decodeNs=decodeNs;
         }
     }
     static Result decode(Context context,int format,byte[] encoded,long generation,LongSupplier current,long timeoutMs) throws IOException {
@@ -88,10 +88,12 @@ final class DecodeBroker {
             DecodeWire.close(input[1]);input[1]=null;
             byte[] header=DecodeWire.read(output[0],DecodeWire.HEADER,DecodeWire.HEADER,deadline);
             ByteBuffer h=ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
-            if(h.getInt()!=DecodeWire.MAGIC||h.getInt()!=2||h.getLong()!=token||h.getLong()!=generation)
+            if(h.getInt()!=DecodeWire.MAGIC||h.getInt()!=3||h.getLong()!=token||h.getLong()!=generation)
                 throw new IOException("Stale or malformed decoder result");
             int uid=h.getInt(),flags=h.getInt(),status=h.getInt(),size=h.getInt();
             byte[] pathDigest=new byte[32];h.get(pathDigest);
+            long rssBefore=h.getLong(),rssAfter=h.getLong(),decodeNs=h.getLong();
+            if(rssBefore<=0||rssAfter<rssBefore||decodeNs<0||decodeNs>DecodeWire.DEADLINE_MS*1000000L)throw new IOException("Malformed decoder resource observation");
             if(uid<=0||uid==Process.myUid()||(flags&~127)!=0||Integer.bitCount(flags&DecodeWire.CANARY_MASK)!=1||(flags&DecodeWire.INTERNET_DENIED)==0||
                 (Build.VERSION.SDK_INT>=28&&(flags&DecodeWire.OS_ISOLATED)==0))
                 throw new IOException("Decoder isolation not established");
@@ -100,12 +102,12 @@ final class DecodeBroker {
             byte[] expectedPath=DecodeWire.canaryPathDigest(DecodeWire.fixedCanary(app.getApplicationInfo().dataDir));
             if(!DecodeWire.fixtureDenied(expectedPath,pathDigest,flags))throw new IOException("Decoder private fixture path identity mismatch");
             if(status==DecodeWire.REJECTED&&size==0){DecodeWire.eof(output[0],deadline);if(!died.await(Math.max(1,deadline-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS))throw new IOException("Decoder did not retire");throw new IOException("Raster rejected");}
-            if(status!=DecodeWire.OK||size<12||size>DecodeWire.MAX_OUTPUT)throw new IOException("Malformed decoder output");
+            if(status!=DecodeWire.OK||size<20||size>DecodeWire.MAX_OUTPUT)throw new IOException("Malformed decoder output");
             DecodeWire.PixelFrame frame=new DecodeWire.PixelFrame(DecodeWire.read(output[0],size,DecodeWire.MAX_OUTPUT,deadline));
             DecodeWire.eof(output[0],deadline);
             if(!died.await(Math.max(1,deadline-SystemClock.elapsedRealtime()),TimeUnit.MILLISECONDS))throw new IOException("Decoder did not retire");
             if(current.getAsLong()!=generation||SystemClock.elapsedRealtime()>=deadline)throw new IOException("Stale decoder result");
-            return new Result(frame,uid,flags,immutableEncoded.length,SystemClock.elapsedRealtime()-started,pathDigest);
+            return new Result(frame,uid,flags,immutableEncoded.length,SystemClock.elapsedRealtime()-started,pathDigest,rssBefore,rssAfter,decodeNs);
         }catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("Decoder cancelled");}
         catch(RemoteException e){throw new IOException("Isolated decoder died");}
         finally{

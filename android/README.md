@@ -39,8 +39,16 @@ The decoder foundation uses a non-exported bound Android service,
 PNG/JPEG/WebP raster decoder. The main process sends only a fixed-size
 Messenger transaction with two pipe descriptors, an exact format, bounded
 length, request token, document generation and monotonic deadline. Compressed
-input is capped at 256 KiB and decoded RGBA at 512×512 (1 MiB); native scratch
-policy is 16 MiB, not a process-wide allocator limit. Nonblocking bounded
+input is capped at 256 KiB; the isolated source is at most 1280 pixels on either
+axis, 1,000,000 total pixels and 4,000,000 tightly packed RGBA bytes. Larger
+permitted sources are aspect-scaled **inside the isolated worker**, never
+exported at full size. Output remains at most 512×512 (1 MiB), exact expected
+source/output dimensions and bytes are validated in the host. Native scratch
+policy is 32 MiB, not a process-wide allocator limit. The worker observes
+actual peak resident set (Linux/Android `getrusage(RUSAGE_SELF).ru_maxrss` in
+KiB) before and after the native codec/scale, plus measured codec/scale wall
+time and full pipe/output bytes. These observations are not memory quotas or
+general browser performance claims. Nonblocking bounded
 reads/writes, exact header and EOF, validated dimensions and byte length,
 stale-generation rejection, one outstanding request, worker self-retirement,
 and a separate broker deadline fail closed. No URL, arbitrary path, JS, fetch
@@ -54,8 +62,7 @@ emulator test identity and tests the actual installed app. It creates a fixed
 synthetic canary in app-private storage (the worker attempts only opening this
 known fixture, never reads content, and receives no arbitrary path), checks
 distinct actual UID/permission and canary denial, requires exact Rust pixels,
-tests malformed/MIME/size/stale/deadline rejection and worker retirement and
-recovery. This is a containment foundation, not a complete hostile-site
+tests malformed/MIME/encoded/source-dimension/source-pixel/stale/deadline rejection, exact original synthetic 1180×760 WebP→512×329 RGBA fingerprint and worker retirement/recovery. The larger source test reports actual isolated worker peak RSS and wall time, without public image loading. This is a containment foundation, not a complete hostile-site
 sandbox or permission to enable remote script/image resources. Verify the
 actual emulator fixture before relying on the service. The instrumentation
 APK is not an official release artifact or user delivery.

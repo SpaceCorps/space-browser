@@ -16,6 +16,6 @@ javac --release 8 -encoding UTF-8 -classpath "$jar:$stage/classes" -d "$stage/fi
 # independently installed contains the actual broker and native service.
 (cd "$stage/fixtureclasses" && jar cf "$stage/fixture.jar" tech/spacecorps/browser/DecoderInstrumentation*.class)
 "$bt/d8" --release --min-api 26 --lib "$jar" --classpath "$stage/classes" --output "$stage/dex" "$stage/fixture.jar"
-"$bt/aapt2" link -I "$jar" --manifest android/instrumentation/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 35 --version-code 1 --version-name 1 -o "$stage/fixture.apk"
+"$bt/aapt2" link -I "$jar" --manifest android/instrumentation/AndroidManifest.xml -A android/instrumentation/assets --min-sdk-version 26 --target-sdk-version 35 --version-code 1 --version-name 1 -o "$stage/fixture.apk"
 (cd "$stage/dex" && zip -q "$stage/fixture.apk" classes.dex)
 "$bt/zipalign" -f 4 "$stage/fixture.apk" "$OUT/decoder-fixture-unsigned.apk"

@@ -17,9 +17,10 @@ import java.security.NoSuchAlgorithmException;
 
 /** Fixed-size protocol; no Java object graph of document-controlled content. */
 final class DecodeWire {
-    static final int REQUEST = 1, MAGIC = 0x53425231, HEADER = 72;
+    static final int REQUEST = 1, MAGIC = 0x53425231, HEADER = 96;
     static final int MAX_INPUT = 256 * 1024, MAX_DIMENSION = 512, MAX_RGBA = 512 * 512 * 4;
-    static final int MAX_OUTPUT = 8 + MAX_RGBA;
+    static final int MAX_SOURCE_DIMENSION=1280, MAX_SOURCE_PIXELS=1_000_000;
+    static final int MAX_OUTPUT = 16 + MAX_RGBA;
     static final int INTERNET_DENIED = 1, PRIVATE_CANARY_DENIED = 2, INET_SOCKET_DENIED = 4, OS_ISOLATED = 8;
     static final int CANARY_NOT_VISIBLE = 16, CANARY_OPENED = 32, CANARY_OTHER = 64;
     static final int CANARY_MASK = PRIVATE_CANARY_DENIED | CANARY_NOT_VISIBLE | CANARY_OPENED | CANARY_OTHER;
@@ -98,20 +99,26 @@ final class DecodeWire {
         return expected!=null&&observed!=null&&expected.length==32&&observed.length==32&&
             MessageDigest.isEqual(expected,observed)&&(category==PRIVATE_CANARY_DENIED||category==CANARY_NOT_VISIBLE);
     }
-    static byte[] header(long token,long generation,int uid,int flags,int status,int length,byte[] canaryPathDigest) {
+    static byte[] header(long token,long generation,int uid,int flags,int status,int length,byte[] canaryPathDigest,long rssBefore,long rssAfter,long decodeNs) {
         if(canaryPathDigest.length!=32)throw new IllegalArgumentException("Invalid path digest length");
-        return ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).putInt(MAGIC).putInt(2)
-            .putLong(token).putLong(generation).putInt(uid).putInt(flags).putInt(status).putInt(length).put(canaryPathDigest).array();
+        return ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).putInt(MAGIC).putInt(3)
+            .putLong(token).putLong(generation).putInt(uid).putInt(flags).putInt(status).putInt(length).put(canaryPathDigest)
+            .putLong(rssBefore).putLong(rssAfter).putLong(decodeNs).array();
     }
     static final class PixelFrame {
-        final int width,height;
+        final int sourceWidth,sourceHeight,width,height;
         final byte[] rgba;
         PixelFrame(byte[] raw) throws IOException {
-            if(raw==null||raw.length<12||raw.length>MAX_OUTPUT)throw new IOException("Invalid RGBA frame");
+            if(raw==null||raw.length<20||raw.length>MAX_OUTPUT)throw new IOException("Invalid RGBA frame");
             ByteBuffer b=ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
-            width=b.getInt();height=b.getInt();
-            if(width<1||width>MAX_DIMENSION||height<1||height>MAX_DIMENSION||(long)width*height*4!=b.remaining())
-                throw new IOException("Invalid RGBA dimensions");
+            sourceWidth=b.getInt();sourceHeight=b.getInt();width=b.getInt();height=b.getInt();
+            if(sourceWidth<1||sourceWidth>MAX_SOURCE_DIMENSION||sourceHeight<1||sourceHeight>MAX_SOURCE_DIMENSION||
+                (long)sourceWidth*sourceHeight>MAX_SOURCE_PIXELS||width<1||width>MAX_DIMENSION||height<1||height>MAX_DIMENSION||
+                (long)width*height*4!=b.remaining())throw new IOException("Invalid RGBA dimensions");
+            int largest=Math.max(MAX_DIMENSION,Math.max(sourceWidth,sourceHeight));
+            if(width!=Math.max(1,(long)sourceWidth*MAX_DIMENSION/largest)||
+                height!=Math.max(1,(long)sourceHeight*MAX_DIMENSION/largest))
+                throw new IOException("Invalid aspect-scaled RGBA dimensions");
             rgba=new byte[b.remaining()];b.get(rgba);
         }
     }
