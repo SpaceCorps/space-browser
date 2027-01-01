@@ -38,8 +38,8 @@ click_desc Back
 await_receipt local:home home-after-forward
 address 'https://play.spacecorps.tech/mods/'
 await_receipt 'https://play.spacecorps.tech/mods/' public-css
-# Confirm actual bounded stylesheet loading in the native page receipt rather than a guessed style.
-grep -Eq '[12] CSS fetched' "$EVIDENCE/public-css.xml" || { diagnostic public-css; exit 1; }
+# Confirm actual fetched resource count and native cascade applied count from the Rust packet; controlled Rust fixture verifies real paint color.
+grep -Eq '[12] CSS fetched, [12] CSS applied' "$EVIDENCE/public-css.xml" || { diagnostic public-css; exit 1; }
 click_desc Back
 await_receipt local:home home-after-css
 address 'http://example.com/'

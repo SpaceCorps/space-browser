@@ -316,7 +316,7 @@ fn decode_sheets<'a>(
     Ok(result)
 }
 /// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -395,7 +395,9 @@ fn render_document(
         list.page_size().height,
         list.commands().len() as u32,
         0,
-        u32::from(fallback) | (u32::from(base_restricted) << 1),
+        u32::from(fallback)
+            | (u32::from(base_restricted) << 1)
+            | (if fallback { 0 } else { linked.len() as u32 } << 2),
     ] {
         word(&mut out, v);
     }
@@ -709,6 +711,11 @@ mod tests {
         word(&mut sheets, text.len() as u32);
         sheets.extend(text);
         let packet = render_remote_with_css(html, false, 360, 600, &Measure, &sheets).unwrap();
+        assert_eq!(
+            (read(&packet, 32) >> 2) & 3,
+            1,
+            "linked sheet accepted by actual cascade"
+        );
         assert_ne!(
             packet,
             render_remote(html, false, 360, 600, &Measure).unwrap()
