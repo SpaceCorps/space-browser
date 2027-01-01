@@ -1,5 +1,8 @@
 //! Explicit trusted bundled fixture, not a browsing or remote-JS surface.
-use crate::input::Pointer;
+use crate::{
+    input::Pointer,
+    viewport::{Decision, FixedViewport, STARTUP_GRACE},
+};
 use softbuffer::{Context, Surface};
 use space_browser::layout::{DrawKind, Scroll, Viewport};
 use space_browser_native_shell::{
@@ -43,6 +46,8 @@ struct Native {
     painter: Painter,
     presented: Option<PaintStamp>,
     pointer: Pointer<PaintStamp>,
+    viewport: FixedViewport,
+    startup: Instant,
 }
 impl Native {
     fn open(event_loop: &ActiveEventLoop, worker: &Path) -> Result<Self, String> {
@@ -56,9 +61,6 @@ impl Native {
                 )
                 .map_err(|e| e.to_string())?,
         );
-        if window.inner_size() != PhysicalSize::new(WIDTH, HEIGHT) {
-            return Err("exact fixed fixture viewport unavailable".into());
-        }
         let context = Context::new(window.clone()).map_err(|e| e.to_string())?;
         let mut surface = Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
         surface
@@ -81,7 +83,40 @@ impl Native {
             painter,
             presented: None,
             pointer: Pointer::default(),
+            viewport: FixedViewport::default(),
+            startup: Instant::now(),
         })
+    }
+    fn viewport_ready(&mut self) -> Result<bool, String> {
+        // Windows can queue a resize notification for an earlier startup size.
+        // Only the current physical client dimensions authorize paint or input.
+        let actual = self.window.inner_size();
+        let exact = actual == PhysicalSize::new(WIDTH, HEIGHT);
+        if !exact {
+            self.pointer.invalidate();
+            self.presented = None;
+        }
+        match self.viewport.observe(exact, self.startup.elapsed()) {
+            Decision::Ready => Ok(true),
+            Decision::RequestFixed => {
+                println!(
+                    "trusted fixture startup restoring fixed viewport from {}x{}",
+                    actual.width, actual.height
+                );
+                let _ = self
+                    .window
+                    .request_inner_size(PhysicalSize::new(WIDTH, HEIGHT));
+                self.window.request_redraw();
+                Ok(false)
+            }
+            Decision::Wait => Ok(false),
+            Decision::Fatal => Err(format!(
+                "fixed fixture viewport failed: {}x{}, presented={}",
+                actual.width,
+                actual.height,
+                self.viewport.has_presented()
+            )),
+        }
     }
     fn draw(&mut self) -> Result<u64, String> {
         if self.window.inner_size() != PhysicalSize::new(WIDTH, HEIGHT) {
@@ -96,16 +131,31 @@ impl Native {
             return Err("fixture buffer mismatch".into());
         }
         buffer.copy_from_slice(self.canvas.pixels());
+        if self.window.inner_size() != PhysicalSize::new(WIDTH, HEIGHT) {
+            return Err("fixture viewport changed immediately before present".into());
+        }
         buffer.present().map_err(|e| e.to_string())?;
         // Capture only after successful native present. On mutation invalidate
         // until the new frame actually reaches the native surface.
+        self.viewport.mark_presented();
         self.presented = Some(fixture.paint_stamp(Scroll::default()));
         Ok(self.canvas.digest())
     }
-    fn press(&mut self, pos: (i32, i32)) {
+    fn press(&mut self, pos: (i32, i32)) -> Result<(), FixtureError> {
+        if self.window.inner_size() != PhysicalSize::new(WIDTH, HEIGHT) {
+            self.pointer.invalidate();
+            self.presented = None;
+            return Err(FixtureError::Protocol);
+        }
         self.pointer.capture(self.presented, pos);
+        Ok(())
     }
     fn release(&mut self, pos: (i32, i32)) -> Result<bool, FixtureError> {
+        if self.window.inner_size() != PhysicalSize::new(WIDTH, HEIGHT) {
+            self.pointer.invalidate();
+            self.presented = None;
+            return Err(FixtureError::Protocol);
+        }
         let Some((stamp, press)) = self.pointer.take() else {
             return Ok(false);
         };
@@ -212,7 +262,7 @@ impl App {
             return Ok(true);
         }
         let pos = native.point("Increment")?;
-        native.press(pos);
+        native.press(pos).map_err(|e| e.to_string())?;
         if !native.release(pos).map_err(|e| e.to_string())? {
             return Err("painted button failed actual hit".into());
         }
@@ -223,7 +273,13 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.native.is_none() {
             match Native::open(event_loop, &self.worker) {
-                Ok(n) => self.native = Some(n),
+                Ok(n) => {
+                    if self.smoke.is_none() {
+                        event_loop
+                            .set_control_flow(ControlFlow::WaitUntil(n.startup + STARTUP_GRACE));
+                    }
+                    self.native = Some(n);
+                }
                 Err(e) => self.stop(event_loop, Err(e)),
             }
         }
@@ -235,20 +291,32 @@ impl ApplicationHandler for App {
         if id != native.window.id() {
             return;
         }
-        let result = match event {
-            WindowEvent::CloseRequested => {
-                self.stop(
-                    event_loop,
-                    if self.smoke.is_some() {
-                        Err("fixture closed before smoke finished".into())
-                    } else {
-                        Ok(())
-                    },
-                );
+        if matches!(&event, WindowEvent::CloseRequested) {
+            self.stop(
+                event_loop,
+                if self.smoke.is_some() {
+                    Err("fixture closed before smoke finished".into())
+                } else {
+                    Ok(())
+                },
+            );
+            return;
+        }
+        // Never feed pointer state or paint while a startup size is mismatched.
+        match native.viewport_ready() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                self.stop(event_loop, Err(e));
                 return;
             }
-            WindowEvent::Resized(size) if size != PhysicalSize::new(WIDTH, HEIGHT) => {
-                Err("fixed fixture viewport changed".into())
+        }
+        let result = match event {
+            WindowEvent::Resized(_) => {
+                native.pointer.invalidate();
+                native.presented = None;
+                native.window.request_redraw();
+                Ok(())
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 native.pointer.invalidate();
@@ -269,10 +337,7 @@ impl ApplicationHandler for App {
                 state,
                 ..
             } if self.smoke.is_none() => match (state, native.pointer.cursor()) {
-                (ElementState::Pressed, Some(pos)) => {
-                    native.press(pos);
-                    Ok(())
-                }
+                (ElementState::Pressed, Some(pos)) => native.press(pos).map_err(|e| e.to_string()),
                 (ElementState::Released, Some(pos)) => {
                     native.release(pos).map(|_| ()).map_err(|e| e.to_string())
                 }
@@ -283,6 +348,9 @@ impl ApplicationHandler for App {
             },
             WindowEvent::RedrawRequested => match native.draw() {
                 Ok(_) => {
+                    if self.smoke.is_none() {
+                        event_loop.set_control_flow(ControlFlow::Wait);
+                    }
                     if self.smoke.is_some() {
                         match self.smoke_present() {
                             Ok(true) => {
@@ -307,6 +375,18 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.smoke.is_some() && self.started.elapsed() > Duration::from_secs(20) {
             self.stop(event_loop, Err("native fixture smoke deadline".into()));
+            return;
+        }
+        // Normal WaitUntil wakes even if the OS sends no resize event; smoke
+        // Poll likewise cannot wait forever for a never-restored client size.
+        if let Some(native) = self.native.as_mut()
+            && !native.viewport.has_presented()
+        {
+            match native.viewport_ready() {
+                Ok(true) => native.window.request_redraw(),
+                Ok(false) => {}
+                Err(e) => self.stop(event_loop, Err(e)),
+            }
         }
     }
 }

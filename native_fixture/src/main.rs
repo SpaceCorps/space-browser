@@ -1,5 +1,7 @@
 #[cfg(any(windows, test))]
 mod input;
+#[cfg(any(windows, test))]
+mod viewport;
 #[cfg(windows)]
 mod window;
 
