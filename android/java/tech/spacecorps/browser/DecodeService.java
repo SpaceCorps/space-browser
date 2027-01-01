@@ -30,6 +30,7 @@ public final class DecodeService extends Service {
     private final Handler main=new Handler(Looper.getMainLooper());
     private boolean started;
     private static native byte[] decodeNative(int format,byte[] encoded);
+    private static native long peakRssKiB();
     private final Messenger messenger=new Messenger(new Handler(Looper.getMainLooper()) {
         @Override public void handleMessage(Message m) {
             if(started||m.what!=DecodeWire.REQUEST||m.sendingUid!=getApplicationInfo().uid||m.sendingUid==Process.myUid())return;
@@ -54,10 +55,13 @@ public final class DecodeService extends Service {
                     byte[] encoded=DecodeWire.read(in,count,DecodeWire.MAX_INPUT,deadline);
                     DecodeWire.eof(in,deadline);
                     System.loadLibrary("space_browser_android");
+                    long rssBefore=peakRssKiB(),start=SystemClock.elapsedRealtimeNanos();
                     byte[] result=decodeNative(format,encoded);
+                    long decodeNs=SystemClock.elapsedRealtimeNanos()-start,rssAfter=peakRssKiB();
+                    if(rssBefore<=0||rssAfter<rssBefore||decodeNs<0||decodeNs>DecodeWire.DEADLINE_MS*1000000L)return;
                     if(result!=null)new DecodeWire.PixelFrame(result); // fail closed before crossing process
                     DecodeWire.write(out,DecodeWire.header(token,generation,Process.myUid(),flags,
-                        result==null?DecodeWire.REJECTED:DecodeWire.OK,result==null?0:result.length,pathDigest),deadline);
+                        result==null?DecodeWire.REJECTED:DecodeWire.OK,result==null?0:result.length,pathDigest,rssBefore,rssAfter,decodeNs),deadline);
                     if(result!=null)DecodeWire.write(out,result,deadline);
                 }catch(IOException|RuntimeException ignored){
                     // Broker sees incomplete frame/EOF; no untrusted diagnostics.
