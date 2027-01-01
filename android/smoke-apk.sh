@@ -47,6 +47,9 @@ await_receipt local:home home-after-css
 address 'https://spacecorps.tech/'
 await_receipt 'https://spacecorps.tech/' public-homepage
 grep -Fq '1 CSS fetched, 1 CSS applied' "$EVIDENCE/public-homepage.xml" || { diagnostic public-homepage; exit 1; }
+# The mobile details disclosure is initially closed; its hidden route must
+# not be exposed as a rendered, tappable virtual link in the visible area.
+if grep -Fq 'content-desc="Open Products"' "$EVIDENCE/public-homepage.xml"; then diagnostic public-homepage; exit 1; fi
 click_desc Back
 await_receipt local:home home-after-public-homepage
 address 'http://example.com/'

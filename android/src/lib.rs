@@ -916,6 +916,23 @@ mod tests {
         }
     }
     #[test]
+    fn closed_mobile_disclosure_does_not_export_hidden_paint_or_link_targets() {
+        for (attr, visible) in [("", false), ("open", true), ("open='false'", true)] {
+            let html = format!(
+                "<style>.menu{{display:none}}@media (width<=900px){{.menu{{display:block}}}}</style><details class=menu {attr}><summary>Menu label</summary><a href='/guide'>Guide route</a></details><p>After</p>"
+            );
+            let packet = render_remote(html.as_bytes(), false, 411, 587, &Measure).unwrap();
+            let text = parse(&packet)
+                .into_iter()
+                .map(|(_, _, s)| s)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(text.contains("Menu label") && text.contains("After"));
+            assert_eq!(text.contains("Guide route"), visible);
+            assert_eq!(read(&packet, 28), u32::from(visible));
+        }
+    }
+    #[test]
     fn responsive_width_and_limits() {
         let a = render(Page::Guide, 320, 500, &Measure).unwrap();
         let b = render(Page::Guide, 768, 500, &Measure).unwrap();

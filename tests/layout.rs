@@ -544,3 +544,86 @@ fn paint_hit_test_respects_topmost_commands_and_scroll_clip() {
     assert!(out.hit_test(Scroll::default(), 0, 25).is_none());
     assert!(out.hit_test(Scroll::default(), 0, 0).is_none());
 }
+
+#[test]
+fn closed_details_only_paints_first_direct_summary_and_no_hidden_links() {
+    let doc = parse(
+        "<details><div><summary>Nested forbidden</summary><a href='/private'>Hidden nested link</a></div><summary>First summary</summary><summary>Second forbidden</summary><p>Hidden body</p><a href='/private'>Hidden route</a></details><p>After</p>",
+    );
+    let styles =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    for source in [&Unstyled as &dyn StyleSource, &styles as &dyn StyleSource] {
+        let out = layout::layout(&doc, source, vp(411, 587), Limits::default()).unwrap();
+        let text = text_runs(&out)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("First summary") && text.contains("After"));
+        for hidden in [
+            "Nested forbidden",
+            "Hidden nested link",
+            "Second forbidden",
+            "Hidden body",
+            "Hidden route",
+        ] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+        assert!(out.stats().visited_nodes >= 5); // scan before the first direct summary is charged
+    }
+}
+
+#[test]
+fn details_open_presence_and_missing_summary_have_visible_static_behavior() {
+    for open in ["open", "open='false'", "open=''"] {
+        let d = parse(&format!(
+            "<details {open}><summary>Label</summary><p>Visible body</p></details>"
+        ));
+        let s =
+            space_browser::css::compute(&d, &[], space_browser::css::Limits::default()).unwrap();
+        let out = layout::layout(&d, &s, vp(411, 587), Limits::default()).unwrap();
+        let text = text_runs(&out)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("Label") && text.contains("Visible body"),
+            "{open}"
+        );
+    }
+    for display in ["block", "flex", "grid", "contents"] {
+        let d = parse(&format!(
+            "<details style='display:{display};grid-template-columns:1fr 1fr'><div><summary>Nested summary</summary></div><p>Hidden content</p></details><p>After</p>"
+        ));
+        let s =
+            space_browser::css::compute(&d, &[], space_browser::css::Limits::default()).unwrap();
+        let out = layout::layout(&d, &s, vp(411, 587), Limits::default()).unwrap();
+        let text = text_runs(&out)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("Details") && text.contains("After"),
+            "{display}: {text}"
+        );
+        assert!(
+            !text.contains("Hidden content") && !text.contains("Nested summary"),
+            "{display}"
+        );
+    }
+    let d = parse(
+        "<details><summary style='display:none'>Hidden first</summary><summary>Second forbidden</summary><p>Hidden body</p></details><p>After</p>",
+    );
+    let s = space_browser::css::compute(&d, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout(&d, &s, vp(411, 587), Limits::default()).unwrap();
+    assert_eq!(
+        text_runs(&out)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>()
+            .join(" "),
+        "After"
+    );
+}
