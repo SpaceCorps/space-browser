@@ -92,7 +92,7 @@ impl InteractiveFixture {
             ctx.globals().set(
                 "__spaceFixtureQuery",
                 Func::from(
-                    move |ctx: Ctx<'_>, selector: String| -> rquickjs::Result<Option<Vec<u32>>> {
+                    move |ctx: Ctx<'_>, selector: String| -> rquickjs::Result<Option<String>> {
                         registrar
                             .charge(&ctx)
                             .map_err(|_| rquickjs::Error::Unknown)?;
@@ -117,7 +117,11 @@ impl InteractiveFixture {
                         };
                         let mut ids = matches.into_iter().map(|n| n.index()).collect::<Vec<_>>();
                         ids.sort_by_key(|n| order.get(n).copied().unwrap_or(usize::MAX));
-                        Ok(Some(ids))
+                        // A primitive string crosses the callback boundary; captured JSON.parse
+                        // builds the actual own element indices without inherited array setters.
+                        Ok(Some(
+                            serde_json::to_string(&ids).map_err(|_| rquickjs::Error::Unknown)?,
+                        ))
                     },
                 ),
             )?;
@@ -240,64 +244,86 @@ const BOOTSTRAP: &str = r#"
   delete globalThis.__spaceFixtureDocument; delete globalThis.__spaceFixtureQuery;
   const nodes=Object.create(null), wrappers=Object.create(null), ids=Object.create(null), listeners=Object.create(null), dirty=Object.create(null);
   const freeze=Object.freeze, keys=Object.keys, own=Object.hasOwn, apply=Reflect.apply, number=Number;
-  const push=Array.prototype.push, pop=Array.prototype.pop, includes=Array.prototype.includes, indexOf=Array.prototype.indexOf, splice=Array.prototype.splice, slice=Array.prototype.slice;
+  const create=Object.create, define=Object.defineProperty, parse=JSON.parse;
+  const Type=TypeError, Range=RangeError, Syntax=SyntaxError;
   let listenerCount=0, dirtyCount=0;
-  for(const row of rows) nodes[row.node]=row;
+  // None of the internal stack/list/patch operations invoke mutable iterator, array species,
+  // or prototype-index setters. Ordinary fixture arrays still retain their standard prototypes.
+  function ownIndex(array,index,value){
+    const descriptor=create(null);descriptor.value=value;descriptor.writable=true;
+    descriptor.enumerable=true;descriptor.configurable=true;define(array,index,descriptor);
+  }
+  for(let i=0;i<rows.length;i++){const row=rows[i];nodes[row.node]=row;}
   function readText(node){
-    let work=[node], used=0, result='';
-    while(work.length){
-      if(++used>1024)throw new RangeError('fixture text traversal');
-      const n=nodes[apply(pop,work,[])]; if(!n)continue;
-      if(own(n,'text')){result+=n.text; if(result.length>65536)throw new RangeError('fixture text read quota');}
-      else for(let i=n.children.length-1;i>=0;i--)apply(push,work,[n.children[i]]);
+    const work=create(null);let count=1,used=0,result='';work[0]=node;
+    while(count){
+      if(++used>1024)throw new Range('fixture text traversal');
+      const at=--count,n=nodes[work[at]];delete work[at];if(!n)continue;
+      if(own(n,'text')){result+=n.text; if(result.length>65536)throw new Range('fixture text read quota');}
+      else for(let i=n.children.length-1;i>=0;i--)work[count++]=n.children[i];
     }
     return result;
   }
   function setText(row,value){
-    if(typeof value!=='string'||value.length>4096||row.editable===null)throw new TypeError('only existing plain leaf text is editable');
+    if(typeof value!=='string'||value.length>4096||row.editable===null)throw new Type('only existing plain leaf text is editable');
     const n=nodes[row.editable];
-    if(!own(dirty,n.node)) {if(++dirtyCount>64)throw new RangeError('fixture edit quota');dirty[n.node]=n.text;}
+    if(!own(dirty,n.node)){if(dirtyCount>=64)throw new Range('fixture edit quota');dirty[n.node]=n.text;dirtyCount++;}
     n.text=value;
   }
-  for(const row of rows){
-    if(!own(row,'tag'))continue;
+  function listFor(node){
+    let list=listeners[node];if(!list){list=create(null);list.length=0;listeners[node]=list;}return list;
+  }
+  function indexOfListener(list,fn){for(let i=0;i<list.length;i++)if(list[i].fn===fn)return i;return -1;}
+  for(let i=0;i<rows.length;i++){
+    const row=rows[i];if(!own(row,'tag'))continue;
     const element=freeze({
       get id(){return row.id;},get tagName(){return row.tag;},
       get textContent(){return readText(row.node);},set textContent(value){setText(row,value);},
       addEventListener(type,fn){
-        if(type!=='click'||typeof fn!=='function'||arguments.length!==2)throw new TypeError('fixture supports click functions without options');
-        const list=listeners[row.node]||(listeners[row.node]=[]);
-        if(apply(includes,list,[fn]))return;
-        if(listenerCount>=64)throw new RangeError('fixture listener quota');
-        apply(push,list,[fn]);listenerCount++;
+        if(type!=='click'||typeof fn!=='function'||arguments.length!==2)throw new Type('fixture supports click functions without options');
+        const list=listFor(row.node);if(indexOfListener(list,fn)>=0)return;
+        if(listenerCount>=64)throw new Range('fixture listener quota');
+        const record=create(null);record.fn=fn;record.active=true;list[list.length++]=record;listenerCount++;
       },
       removeEventListener(type,fn){
-        if(type!=='click'||typeof fn!=='function'||arguments.length!==2)throw new TypeError('fixture supports click functions without options');
-        const list=listeners[row.node];if(!list)return;const i=apply(indexOf,list,[fn]);
-        if(i>=0){apply(splice,list,[i,1]);listenerCount--;}
+        if(type!=='click'||typeof fn!=='function'||arguments.length!==2)throw new Type('fixture supports click functions without options');
+        const list=listeners[row.node];if(!list)return;const index=indexOfListener(list,fn);
+        if(index<0)return;list[index].active=false;
+        for(let i=index;i+1<list.length;i++)list[i]=list[i+1];delete list[--list.length];listenerCount--;
       }
     });
     wrappers[row.node]=element;
     if(row.id&&!own(ids,row.id))ids[row.id]=element;
   }
   function queryElements(selector){
-    if(typeof selector!=='string')throw new TypeError('fixture selector must be a string');
-    const found=query(selector);if(found===null||found===undefined)throw new SyntaxError('unsupported fixture selector');
-    const result=[];for(let i=0;i<found.length;i++)apply(push,result,[wrappers[found[i]]]);return freeze(result);
+    if(typeof selector!=='string')throw new Type('fixture selector must be a string');
+    const raw=query(selector);if(raw===null||raw===undefined)throw new Syntax('unsupported fixture selector');
+    const found=parse(raw),result=[];
+    for(let i=0;i<found.length;i++)ownIndex(result,i,wrappers[found[i]]);
+    return freeze(result);
   }
   Object.defineProperty(globalThis,'document',{value:freeze({
     getElementById(id){return typeof id==='string'&&own(ids,id)?ids[id]:null;},
-    querySelector(selector){return queryElements(selector)[0]??null;},
+    querySelector(selector){const result=queryElements(selector);return result.length?result[0]:null;},
     querySelectorAll(selector){return queryElements(selector);}
   }),writable:false,configurable:false});
   for(const name of ['Atomics','SharedArrayBuffer','WebAssembly','console','print','loadScript','scriptArgs'])Reflect.deleteProperty(globalThis,name);
   return {
-    drain(){const patches=[];for(const id of keys(dirty)){apply(push,patches,[{node:number(id),expected:dirty[id],replacement:nodes[id].text}]);delete dirty[id];}dirtyCount=0;return patches;},
+    drain(){
+      const patches=[],pending=keys(dirty);
+      // Do not iterate with for-of or push: user code may change iterator/prototype behavior.
+      for(let i=0;i<pending.length;i++){
+        const id=pending[i];ownIndex(patches,i,{node:number(id),expected:dirty[id],replacement:nodes[id].text});delete dirty[id];
+      }
+      dirtyCount=0;return patches;
+    },
     click(id){
-      const target=wrappers[id];if(!target)throw new TypeError('fixture stale target');
-      const list=listeners[id]||[];
+      const target=wrappers[id];if(!target)throw new Type('fixture stale target');
+      const list=listFor(id),snapshot=create(null),length=list.length;
+      for(let i=0;i<length;i++)snapshot[i]=list[i];
       const event=freeze({type:'click',target,currentTarget:target,isTrusted:false,bubbles:false,cancelable:false});
-      let count=0;for(const fn of apply(slice,list,[]))if(apply(includes,list,[fn])){apply(fn,target,[event]);count++;}
+      let count=0;
+      for(let i=0;i<length;i++){const record=snapshot[i];if(record.active){apply(record.fn,target,[event]);count++;}}
       return count;
     }
   };
@@ -481,6 +507,36 @@ mod tests {
         assert_eq!(f.evaluate(&k,"document.querySelector('#out').textContent='partial'; for(let i=0;i<129;i++)document.querySelector('p');0"),Err(Error::Script));
         assert_eq!(*f.document(), before);
         assert!(f.poisoned());
+    }
+    #[test]
+    fn mutable_array_iterators_numeric_setters_and_species_cannot_drop_commit_or_click() {
+        let mut f = fixture();
+        let k = key(1);
+        f.evaluate(&k,"let out=document.getElementById('out'); let b=document.getElementById('go'); let count=0; b.addEventListener('click',()=>{out.textContent='clicked '+(++count)}); out.textContent='changed'; Array.prototype[Symbol.iterator]=function*(){}; 0").unwrap();
+        assert!(actual_text(&f.document()).contains("changed"));
+        assert_eq!(
+            f.evaluate(&k, "out.textContent").unwrap(),
+            ResultValue::Json(json!("changed"))
+        );
+        // Both result arrays and the native query callback must exclusively create own indices.
+        f.evaluate(&k,"Object.defineProperty(Array.prototype,'0',{configurable:true,get(){throw Error('inherited index')},set(){throw Error('inherited index')}}); Object.defineProperty(Array,Symbol.species,{configurable:true,get(){throw Error('species')}}); out.textContent='again'; 0").unwrap();
+        assert!(actual_text(&f.document()).contains("again"));
+        assert_eq!(
+            f.evaluate(&k, "document.querySelector('#out').textContent")
+                .unwrap(),
+            ResultValue::Json(json!("again"))
+        );
+        assert_eq!(
+            f.evaluate(&k, "document.querySelector('.missing')===null")
+                .unwrap(),
+            ResultValue::Json(json!(true))
+        );
+        let button = f.document().first_element("button").unwrap();
+        assert_eq!(
+            f.dispatch_click(&k, button).unwrap(),
+            ResultValue::Json(json!(1))
+        );
+        assert!(actual_text(&f.document()).contains("clicked 1"));
     }
     #[test]
     fn patch_channel_is_not_script_json_and_event_errors_abort_atomically() {
