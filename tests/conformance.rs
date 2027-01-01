@@ -167,12 +167,11 @@ const CASES: &[Case] = &[
         "green",
         "black",
     ),
-    gap(
+    pass(
         "css.media-width",
         "<style>@media (min-width: 300px){p{color:green}}</style><p id=x>Text",
         Style("x", Color),
         "green",
-        "black",
     ),
     gap(
         "css.custom-property",
@@ -264,7 +263,7 @@ fn observe(case: &Case) -> Result<String, String> {
     if doc != streamed {
         return Err("scalar and chunked DOM disagree".into());
     }
-    let styles = css::compute(
+    let styles = css::compute_with_viewport(
         &doc,
         &[],
         css::Limits {
@@ -272,6 +271,10 @@ fn observe(case: &Case) -> Result<String, String> {
             max_match_work: 250_000,
             max_styles: 256,
             ..css::Limits::default()
+        },
+        css::MediaViewport {
+            width: 360,
+            height: 640,
         },
     )
     .map_err(|e| format!("cascade: {e}"))?;
