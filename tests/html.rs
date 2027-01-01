@@ -361,3 +361,226 @@ fn utf8_bom_and_first_preformatted_linefeed_are_stream_stable() {
             .starts_with('\u{feff}')
     );
 }
+
+fn node_with_id(doc: &html::Document, value: &str) -> html::NodeId {
+    let index = doc.nodes().iter().position(|n| matches!(&n.kind, NodeKind::Element { attributes, .. } if attributes.iter().any(|a| a.name == "id" && a.value == value))).unwrap();
+    html::NodeId::from_index(index as u32).unwrap()
+}
+fn element_name(doc: &html::Document, id: html::NodeId) -> &str {
+    match &doc.node(id).unwrap().kind {
+        NodeKind::Element { name, .. } => name,
+        _ => panic!("expected element"),
+    }
+}
+
+#[test]
+fn table_foster_parenting_preserves_dom_order_and_cells_across_chunks() {
+    // Whitespace before a non-space character is fostered with the entire run;
+    // whitespace alone in a table/row group stays in that structure.
+    let src = b"<div id=host>Before<table> \nOutside<p id=foster>Foster<span> child</span><tr> \n<td id=cell>Cell</td></tr>\nAfter</table><p id=end>End</p></div>";
+    let doc = dom_chunks(
+        src,
+        src.len(),
+        ScanMode::Scalar,
+        Limits {
+            text_chunk_bytes: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(doc.validate_links());
+    let host = node_with_id(&doc, "host");
+    let foster = node_with_id(&doc, "foster");
+    let cell = node_with_id(&doc, "cell");
+    let table = doc.first_element("table").unwrap();
+    assert_eq!(doc.node(foster).unwrap().parent, Some(host));
+    assert_eq!(
+        element_name(&doc, doc.node(cell).unwrap().parent.unwrap()),
+        "tr"
+    );
+    assert_eq!(doc.text_content(foster).as_deref(), Some("Foster child"));
+    let children: Vec<_> = doc.children(host).collect();
+    assert_eq!(children.len(), 5);
+    assert!(
+        matches!(&doc.node(children[0]).unwrap().kind, NodeKind::Text(s) if s == "Before \nOutside")
+    );
+    assert_eq!(children[1], foster);
+    assert!(matches!(&doc.node(children[2]).unwrap().kind, NodeKind::Text(s) if s == "\nAfter"));
+    assert_eq!(children[3], table);
+    assert_eq!(children[4], node_with_id(&doc, "end"));
+    assert!(
+        children.windows(2).all(|w| w[0] < w[1]),
+        "arena order follows exposed DOM"
+    );
+    for width in 1..=src.len() {
+        let other = dom_chunks(
+            src,
+            width,
+            ScanMode::Auto,
+            Limits {
+                text_chunk_bytes: 5,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(doc, other, "stream chunk {width}");
+    }
+    for text_chunk_bytes in [4, 7, 32, 1024] {
+        let other = html::parse(
+            src,
+            Limits {
+                text_chunk_bytes,
+                ..Default::default()
+            },
+            ScanMode::Auto,
+        )
+        .unwrap();
+        assert_eq!(doc.nodes(), other.nodes(), "text batch {text_chunk_bytes}");
+        assert_eq!(doc.payload_bytes(), other.payload_bytes());
+    }
+}
+
+#[test]
+fn foster_nested_table_and_predecessor_updates_do_not_reorder_normal_cells() {
+    let src=b"<div id=outer><table id=outertable><tr><td id=parent><table id=inner>text<p id=innerfoster>Inside</p><tr><td>inner cell</td></tr></table>tail</td></tr><div id=outerfoster>Outside</div></table>after</div>";
+    let doc = html::parse(src, Limits::default(), ScanMode::Scalar).unwrap();
+    assert!(doc.validate_links());
+    assert_eq!(
+        doc.node(node_with_id(&doc, "innerfoster")).unwrap().parent,
+        Some(node_with_id(&doc, "parent"))
+    );
+    assert_eq!(
+        doc.node(node_with_id(&doc, "outerfoster")).unwrap().parent,
+        Some(node_with_id(&doc, "outer"))
+    );
+    assert_eq!(
+        doc.node(node_with_id(&doc, "inner")).unwrap().parent,
+        Some(node_with_id(&doc, "parent"))
+    );
+    assert_eq!(
+        doc,
+        dom_chunks(src, 1, ScanMode::Auto, Limits::default()).unwrap()
+    );
+}
+
+#[test]
+fn modern_select_specific_scope_rules_preserve_custom_content() {
+    let src=b"<select id=s><div id=custom>Custom</div><optgroup id=g><option id=first>One<option id=second>Two<hr id=separator><optgroup id=g2><option>Third</optgroup><input id=field><p id=after>After<select id=s2><option>One<select id=ignored><p id=end>End";
+    let doc = html::parse(src, Limits::default(), ScanMode::Scalar).unwrap();
+    assert!(doc.validate_links());
+    let parent = |id| doc.node(node_with_id(&doc, id)).unwrap().parent;
+    assert_eq!(parent("custom"), Some(node_with_id(&doc, "s")));
+    assert_eq!(parent("first"), Some(node_with_id(&doc, "g")));
+    assert_eq!(parent("second"), Some(node_with_id(&doc, "g")));
+    assert_eq!(parent("separator"), Some(node_with_id(&doc, "s")));
+    assert_eq!(parent("g2"), Some(node_with_id(&doc, "s")));
+    assert_eq!(parent("field"), Some(doc.body()));
+    assert_eq!(parent("after"), Some(doc.body()));
+    assert!(!doc.nodes().iter().any(|n|matches!(&n.kind,NodeKind::Element{attributes,..} if attributes.iter().any(|a|a.name=="id" && a.value=="ignored"))));
+    assert_eq!(parent("end"), Some(doc.body()));
+    assert_eq!(
+        doc,
+        dom_chunks(src, 1, ScanMode::Auto, Limits::default()).unwrap()
+    );
+}
+
+#[test]
+fn table_text_and_fostered_nodes_keep_original_dom_budgets() {
+    let input = format!("<table>{}</table>", " ".repeat(512));
+    let limits = Limits {
+        max_dom_bytes: 128,
+        text_chunk_bytes: 4,
+        ..Default::default()
+    };
+    assert!(matches!(
+        dom_chunks(input.as_bytes(), 1, ScanMode::Auto, limits),
+        Err(Error::Limit("DOM payload bytes"))
+    ));
+    let input = b"<table><p>A</p><p>B</p><p>C</p></table>";
+    let limits = Limits {
+        max_nodes: 7,
+        ..Default::default()
+    };
+    assert!(matches!(
+        html::parse(input, limits, ScanMode::Auto),
+        Err(Error::Limit("DOM nodes"))
+    ));
+    let many = format!(
+        "<div>{}<table>{}</table></div>",
+        "<i>x</i>".repeat(1000),
+        "<p>x</p>".repeat(1000)
+    );
+    let doc = html::parse(many.as_bytes(), Limits::default(), ScanMode::Auto).unwrap();
+    assert!(doc.validate_links());
+    let outer = doc.first_element("div").unwrap();
+    assert_eq!(doc.children(outer).count(), 2001);
+    assert_eq!(doc.children(outer).last(), doc.first_element("table"));
+}
+
+#[test]
+fn fostered_document_order_drives_actual_style_source_order() {
+    // The later source tag is fostered before the table. The cascade must follow
+    // exposed document order rather than the temporary allocation order.
+    let src = b"<table><tr><td><p id=inside>Cell</p><style>#target{color:red}</style></td></tr><div><p id=outside>Outside</p><style>#target{color:green}</style></div></table><p id=target>Target";
+    let doc = html::parse(src, Limits::default(), ScanMode::Scalar).unwrap();
+    assert!(doc.validate_links());
+    assert_eq!(doc.first_element("p"), Some(node_with_id(&doc, "outside")));
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    assert_eq!(
+        style.get(
+            node_with_id(&doc, "target"),
+            space_browser::css::Property::Color
+        ),
+        Some("red")
+    );
+}
+
+#[test]
+fn structured_malformed_table_sequence_keeps_links_and_chunk_parity() {
+    let parts = [
+        "<table>",
+        "</table>",
+        "<tr>",
+        "<td>",
+        "</tr>",
+        "</td>",
+        "<tbody>",
+        "</tbody>",
+        "<p>",
+        "</p>",
+        "<div>",
+        "</div>",
+        "<select>",
+        "</select>",
+        "<option>",
+        "<hr>",
+        " text ",
+        " \n ",
+        "<!--note-->",
+        "<style>p{color:red}</style>",
+    ];
+    let mut random = 7u32;
+    let limits = Limits {
+        max_depth: 32,
+        max_nodes: 512,
+        max_dom_bytes: 8192,
+        text_chunk_bytes: 7,
+        ..Default::default()
+    };
+    for _ in 0..300 {
+        let mut text = String::from("<table>");
+        for _ in 0..48 {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            text.push_str(parts[((random >> 16) as usize) % parts.len()]);
+        }
+        let a = html::parse(text.as_bytes(), limits, ScanMode::Scalar);
+        let b = dom_chunks(text.as_bytes(), 3, ScanMode::Auto, limits);
+        assert_eq!(a, b, "{text}");
+        match a {
+            Ok(doc) => assert!(doc.validate_links(), "{text}"),
+            Err(Error::Limit(_)) => {}
+            Err(e) => panic!("unexpected {e}: {text}"),
+        }
+    }
+}

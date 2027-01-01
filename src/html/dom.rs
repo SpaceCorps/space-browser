@@ -181,6 +181,13 @@ enum Mode {
     InBody,
     AfterBody,
 }
+// The preceding sibling is recorded when an open table is created. Foster
+// insertion never rescans a potentially enormous sibling list.
+struct OpenTable {
+    id: NodeId,
+    stack_index: usize,
+    previous: Option<NodeId>,
+}
 struct Builder {
     limits: Limits,
     nodes: Vec<Node>,
@@ -191,6 +198,9 @@ struct Builder {
     mode: Mode,
     doctype_seen: bool,
     strip_initial_lf: Option<NodeId>,
+    open_tables: Vec<OpenTable>,
+    table_text: String,
+    fostered: bool,
     payload: usize,
     recoveries: u64,
 }
@@ -212,6 +222,9 @@ impl Builder {
             mode: Mode::BeforeHtml,
             doctype_seen: false,
             strip_initial_lf: None,
+            open_tables: vec![],
+            table_text: String::new(),
+            fostered: false,
             payload: 0,
             recoveries: 0,
         }
@@ -236,7 +249,7 @@ impl Builder {
             .ok_or(Error::Limit("DOM payload bytes"))?;
         Ok(())
     }
-    fn add(&mut self, parent: NodeId, kind: NodeKind) -> Result<NodeId, Error> {
+    fn allocate_node(&mut self, parent: NodeId, kind: NodeKind) -> Result<NodeId, Error> {
         if self.nodes.len() >= self.limits.max_nodes {
             return Err(Error::Limit("DOM nodes"));
         }
@@ -258,7 +271,6 @@ impl Builder {
         };
         self.charge(charge)?;
         let id = NodeId::from_index(self.nodes.len() as u32).unwrap();
-        let last = self.nodes[parent.index() as usize].last_child;
         self.nodes.push(Node {
             kind,
             parent: Some(parent),
@@ -266,6 +278,11 @@ impl Builder {
             last_child: None,
             next_sibling: None,
         });
+        Ok(id)
+    }
+    fn add(&mut self, parent: NodeId, kind: NodeKind) -> Result<NodeId, Error> {
+        let last = self.nodes[parent.index() as usize].last_child;
+        let id = self.allocate_node(parent, kind)?;
         if let Some(last) = last {
             self.nodes[last.index() as usize].next_sibling = Some(id);
         } else {
@@ -296,14 +313,224 @@ impl Builder {
         attributes: Vec<Attribute>,
         push: bool,
     ) -> Result<NodeId, Error> {
+        self.element_adjusted(name, attributes, push, false)
+    }
+    fn element_adjusted(
+        &mut self,
+        name: String,
+        attributes: Vec<Attribute>,
+        push: bool,
+        foster: bool,
+    ) -> Result<NodeId, Error> {
         if push && self.stack.len() >= self.limits.max_depth {
             return Err(Error::Limit("open element depth"));
         }
-        let id = self.add(self.current(), NodeKind::Element { name, attributes })?;
+        let is_table = name == "table" && push;
+        let parent = self.current();
+        let previous = self.nodes[parent.index() as usize].last_child;
+        let kind = NodeKind::Element { name, attributes };
+        let id = if foster {
+            self.foster_node(kind)?
+        } else {
+            self.add(parent, kind)?
+        };
+        if is_table {
+            // Closed tables are discarded lazily; metadata stays depth-bounded.
+            while self
+                .open_tables
+                .last()
+                .is_some_and(|t| self.stack.get(t.stack_index) != Some(&t.id))
+            {
+                self.open_tables.pop();
+            }
+            self.open_tables.push(OpenTable {
+                id,
+                stack_index: self.stack.len(),
+                previous,
+            });
+        }
         if push {
             self.stack.push(id);
         }
         Ok(id)
+    }
+    fn table_index(&self) -> Option<usize> {
+        for (i, &id) in self.stack.iter().enumerate().rev() {
+            match self.name(id) {
+                Some("table") => return Some(i),
+                Some("template") => break,
+                _ => {}
+            }
+        }
+        None
+    }
+    fn table_target(&self) -> Option<usize> {
+        if !matches!(
+            self.current_name(),
+            "table" | "tbody" | "tfoot" | "thead" | "tr"
+        ) {
+            return None;
+        }
+        let id = self.stack[self.table_index()?];
+        self.open_tables.iter().rposition(|t| t.id == id)
+    }
+    fn foster_node(&mut self, kind: NodeKind) -> Result<NodeId, Error> {
+        let Some(index) = self.table_target() else {
+            return self.add(self.current(), kind);
+        };
+        let table = self.open_tables[index].id;
+        let previous = self.open_tables[index].previous;
+        let parent = self.nodes[table.index() as usize]
+            .parent
+            .expect("open table has parent");
+        let id = self.allocate_node(parent, kind)?;
+        self.nodes[id.index() as usize].next_sibling = Some(table);
+        if let Some(prev) = previous {
+            self.nodes[prev.index() as usize].next_sibling = Some(id);
+        } else {
+            self.nodes[parent.index() as usize].first_child = Some(id);
+        }
+        self.open_tables[index].previous = Some(id);
+        self.fostered = true;
+        Ok(id)
+    }
+    fn flush_table_text(&mut self) -> Result<(), Error> {
+        if self.table_text.is_empty() {
+            return Ok(());
+        }
+        let text = std::mem::take(&mut self.table_text);
+        if whitespace(&text) {
+            return self.text(self.current(), text);
+        }
+        self.error();
+        if let Some(i) = self.table_target()
+            && let Some(prev) = self.open_tables[i].previous
+            && matches!(self.nodes[prev.index() as usize].kind, NodeKind::Text(_))
+        {
+            self.charge(text.len())?;
+            if let NodeKind::Text(existing) = &mut self.nodes[prev.index() as usize].kind {
+                existing.push_str(&text);
+            }
+            return Ok(());
+        }
+        self.foster_node(NodeKind::Text(text))?;
+        Ok(())
+    }
+    // A table character run is classified as a whole; tokenizer chunk boundaries
+    // must not change whether preceding spaces stay inside or move before the table.
+    // Pending bytes count against the same DOM payload budget before allocation.
+    fn queue_table_text(&mut self, text: String) -> Result<(), Error> {
+        self.payload
+            .checked_add(self.table_text.len())
+            .and_then(|n| n.checked_add(text.len()))
+            .filter(|&n| n <= self.limits.max_dom_bytes)
+            .ok_or(Error::Limit("DOM payload bytes"))?;
+        self.table_text
+            .try_reserve(text.len())
+            .map_err(|_| Error::Limit("table text allocation"))?;
+        self.table_text.push_str(&text);
+        Ok(())
+    }
+    fn clear_to_table_context(&mut self, names: &[&str]) {
+        if let Some(table) = self.table_index()
+            && let Some(i) = (table..self.stack.len())
+                .rev()
+                .find(|&i| self.name(self.stack[i]).is_some_and(|s| names.contains(&s)))
+        {
+            self.stack.truncate(i + 1);
+        }
+    }
+    fn select_in_scope(&self) -> bool {
+        self.element_in_scope("select")
+    }
+    fn element_in_scope(&self, target: &str) -> bool {
+        for &id in self.stack.iter().rev() {
+            match self.name(id) {
+                Some(name) if name == target => return true,
+                Some(
+                    "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object"
+                    | "template",
+                ) => break,
+                _ => {}
+            }
+        }
+        false
+    }
+    fn implied_end_tags(&mut self, except_optgroup: bool) {
+        while matches!(
+            self.current_name(),
+            "dd" | "dt" | "li" | "option" | "optgroup" | "p" | "rb" | "rp" | "rt" | "rtc"
+        ) && !(except_optgroup && self.current_name() == "optgroup")
+        {
+            self.stack.pop();
+        }
+    }
+    // The public arena has always been parent-before-child, and consumers
+    // additionally inspect source-order indices. Foster insertion is the first
+    // case requiring earlier sibling positions: canonicalize to tree order once,
+    // before NodeIds are exposed. A 4-byte permutation per node is temporary,
+    // and no second arena or string copies are needed.
+    fn canonicalize_order(&mut self) -> Result<(), Error> {
+        if !self.fostered {
+            return Ok(());
+        }
+        let mut order = Vec::new();
+        order
+            .try_reserve_exact(self.nodes.len())
+            .map_err(|_| Error::Limit("DOM order allocation"))?;
+        order.resize(self.nodes.len(), u32::MAX);
+        let mut current = Some(NodeId::ROOT);
+        for next in 0..self.nodes.len() {
+            let id = current.ok_or(Error::Poisoned)?;
+            let slot = order.get_mut(id.index() as usize).ok_or(Error::Poisoned)?;
+            if *slot != u32::MAX {
+                return Err(Error::Poisoned);
+            }
+            *slot = next as u32;
+            let n = &self.nodes[id.index() as usize];
+            if let Some(child) = n.first_child {
+                current = Some(child);
+                continue;
+            }
+            let mut up = id;
+            current = loop {
+                let n = &self.nodes[up.index() as usize];
+                if let Some(sibling) = n.next_sibling {
+                    break Some(sibling);
+                }
+                if let Some(parent) = n.parent {
+                    // Every allocation used an existing parent. Preserve the
+                    // strict parent-before-child invariant even before reindexing.
+                    if parent >= up {
+                        return Err(Error::Poisoned);
+                    }
+                    up = parent;
+                } else {
+                    break None;
+                }
+            };
+        }
+        if current.is_some() {
+            return Err(Error::Poisoned);
+        }
+        let remap = |id: NodeId| NodeId::from_index(order[id.index() as usize]).unwrap();
+        for n in &mut self.nodes {
+            n.parent = n.parent.map(remap);
+            n.first_child = n.first_child.map(remap);
+            n.last_child = n.last_child.map(remap);
+            n.next_sibling = n.next_sibling.map(remap);
+        }
+        self.html = self.html.map(remap);
+        self.head = self.head.map(remap);
+        self.body = self.body.map(remap);
+        for i in 0..order.len() {
+            while order[i] as usize != i {
+                let target = order[i] as usize;
+                self.nodes.swap(i, target);
+                order.swap(i, target);
+            }
+        }
+        Ok(())
     }
     fn implied(&mut self, name: &str) -> Result<NodeId, Error> {
         self.element(name.into(), vec![], true)
@@ -412,16 +639,25 @@ impl Builder {
             self.close_in_scope(&["dt", "dd"], &["dl"]);
             self.close_in_scope(&["p"], &["table", "td", "th"]);
         }
-        if name == "option" && self.current_name() == "option" {
-            self.close("option");
+        // Current HTML Standard uses ordinary in-body processing for customizable
+        // selects, with these specific scope rules rather than the old in-select mode.
+        if matches!(name.as_str(), "select" | "input") && self.select_in_scope() {
+            self.error();
+            self.close("select");
+            if name == "select" {
+                return Ok(());
+            }
         }
-        if name == "optgroup" {
-            if self.current_name() == "option" {
-                self.close("option");
+        if matches!(name.as_str(), "option" | "optgroup" | "hr") && self.select_in_scope() {
+            self.implied_end_tags(name == "option");
+            if self.element_in_scope("option")
+                || (name != "option" && self.element_in_scope("optgroup"))
+            {
+                self.error();
             }
-            if self.current_name() == "optgroup" {
-                self.close("optgroup");
-            }
+        } else if matches!(name.as_str(), "option" | "optgroup") && self.current_name() == "option"
+        {
+            self.close("option");
         }
         if heading(&name) && heading(self.current_name()) {
             let n = self.current_name().to_owned();
@@ -430,27 +666,52 @@ impl Builder {
         if closes_p(&name) {
             self.close_in_scope(&["p"], &["table", "td", "th", "button"]);
         }
+        if matches!(
+            name.as_str(),
+            "caption" | "col" | "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
+        ) && self.table_index().is_none()
+        {
+            self.error();
+            return Ok(());
+        }
         match name.as_str() {
             "thead" | "tbody" | "tfoot" => {
                 self.close_in_scope(&["td", "th"], &["table"]);
                 self.close_in_scope(&["tr"], &["table"]);
                 self.close_in_scope(&["thead", "tbody", "tfoot"], &["table"]);
+                self.clear_to_table_context(&["table"]);
             }
             "tr" => {
                 self.close_in_scope(&["td", "th"], &["table"]);
                 self.close_in_scope(&["tr"], &["table"]);
+                self.clear_to_table_context(&["table", "thead", "tbody", "tfoot"]);
                 if self.current_name() == "table" {
                     self.implied("tbody")?;
                 }
             }
             "td" | "th" => {
                 self.close_in_scope(&["td", "th"], &["tr", "table"]);
+                self.clear_to_table_context(&["table", "thead", "tbody", "tfoot", "tr"]);
                 if self.current_name() == "table" {
                     self.implied("tbody")?;
                 }
                 if matches!(self.current_name(), "thead" | "tbody" | "tfoot") {
                     self.implied("tr")?;
                 }
+            }
+            "caption" | "colgroup" => self.clear_to_table_context(&["table"]),
+            "col" if self.current_name() == "table" => {
+                self.implied("colgroup")?;
+            }
+            "table"
+                if self.table_index().is_some_and(|table| {
+                    !self.stack[table + 1..]
+                        .iter()
+                        .any(|&id| matches!(self.name(id), Some("td" | "th" | "caption")))
+                }) =>
+            {
+                self.error();
+                self.close("table");
             }
             _ => {}
         }
@@ -459,7 +720,31 @@ impl Builder {
             self.error();
         }
         let strip = matches!(name.as_str(), "pre" | "listing" | "textarea");
-        let id = self.element(name, attrs, !void)?;
+        let structural = matches!(
+            name.as_str(),
+            "table"
+                | "caption"
+                | "col"
+                | "colgroup"
+                | "thead"
+                | "tbody"
+                | "tfoot"
+                | "tr"
+                | "td"
+                | "th"
+                | "style"
+                | "script"
+                | "template"
+                | "form"
+        ) || (name == "input"
+            && attrs
+                .iter()
+                .any(|a| a.name == "type" && a.value.eq_ignore_ascii_case("hidden")));
+        let foster = !structural && self.table_target().is_some();
+        if foster {
+            self.error();
+        }
+        let id = self.element_adjusted(name, attrs, !void, foster)?;
         if strip {
             self.strip_initial_lf = Some(id);
         }
@@ -476,6 +761,13 @@ impl Builder {
                 return Ok(());
             }
         }
+        if self.mode == Mode::InBody
+            && self.table_target().is_some()
+            && let Token::Text(text) = token
+        {
+            return self.queue_table_text(text);
+        }
+        self.flush_table_text()?;
         loop {
             if let Token::Text(s) = &mut token {
                 match self.mode {
@@ -704,6 +996,7 @@ impl Builder {
         }
     }
     fn finish(mut self, stats: Stats) -> Result<Document, Error> {
+        self.flush_table_text()?;
         if self.html.is_none() {
             self.html(vec![])?;
         }
@@ -714,6 +1007,7 @@ impl Builder {
             self.leave_head();
             self.body(vec![])?;
         }
+        self.canonicalize_order()?;
         let doc = Document {
             nodes: self.nodes,
             html: self.html.unwrap(),
@@ -723,6 +1017,9 @@ impl Builder {
             stats,
             tree_recoveries: self.recoveries,
         };
+        if self.fostered && !doc.validate_links() {
+            return Err(Error::Poisoned);
+        }
         debug_assert!(doc.validate_links());
         Ok(doc)
     }

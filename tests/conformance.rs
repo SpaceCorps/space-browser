@@ -102,12 +102,11 @@ const CASES: &[Case] = &[
         Parent("x"),
         "tbody",
     ),
-    gap(
+    pass(
         "html.table-foster-parent",
         "<table><p id=x>Outside</p><tr><td>Cell</td></tr></table>",
         Parent("x"),
         "body",
-        "table",
     ),
     gap(
         "html.adoption-agency",
@@ -116,12 +115,37 @@ const CASES: &[Case] = &[
         "i",
         "p",
     ),
-    gap(
-        "html.select-insertion-mode",
-        "<select><div id=x>Ignored</div><option>Choice</option></select>",
+    // Current WHATWG HTML parsing preserves customizable select content;
+    // the historical in-select removal expectation was stale, not a bug fix.
+    pass(
+        "html.customizable-select-content",
+        "<select><div id=x>Custom</div><option>Choice</option></select>",
+        Parent("x"),
+        "select",
+    ),
+    pass(
+        "html.nested-select-closes-outer",
+        "<select><option>One<select><p id=x>After",
+        Parent("x"),
+        "body",
+    ),
+    pass(
+        "html.select-input-closes-outer",
+        "<select><option>One<input id=x>",
+        Parent("x"),
+        "body",
+    ),
+    pass(
+        "html.select-hr-ends-option",
+        "<select><optgroup><option>One<hr id=x></select>",
+        Parent("x"),
+        "select",
+    ),
+    pass(
+        "html.stray-table-cell",
+        "<td id=x>Outside",
         Exists("x"),
         "false",
-        "true",
     ),
     pass(
         "css.specificity",
