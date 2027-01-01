@@ -1,6 +1,6 @@
 use super::{
     Budget, CancelToken, Error, Limits, Stats,
-    selectors::{self, Key, Selector, Specificity},
+    selectors::{self, Key, MatchContext, Selector, SiblingIndex, Specificity},
     syntax::{self, Kind, Token},
 };
 use crate::html::{Document, NodeId, NodeKind};
@@ -131,6 +131,7 @@ struct Indexed {
 }
 #[derive(Default)]
 struct Sheet {
+    needs_siblings: bool,
     rules: Vec<Vec<Declaration>>,
     indexed: Vec<Indexed>,
     universal: Vec<usize>,
@@ -146,6 +147,7 @@ impl Sheet {
         let rule = self.rules.len();
         self.rules.push(declarations);
         for selector in selectors {
+            self.needs_siblings |= selector.needs_siblings();
             let i = self.indexed.len();
             let key = selector.key();
             self.indexed.push(Indexed { selector, rule });
@@ -1236,7 +1238,7 @@ fn apply(
 fn apply_candidates(
     ids: &[usize],
     sheet: &Sheet,
-    doc: &Document,
+    ctx: &MatchContext<'_>,
     node: NodeId,
     winners: &mut [Option<Winner>; COUNT],
     custom: &mut BTreeMap<u32, Winner>,
@@ -1246,7 +1248,7 @@ fn apply_candidates(
         b.work(1)?;
         b.stats.candidate_checks += 1;
         let indexed = &sheet.indexed[i];
-        if indexed.selector.matches(doc, node, b)? {
+        if indexed.selector.matches(ctx, node, b)? {
             b.stats.matched_selectors += 1;
             apply(
                 &sheet.rules[indexed.rule],
@@ -1719,6 +1721,15 @@ fn finish(
     mut b: Budget,
 ) -> Result<StyleTable, Error> {
     b.check_cancel()?;
+    let siblings = if sheet.needs_siblings {
+        Some(SiblingIndex::build(doc, &mut b)?)
+    } else {
+        None
+    };
+    let ctx = MatchContext {
+        doc,
+        siblings: siblings.as_ref(),
+    };
     let mut initial = [0; COUNT];
     for &p in Property::ALL {
         initial[p.index()] = pool.intern(p.initial(), &b)?;
@@ -1750,7 +1761,7 @@ fn finish(
         apply_candidates(
             &sheet.universal,
             sheet,
-            doc,
+            &ctx,
             id,
             &mut winners,
             &mut custom,
@@ -1760,7 +1771,7 @@ fn finish(
             apply_candidates(
                 candidates,
                 sheet,
-                doc,
+                &ctx,
                 id,
                 &mut winners,
                 &mut custom,
@@ -1773,7 +1784,7 @@ fn finish(
                 apply_candidates(
                     candidates,
                     sheet,
-                    doc,
+                    &ctx,
                     id,
                     &mut winners,
                     &mut custom,
@@ -1788,7 +1799,7 @@ fn finish(
                     apply_candidates(
                         candidates,
                         sheet,
-                        doc,
+                        &ctx,
                         id,
                         &mut winners,
                         &mut custom,

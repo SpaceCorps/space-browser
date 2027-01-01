@@ -1,6 +1,6 @@
 # Web compatibility: measured static-engine baseline
 
-Initial baseline: source commit `87d3a2d50778bae1bebd1140758f0aab30daef65` (Android HTTPS preview merged), 19/29 passing original cases before later increments. The current matrix includes responsive media-query, parser recovery, bounded custom-property and basic flex increments described below. This is an engineering coverage matrix, not a percent of websites that work. No website corpus, pixel-level comparison, complete browser performance, or general WPT pass rate has been measured.
+Initial baseline: source commit `87d3a2d50778bae1bebd1140758f0aab30daef65` (Android HTTPS preview merged), 19/29 passing original cases before later increments. The current matrix includes responsive media-query, parser recovery, bounded custom-property, basic flex, and element sibling-selector increments described below. This is an engineering coverage matrix, not a percent of websites that work. No website corpus, pixel-level comparison, complete browser performance, or general WPT pass rate has been measured.
 
 ## Reproducible tests
 
@@ -10,15 +10,15 @@ Run:
 
 The original small HTML/CSS cases in `tests/conformance.rs` run **actual** scalar HTML parse, seven-byte chunked automatic parse (require identical DOM), author CSS computation with explicit viewport context, and CPU layout/display-list construction at 360×640 CSS px. Bounds: source 4 KiB, DOM 256 nodes/depth 32/payload 16 KiB, CSS 4 KiB/250k matching work/256 styles, layout 512 draws/64 KiB retained/8,192 px extent. No external files, script, network, reference fonts, or mutable profile. Geometry assertions use deterministic core text measurement, not Android or desktop pixel rendering.
 
-33 conformance cases after responsive media, parser recovery, bounded custom-variable and basic flex increments (one local test run, not a benchmark):
+33 conformance cases after responsive media, parser recovery, bounded custom-variable, basic flex and element sibling-selector increments (one local test run, not a benchmark):
 
 | Host-independent capability | Pass | Exact known gaps |
 |---|---:|---|
 | HTML tree, character references, attributes | 14 | 1: formatting reconstruction/adoption agency |
-| CSS author cascade/selectors | 7 | 2: adjacent sibling, first-child |
+| CSS author cascade/selectors | 9 | 0 in this narrow fixture set |
 | Layout geometry | 5 | 2: grid columns, absolute positioning |
 | Nonexecuting script/style source suppression | 2 | 0 |
-| Total | 28 | 5 |
+| Total | 30 | 3 |
 
 Each expected gap includes its exact observed value (e.g. formatting reconstruction fails; grid children stack; unsupported selector returns default black). It is not ignored or marked conformant. An error, panic, changed output, previously working feature failure, or unexpectedly fixed gap fails CI; when implementation improves, independently verify standard behavior and promote the case to pass in the same fix. Do not change expected standards behavior to match engine output. This tiny set deliberately chooses gaps as well as successes; numbers cannot extrapolate to website market share.
 
@@ -29,7 +29,7 @@ The following combines the above **measured** tests with scope from source and e
 | Area | Measured / implemented | Remaining for ordinary websites |
 |---|---|---|
 | HTML | Above; streaming UTF-8 compact arena, all WHATWG named entities, ordinary raw-text/RCDATA, conservative recovery, implied structure | Full insertion modes, foreign SVG/MathML namespaces/integration, templates, forms, fragment parser, encodings, quirks; differential tree corpus |
-| CSS | Above; basic type/class/ID/attribute/child/descendant, important, inline, inherit/source order; indexed bounded cascade | Full selector semantics, full CSS variable substitution and computed values (whole var() longhand and :root now supported), full viewport/media propagation (Android bounded screen conditions now implemented), feature/container queries, author sheets/imports, cascade layers, units/shorthand accuracy |
+| CSS | Above; basic type/class/ID/attribute/child/descendant/sibling and structural child selectors, important, inline, inherit/source order; indexed bounded cascade | Full selector semantics, full CSS variable substitution and computed values (whole var() longhand and :root now supported), full viewport/media propagation (Android bounded screen conditions now implemented), feature/container queries, author sheets/imports, cascade layers, units/shorthand accuracy |
 | Layout and paint | Above; normal flow, wrapping, dimensions, margins/padding, basic backgrounds/borders and scrolling; desktop has separate shaping/raster/native integration | Complete flex sizing/wrap, Grid, table and inline-block, margin collapse, positioning/sticky/fixed/stacking, floats, overflow/scroll/clip, full line breaking/bidi, scalable compositing; visual reftests |
 | Resources | Windows native static lane has bounded same-origin CSS and selected raster decoders; Android static HTTPS currently renders embedded styles/text only; images/placeholders at the core stage | Bounded resource fetch/decode on Android, stylesheet order, cache/security policy, srcset/picture, SVG, font loading, media |
 | DOM + JS | Existing bounded QuickJS local trusted-fixture realm, retained callback machinery, separate WebMCP approval registry; core DOM read-only/not full browser DOM | Mutable standards DOM, Web IDL and event-loop semantics, async microtasks/tasks, events, navigation/history, fetch, workers, timers, storage, forms; no remote JS before isolation |
@@ -66,3 +66,5 @@ The bounded custom-property increment then promotes the original variable case a
 ## Flex layout increment
 
 The former row geometry gap now passes using actual DOM/CSS and display commands; no fixture-specific branch. Local measurement on the flex branch based on a5e89846, before the CSS variables merge: **27 pass / 6 known gaps of 33; no unexpected results**. After combining with merged variable support: **28 pass / 5 known gaps of 33**. Nine separate real-layout tests exercise explicit and simple measured item widths, row/column gap/alignment/stretch, box boundaries, nested layout, mobile text and exact painted link hits, unsupported-feature fallback and output limits. Only the implemented single-line subset is claimed: [layout design](layout.md#bounded-single-line-flex-subset).
+
+The element sibling-selector increment promotes the existing adjacent-sibling and first-child cases after actual cascade/paint verification: **30 pass / 3 known gaps of 33**. Direct tests also cover subsequent siblings, last/only-child, comments/text, foster-parented element order, complex backtracking, cache isolation, unchanged restricted trusted query syntax and work bounds. This small set is not full Selectors conformance.
