@@ -231,12 +231,11 @@ const CASES: &[Case] = &[
         SameRow("a", "b"),
         "true",
     ),
-    gap(
+    pass(
         "layout.grid-columns",
         "<div style='display:grid;grid-template-columns:1fr 1fr'><div id=a>One</div><div id=b>Two</div></div>",
         SameRow("a", "b"),
         "true",
-        "false",
     ),
     gap(
         "layout.absolute-offset",
