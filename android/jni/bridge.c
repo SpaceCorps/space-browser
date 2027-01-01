@@ -84,3 +84,27 @@ JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_NativePage_stylesheetP
     if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)written, (const jbyte *)buffer);
     return result;
 }
+
+/* Only the non-exported isolated service declares this JNI method. */
+#define MAX_IMAGE_INPUT (256u * 1024u)
+#define MAX_IMAGE_OUTPUT (8u + 512u * 512u * 4u)
+extern size_t sb_android_isolated_decode(uint32_t, const uint8_t *, size_t, uint8_t *, size_t);
+JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_DecodeService_decodeNative(JNIEnv *env, jclass owner, jint format, jbyteArray encoded) {
+    (void)owner;
+    if (format < 1 || format > 3 || encoded == NULL) return NULL;
+    jsize length = (*env)->GetArrayLength(env, encoded);
+    if (length <= 0 || (size_t)length > MAX_IMAGE_INPUT || (*env)->ExceptionCheck(env)) return NULL;
+    uint8_t *input = malloc((size_t)length);
+    uint8_t *output = malloc(MAX_IMAGE_OUTPUT);
+    if (input == NULL || output == NULL) { free(input); free(output); return NULL; }
+    (*env)->GetByteArrayRegion(env, encoded, 0, length, (jbyte *)input);
+    size_t written = (*env)->ExceptionCheck(env) ? 0 : sb_android_isolated_decode((uint32_t)format, input, (size_t)length, output, MAX_IMAGE_OUTPUT);
+    free(input);
+    jbyteArray result = NULL;
+    if (written >= 12 && written <= MAX_IMAGE_OUTPUT && !(*env)->ExceptionCheck(env)) {
+        result = (*env)->NewByteArray(env, (jsize)written);
+        if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)written, (const jbyte *)output);
+    }
+    free(output);
+    return result;
+}

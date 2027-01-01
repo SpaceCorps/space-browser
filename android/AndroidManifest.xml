@@ -6,6 +6,7 @@
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:allowBackup="false" android:usesCleartextTraffic="false" android:extractNativeLibs="true"
         android:supportsRtl="true" android:debuggable="false">
+        <service android:name=".DecodeService" android:exported="false" android:isolatedProcess="true" android:process=":raster" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>

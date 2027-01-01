@@ -9,3 +9,4 @@ resolver = "3"
 crate-type = ["rlib", "staticlib"]
 [dependencies]
 space-browser = { path = ".." }
+space-browser-raster = { path = "../raster" }

@@ -6,6 +6,8 @@ on:
       - 'src/**'
       - 'Cargo.toml'
       - 'data/**'
+      - 'raster/**'
+      - 'scripts/generate_third_party_notices.py'
       - '.github/workflows/android-ci.yml'
       - '.github/workflows/android-release.yml'
   workflow_dispatch:
@@ -24,6 +26,7 @@ jobs:
       - name: Test actual Rust mobile layout and release version rules
         run: |
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy --target aarch64-linux-android --target x86_64-linux-android
+          cargo fetch --locked --manifest-path android/Cargo.toml
           cargo fmt --manifest-path android/Cargo.toml --check
           cargo test --offline --locked --manifest-path android/Cargo.toml -j 2
           cargo clippy --offline --locked --manifest-path android/Cargo.toml --all-targets -j 2 -- -D warnings
@@ -38,6 +41,7 @@ jobs:
           source android/sdk-env.sh
           sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;29.0.14206865'
           bash android/build-apk.sh
+          bash android/build-decoder-fixture.sh "$RUNNER_TEMP/decoder-fixture"
       - name: Sign ephemeral emulator-test APK (never publish)
         run: |
           set -euo pipefail
@@ -51,6 +55,8 @@ jobs:
           mkdir "$dir"
           file="space-browser-v$version-android-ci-test.apk"
           "$bt/apksigner" sign --ks "$RUNNER_TEMP/emulator-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias emulator-test --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$dir/$file" "android/out/space-browser-v$version-android-unsigned.apk"
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/emulator-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias emulator-test --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$RUNNER_TEMP/decoder-fixture/decoder-fixture-test.apk" "$RUNNER_TEMP/decoder-fixture/decoder-fixture-unsigned.apk"
+          "$bt/apksigner" verify --verbose "$RUNNER_TEMP/decoder-fixture/decoder-fixture-test.apk"
           "$bt/apksigner" verify --verbose --print-certs "$dir/$file" | tee "$dir/signature.txt"
           grep -Fxq 'Signer #1 certificate DN: CN=Space Browser CI Test Only' "$dir/signature.txt"
           grep -Fq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$dir/signature.txt"
@@ -72,6 +78,7 @@ jobs:
           dir="$RUNNER_TEMP/android-test-only"
           file="space-browser-v$version-android-ci-test.apk"
           (cd "$dir" && sha256sum "$file" | cmp - "$file.sha256")
+          bash android/smoke-decoder-isolation.sh "$dir/$file" "$RUNNER_TEMP/decoder-fixture/decoder-fixture-test.apk" "$RUNNER_TEMP/space-browser-android-smoke"
           bash android/smoke-apk.sh "$dir/$file" "$RUNNER_TEMP/space-browser-android-smoke"
           (cd "$dir" && sha256sum "$file" | cmp - "$file.sha256")
           cp "$dir/$file.sha256" "$RUNNER_TEMP/space-browser-android-smoke/tested-apk.sha256"

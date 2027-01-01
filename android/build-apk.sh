@@ -48,11 +48,35 @@ grep -Fq "launchable-activity: name='tech.spacecorps.browser.MainActivity'" "$OU
 "$BT/aapt2" dump permissions "$OUT/$FILE" | tee "$OUT/permissions.txt"
 [[ "$(grep '^uses-permission:' "$OUT/permissions.txt")" == "uses-permission: name='android.permission.INTERNET'" ]]
 ! grep -q '^uses-permission-sdk-' "$OUT/permissions.txt"
+"$BT/aapt2" dump xmltree "$OUT/$FILE" --file AndroidManifest.xml > "$OUT/manifest-tree.txt"
+# The packaged manifest (not just source) must retain a single, private,
+# permission-isolated codec service before any APK can be distributed.
+python3 - "$OUT/manifest-tree.txt" <<'PY'
+import re,sys
+lines=open(sys.argv[1], encoding="utf-8").read().splitlines()
+sections=[]
+for i,line in enumerate(lines):
+    match=re.match(r"^( +)E: service \(line=",line)
+    if not match:
+        continue
+    depth=len(match.group(1))
+    end=i+1
+    while end<len(lines):
+        next_element=re.match(r"^( +)E: ", lines[end])
+        if next_element and len(next_element.group(1))<=depth:
+            break
+        end+=1
+    sections.append("\n".join(lines[i:end]))
+required=('android:name(0x01010003)=".DecodeService"', 'android:exported(0x01010010)=false',
+          'android:process(0x01010011)=":raster"', 'android:isolatedProcess(0x010103a9)=true')
+if len(sections)!=1 or not all(item in sections[0] for item in required):
+    raise SystemExit("Packaged isolated decoder manifest mismatch")
+PY
 python3 - "$OUT/$FILE" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
     names=set(z.namelist())
-    for name in ('AndroidManifest.xml','classes.dex','lib/arm64-v8a/libspace_browser_android.so','lib/x86_64/libspace_browser_android.so','assets/notices/RUST_STDLIB_COPYRIGHT.html','assets/notices/NDK_NOTICE.txt'):
+    for name in ('AndroidManifest.xml','classes.dex','lib/arm64-v8a/libspace_browser_android.so','lib/x86_64/libspace_browser_android.so','assets/notices/RUST_STDLIB_COPYRIGHT.html','assets/notices/NDK_NOTICE.txt','assets/notices/ANDROID_AARCH64_NOTICES.md','assets/notices/ANDROID_X86_64_NOTICES.md'):
         assert name in names, name
     assert {n for n in names if n.startswith('lib/') and n.endswith('.so')} == {'lib/arm64-v8a/libspace_browser_android.so','lib/x86_64/libspace_browser_android.so'}
     assert z.testzip() is None

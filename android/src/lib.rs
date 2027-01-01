@@ -1,6 +1,7 @@
 //! Bounded Android host bridge: trusted local fixture and fetched inert HTML/text bytes.
 use space_browser::{css, html, layout};
 use std::{cell::Cell, ffi::c_void};
+mod isolated_decode;
 
 pub const MAX_PACKET: usize = 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 512 * 1024;
