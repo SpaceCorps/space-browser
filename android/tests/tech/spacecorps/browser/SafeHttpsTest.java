@@ -36,7 +36,16 @@ public final class SafeHttpsTest {
         denyWire("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 524289\r\n\r\n");
         denyWire("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\nX\r\nhello\r\n");
         denyWire("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nx");
+        check(SafeHttps.cssAddress(base,"../styles.css").toString().equals("https://example.com/styles.css"),"same-origin CSS");
+        for(String bad:new String[]{"https://iana.org/styles.css","//iana.org/x","http://example.com/x","https://127.0.0.1/x"}){try{SafeHttps.cssAddress(base,bad);throw new AssertionError("unsafe stylesheet URI accepted");}catch(SafeHttps.Refused expected){}}
+        check(Arrays.equals(SafeHttps.testCssResponse(latin("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 3\r\n\r\nx{}")),latin("x{}")),"typed CSS response");
+        for(String bad:new String[]{"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 3\r\n\r\nx{}","HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 32769\r\n\r\n"}){try{SafeHttps.testCssResponse(latin(bad));throw new AssertionError("unsafe CSS MIME/size accepted");}catch(IOException expected){}}
+        check(SafeHttps.testResponse(uri,latin("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: style-src 'none'\r\nContent-Length: 3\r\n\r\n<p>")).csp,"CSP automatic resource denial signal");
+        ByteArrayOutputStream larger=new ByteArrayOutputStream();try(GZIPOutputStream zip=new GZIPOutputStream(larger)){zip.write(new byte[SafeHttps.MAX_CSS+1]);}ByteArrayOutputStream cssWire=new ByteArrayOutputStream();cssWire.write(latin("HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Encoding: gzip\r\nContent-Length: "+larger.size()+"\r\n\r\n"));larger.writeTo(cssWire);try{SafeHttps.testCssResponse(cssWire.toByteArray());throw new AssertionError("CSS gzip decoded cap bypass");}catch(IOException expected){}
         System.out.println("PASS: public HTTPS policy, relative links, DNS IP classes, exact/bounded HTTP framing, gzip MIME and size denial.");
+        if(args.length==1&&args[0].equals("--public-css")){
+            URI page=SafeHttps.address("https://play.spacecorps.tech/mods/");SafeHttps.Document actual=SafeHttps.fetch(page,new SafeHttps.Cancel());check(!actual.csp&&!actual.plain&&new String(actual.utf8,StandardCharsets.UTF_8).contains("Community mods"),"actual public CSS page");long deadline=SafeHttps.cssDeadline();byte[] primary=SafeHttps.fetchCss(actual.uri,"/style.css",deadline,new SafeHttps.Cancel()), secondary=SafeHttps.fetchCss(actual.uri,"style.css?v=5",deadline,new SafeHttps.Cancel());check(primary.length>100&&secondary.length>100,"actual same-origin CSS bytes");System.out.println("Actual HTTPS CSS verified: "+primary.length+" + "+secondary.length+" UTF-8 bytes.");
+        }
         if(args.length==1&&args[0].equals("--public")){
             SafeHttps.Document actual=SafeHttps.fetch(uri,new SafeHttps.Cancel());String text=new String(actual.utf8,StandardCharsets.UTF_8);
             check(actual.uri.toString().equals("https://example.com/")&&text.contains("Example Domain"),"actual public HTTPS content");
