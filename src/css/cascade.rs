@@ -480,6 +480,27 @@ fn is_var(t: &[Token], i: usize) -> bool {
 fn contains_var(t: &[Token]) -> bool {
     (0..t.len()).any(|i| is_var(t, i))
 }
+// Defer grammar only when every var() has valid argument syntax. A
+// malformed var(foo)/var() is a parse-time bad declaration, not a valid
+// reference to an unavailable custom property.
+fn valid_var_calls(t: &[Token]) -> bool {
+    for i in 0..t.len() {
+        if !is_var(t, i) {
+            continue;
+        }
+        let mut tail = t[i + 2..].iter().filter(|tok| !syntax::space(tok));
+        if !tail.next().and_then(syntax::ident).is_some_and(custom_name) {
+            return false;
+        }
+        if tail
+            .next()
+            .is_none_or(|tok| !matches!(tok.kind, Kind::Comma | Kind::Rparen))
+        {
+            return false;
+        }
+    }
+    true
+}
 #[derive(Clone)]
 enum VarExpr {
     Literal(String),
@@ -723,6 +744,11 @@ fn segment(
     if contains_var(value)
         && let Some(p) = Property::from_name(&name)
     {
+        b.work(value.len())?;
+        if !valid_var_calls(value) {
+            b.stats.ignored_declarations += 1;
+            return Ok(());
+        }
         return add_variable_decl(out, DeclarationKey::Deferred(p), &raw, important, pool, b);
     }
     if name == "font" {

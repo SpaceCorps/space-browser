@@ -137,3 +137,26 @@ fn parsed_author_cache_never_shares_computed_custom_values_between_documents() {
     assert_eq!(cache.stats().misses, 1);
     assert_eq!(cache.stats().hits, 2);
 }
+
+#[test]
+fn malformed_var_calls_do_not_replace_valid_earlier_declarations() {
+    let d = doc(
+        "<style>#a{display:none;display:var(foo);color:red;color:var()}#b{color:green;color:var(--good,var(bad))}#c{display:none;display:var(--valid-but-absent)}</style><p id=a>Hidden</p><p id=b>Green</p><p id=c>Visible</p>",
+    );
+    let style = css::compute(&d, &[], css::Limits::default()).unwrap();
+    assert_eq!(get(&style, &d, "a", Property::Display), "none");
+    assert_eq!(get(&style, &d, "a", Property::Color), "red");
+    assert_eq!(get(&style, &d, "b", Property::Color), "green");
+    assert_eq!(get(&style, &d, "c", Property::Display), "inline");
+    let list = layout::layout(
+        &d,
+        &style,
+        Viewport {
+            width: 320,
+            height: 480,
+        },
+        layout::Limits::default(),
+    )
+    .unwrap();
+    assert!(!list.commands().iter().any(|c|matches!(c.kind,DrawKind::Text{content,..} if list.text(content).is_some_and(|s|s.contains("Hidden")))));
+}
