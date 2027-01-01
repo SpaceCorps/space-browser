@@ -59,15 +59,15 @@ final class NativePage {
         final int page, width, viewportHeight, pageHeight;
         final List<Command> commands;
         final List<String> destinations;
-        final boolean basicStyle,baseRestricted,positioningFallback;
+        final boolean basicStyle,baseRestricted,positioningFallback,inlineFallback;
         final int linkedApplied;
         Frame(byte[] packet, int expectedPage, int expectedWidth, int expectedHeight) {
             if(packet==null||packet.length<36||packet.length>MAX_PACKET) throw new IllegalArgumentException("No supported Rust page content or preview limit exceeded.");
             ByteBuffer bytes=ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
             if(bytes.getInt()!=0x53424131||bytes.getInt()!=2) throw new IllegalArgumentException("Unsupported paint packet");
             page=bytes.getInt(); width=bytes.getInt(); viewportHeight=bytes.getInt(); pageHeight=bytes.getInt(); int count=bytes.getInt(),linkCount=bytes.getInt(),flags=bytes.getInt();
-            if(page!=expectedPage||width!=expectedWidth||viewportHeight!=expectedHeight||pageHeight<viewportHeight||pageHeight>MAX_EXTENT||count<1||count>MAX_COMMANDS||linkCount<0||linkCount>MAX_LINKS||(flags&~31)!=0) throw new IllegalArgumentException("Invalid paint header");
-            basicStyle=(flags&1)!=0;baseRestricted=(flags&2)!=0;linkedApplied=(flags>>>2)&3;positioningFallback=(flags&16)!=0;
+            if(page!=expectedPage||width!=expectedWidth||viewportHeight!=expectedHeight||pageHeight<viewportHeight||pageHeight>MAX_EXTENT||count<1||count>MAX_COMMANDS||linkCount<0||linkCount>MAX_LINKS||(flags&~63)!=0) throw new IllegalArgumentException("Invalid paint header");
+            basicStyle=(flags&1)!=0;baseRestricted=(flags&2)!=0;linkedApplied=(flags>>>2)&3;positioningFallback=(flags&16)!=0;inlineFallback=(flags&32)!=0;
             if(linkedApplied>SafeHttps.MAX_CSS_REQUESTS||(basicStyle&&linkedApplied!=0)||(page!=REMOTE&&linkedApplied!=0))throw new IllegalArgumentException("Invalid linked stylesheet receipt");
             ArrayList<Command> list=new ArrayList<>(count);
             for(int i=0;i<count;i++) { if(bytes.remaining()<36) throw new IllegalArgumentException("Truncated paint packet"); list.add(new Command(bytes,linkCount)); }

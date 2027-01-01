@@ -79,3 +79,19 @@ The static layout now honors closed HTML `<details>` disclosure content: only th
 ### Scoped direct absolute boxes
 
 The static layout now supports direct absolute children of a positioned block (padding-box containing rect), and direct static body children against the initial viewport, with nonnegative supported lengths and explicit size or opposing insets. Deferred boxes no longer affect normal block/flex/grid flow. Local isolated stacking sorts supported z-index layers stably, negative layers behind normal child paint; hit testing follows the resulting real paint order. Bounded positioned-box count, visit budget, global extent and translated paint work prevent unbounded processing. This is not complete positioning: indirect containing blocks, relative offsets, fixed/sticky, shrink-to-fit, nonzero margins, full stacking contexts, later grid/flex stretch reflow, transforms, negative coordinates and partially clipped paint are not implemented. Unsupported absolute/fixed, sticky and nonzero relative positioning fallbacks and later stretch are explicitly counted, and Android reports the positioning fallback; unsupported partial clipping against the containing rect or the positioned box’s own padding rect fails rather than claiming clipped paint. Canvas remains nonexecuting; no decorative canvas, gradient, or network image content is invented.
+
+
+### Scoped atomic inline text boxes
+
+Actual single-line inline-block and inline-flex text boxes now reserve bounded margin,
+padding, border, intrinsic or explicit content dimensions and wrap as one atom
+alongside surrounding text. Solid author background/borders paint beneath the
+actual text and share its real link ancestry/hit target. Simple row alignment,
+normal/nowrap whitespace and supported min/max dimensions are respected; complex
+children, narrow internal text wrap, full baseline/bidi alignment and flex
+sizing remain outside the subset. A trailing explicitly aria-hidden, small
+structural SVG with a bounded authored width/height can reserve **blank**
+decorative geometry, but no path pixels are fabricated. Complex/unsupported
+inline boxes and omitted decorative paint count as partial layout, and Android
+reports that fallback. Tests exercise actual text, fill, link hit, normal/nowrap
+row geometry and malformed/complex content, without network, JS or image loading.

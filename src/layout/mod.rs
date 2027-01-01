@@ -116,6 +116,10 @@ pub struct Stats {
     pub lines: usize,
     /// Real direct absolute boxes placed outside normal flow.
     pub positioned_boxes: usize,
+    /// Real one-line atomic inline boxes.
+    pub inline_boxes: usize,
+    /// Complex inline boxes or unsupported decorative content in the partial subset.
+    pub unsupported_inline_boxes: usize,
     /// Unsupported positioning kept in the explicitly partial flow fallback.
     pub unsupported_positioning: usize,
     pub draw_items: usize,
@@ -534,6 +538,8 @@ const MAX_FLEX_ITEMS: usize = 1024;
 const MAX_FLEX_INTRINSIC_BYTES: usize = 512;
 const MAX_ACTIVE_FLEX_ITEMS: usize = 4096;
 const MAX_FLEX_TRANSLATED_COMMANDS: usize = 2_000_000;
+const MAX_INLINE_BOXES: usize = 4096;
+const MAX_INLINE_SCAN: usize = 24;
 const MAX_POSITIONED_CHILDREN: usize = 128;
 const MAX_POSITIONED_BOXES: usize = 4096;
 const MAX_POSITIONED_PAINT_WORK: usize = 2_000_000;
@@ -806,7 +812,7 @@ impl Engine<'_> {
         }
         match self.get(id, "display") {
             Some("none") => Display::None,
-            Some("inline" | "inline-block" | "contents") => Display::Inline,
+            Some("inline" | "inline-block" | "inline-flex" | "contents") => Display::Inline,
             Some(
                 "block" | "list-item" | "table" | "table-row" | "table-cell" | "table-row-group"
                 | "table-header-group" | "table-footer-group" | "table-caption" | "flow-root"
@@ -1405,6 +1411,15 @@ impl Engine<'_> {
                     }
                     return Ok(());
                 }
+                if matches!(
+                    self.get(id, "display"),
+                    Some("inline-block" | "inline-flex")
+                ) {
+                    if self.inline_box(id, parent, s, f, depth)? {
+                        return Ok(());
+                    }
+                    self.out.stats.unsupported_inline_boxes += 1;
+                }
                 if d == Display::Block {
                     self.block(id, name, s, f, depth)
                 } else {
@@ -1414,6 +1429,421 @@ impl Engine<'_> {
             NodeKind::Document => self.children(id, parent, f, depth),
             _ => Ok(()),
         }
+    }
+    // A very small decorative inline SVG is still not drawn. For the atomic
+    // text subset only, preserve its authored blank box so text and padding
+    // geometry remain useful; never invent paths, external resources or icons.
+    fn empty_svg_box(
+        &mut self,
+        id: NodeId,
+        basis: u32,
+        style: TextStyle,
+        depth: usize,
+        scanned: &mut usize,
+    ) -> Result<Option<(u32, u32)>, Error> {
+        let doc = self.doc;
+        let NodeKind::Element { name, attributes } = &doc.node(id).ok_or(Error::InvalidDom)?.kind
+        else {
+            return Ok(None);
+        };
+        if name != "svg"
+            || !attributes
+                .iter()
+                .any(|a| a.name == "aria-hidden" && a.value == "true")
+        {
+            return Ok(None);
+        }
+        let dimension = |p: &'static str| {
+            let v = match self.get(id, p) {
+                None | Some("auto") => attributes
+                    .iter()
+                    .find(|a| a.name == p)
+                    .and_then(|a| a.value.parse::<u32>().ok()),
+                Some(v) if !v.ends_with('%') => self.len(id, p, basis, style.font),
+                _ => None,
+            };
+            v.filter(|&n| n > 0 && n <= 128)
+        };
+        let (Some(w), Some(h)) = (dimension("width"), dimension("height")) else {
+            return Ok(None);
+        };
+        let mut stack = vec![(id, depth)];
+        while let Some((parent, level)) = stack.pop() {
+            if level - depth >= 4
+                && doc
+                    .node(parent)
+                    .ok_or(Error::InvalidDom)?
+                    .first_child
+                    .is_some()
+            {
+                return Ok(None);
+            }
+            for child in doc.children(parent) {
+                *scanned += 1;
+                if *scanned > MAX_INLINE_SCAN {
+                    return Ok(None);
+                }
+                self.visit(level + 1)?;
+                match &doc.node(child).ok_or(Error::InvalidDom)?.kind {
+                    NodeKind::Text(t) if t.chars().all(css_space) => {}
+                    NodeKind::Comment(_) => {}
+                    NodeKind::Element { name, .. }
+                        if matches!(
+                            name.as_str(),
+                            "g" | "path"
+                                | "line"
+                                | "rect"
+                                | "circle"
+                                | "ellipse"
+                                | "polyline"
+                                | "polygon"
+                        ) =>
+                    {
+                        stack.push((child, level + 1))
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        }
+        Ok(Some((w, h)))
+    }
+    // Real atomic, single-line inline boxes: one existing text fragment, plus
+    // optionally one trailing, inert, explicitly hidden SVG's blank geometry.
+    // Complex shrink-to-fit, wrapping inside the atom, bidi/baseline and
+    // multi-item inline-flex are deliberately not inferred.
+    fn inline_box(
+        &mut self,
+        id: NodeId,
+        parent: TextStyle,
+        s: TextStyle,
+        f: &mut Flow,
+        depth: usize,
+    ) -> Result<bool, Error> {
+        if self.out.stats.inline_boxes >= MAX_INLINE_BOXES {
+            return Err(Error::Limit("inline boxes"));
+        }
+        if self.closed_details(id)
+            || !matches!(self.get(id, "position"), None | Some("static"))
+            || !matches!(s.whitespace, WhiteSpace::Normal | WhiteSpace::NoWrap)
+            || s.font == 0
+        {
+            return Ok(false);
+        }
+        let flex = self.get(id, "display") == Some("inline-flex");
+        if flex
+            && (!matches!(self.get(id, "flex-direction"), None | Some("row"))
+                || !matches!(self.get(id, "flex-wrap"), None | Some("nowrap"))
+                || !matches!(
+                    self.get(id, "justify-content"),
+                    None | Some(
+                        "normal"
+                            | "start"
+                            | "flex-start"
+                            | "left"
+                            | "center"
+                            | "end"
+                            | "flex-end"
+                            | "right"
+                    )
+                )
+                || !matches!(
+                    self.get(id, "align-items"),
+                    None | Some(
+                        "normal"
+                            | "stretch"
+                            | "start"
+                            | "flex-start"
+                            | "center"
+                            | "end"
+                            | "flex-end"
+                    )
+                ))
+        {
+            return Ok(false);
+        }
+        let doc = self.doc;
+        let mut text_node = None;
+        let mut icon = None;
+        let mut scanned = 0;
+        for child in doc.children(id) {
+            scanned += 1;
+            if scanned > MAX_INLINE_SCAN {
+                return Ok(false);
+            }
+            self.visit(depth + 1)?;
+            match &doc.node(child).ok_or(Error::InvalidDom)?.kind {
+                NodeKind::Text(t) if t.chars().all(css_space) => {}
+                NodeKind::Comment(_) => {}
+                NodeKind::Element { name, attributes }
+                    if self.display(child, name) == Display::None
+                        || attributes.iter().any(|a| a.name == "hidden") => {}
+                NodeKind::Text(t)
+                    if text_node.is_none()
+                        && icon.is_none()
+                        && t.len() <= MAX_FLEX_INTRINSIC_BYTES =>
+                {
+                    text_node = Some((child, t.as_str()))
+                }
+                NodeKind::Element { .. } if flex && text_node.is_some() && icon.is_none() => {
+                    let Some(dim) =
+                        self.empty_svg_box(child, f.width, s, depth + 1, &mut scanned)?
+                    else {
+                        return Ok(false);
+                    };
+                    icon = Some(dim);
+                }
+                _ => return Ok(false),
+            }
+        }
+        let Some((text_id, raw)) = text_node else {
+            return Ok(false);
+        };
+        // The small existing intrinsic helper and this collapsed value use
+        // identical normal/nowrap whitespace semantics. Preserve the actual text.
+        let Some(text_width) = self.simple_intrinsic(raw, s)? else {
+            return Ok(false);
+        };
+        if text_width == 0 {
+            return Ok(false);
+        }
+        let mut text = String::new();
+        text.try_reserve(raw.len())
+            .map_err(|_| Error::Limit("inline text allocation"))?;
+        let mut space = false;
+        for ch in raw.chars() {
+            if css_space(ch) {
+                space = !text.is_empty();
+            } else {
+                if space {
+                    text.push(' ');
+                }
+                space = false;
+                text.push(ch);
+            }
+        }
+        let horizontal_props = [
+            "margin-right",
+            "margin-left",
+            "padding-right",
+            "padding-left",
+            "padding-top",
+            "padding-bottom",
+            "margin-top",
+            "margin-bottom",
+        ];
+        if horizontal_props.into_iter().any(|p| {
+            self.get(id, p)
+                .is_some_and(|v| v != "auto" && self.len(id, p, f.width, s.font).is_none())
+        }) {
+            return Ok(false);
+        }
+        let width_props = ["width", "min-width", "max-width"];
+        let height_props = ["height", "min-height", "max-height"];
+        if width_props.into_iter().any(|p| {
+            !matches!(self.get(id, p), None | Some("auto" | "none"))
+                && self.len(id, p, f.width, s.font).is_none()
+        }) || height_props.into_iter().any(|p| {
+            !matches!(self.get(id, p), None | Some("auto" | "none"))
+                && (self.get(id, p).is_some_and(|v| v.ends_with('%'))
+                    || self.len(id, p, self.out.viewport.height, s.font).is_none())
+        }) {
+            return Ok(false);
+        }
+        let m = self.edges(
+            id,
+            ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+            f.width,
+            s.font,
+            0,
+        );
+        let p = self.edges(
+            id,
+            [
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+                "padding-left",
+            ],
+            f.width,
+            s.font,
+            0,
+        );
+        let (border, border_colors) = self.borders(id, s);
+        let horizontal = self.flex_extent(&[p.left, p.right, border[1], border[3]])?;
+        let vertical = self.flex_extent(&[p.top, p.bottom, border[0], border[2]])?;
+        let border_box = self.get(id, "box-sizing") == Some("border-box");
+        let (icon_width, icon_height) = icon.unwrap_or((0, 0));
+        let gap = if icon.is_some() {
+            match self.get(id, "gap") {
+                None | Some("normal") => 0,
+                Some(v) if !v.ends_with('%') => match self.len(id, "gap", f.width, s.font) {
+                    Some(g) => g,
+                    None => return Ok(false),
+                },
+                _ => return Ok(false),
+            }
+        } else {
+            0
+        };
+        let intrinsic = self.flex_extent(&[text_width, icon_width, gap])?;
+        let natural_height = s.line.max(icon_height);
+        let adjust = |v: u32, edges| {
+            if border_box {
+                v.saturating_sub(edges)
+            } else {
+                v
+            }
+        };
+        let mut width = self
+            .len(id, "width", f.width, s.font)
+            .map(|w| adjust(w, horizontal))
+            .unwrap_or(intrinsic);
+        let mut height = self
+            .len(id, "height", self.out.viewport.height, s.font)
+            .map(|h| adjust(h, vertical))
+            .unwrap_or(natural_height);
+        if let Some(max) = self.len(id, "max-width", f.width, s.font) {
+            width = width.min(adjust(max, horizontal));
+        }
+        if let Some(min) = self.len(id, "min-width", f.width, s.font) {
+            width = width.max(adjust(min, horizontal));
+        }
+        if let Some(max) = self.len(id, "max-height", self.out.viewport.height, s.font) {
+            height = height.min(adjust(max, vertical));
+        }
+        if let Some(min) = self.len(id, "min-height", self.out.viewport.height, s.font) {
+            height = height.max(adjust(min, vertical));
+        }
+        if width < intrinsic || height < natural_height {
+            return Ok(false);
+        }
+        let outer_width = self.flex_extent(&[width, horizontal])?;
+        let outer_height = self.flex_extent(&[height, vertical])?;
+        let total_width = self.flex_extent(&[outer_width, m.left, m.right])?;
+        let total_height = self.flex_extent(&[outer_height, m.top, m.bottom])?;
+        if total_width > f.width {
+            return Ok(false);
+        }
+        // Pending whitespace belongs to the surrounding flow, not to the link
+        // or atom. Reserve its geometry without creating an invisible hit target.
+        let a = if f.pending_space && f.used > 0 {
+            if self.measure.is_some() {
+                self.measured_width(" ", parent.font)?
+            } else {
+                (parent.font * 3).div_ceil(5).max(1)
+            }
+        } else {
+            0
+        };
+        if matches!(parent.whitespace, WhiteSpace::Normal | WhiteSpace::PreWrap)
+            && f.used > 0
+            && u64::from(f.used) + u64::from(a) + u64::from(total_width) > u64::from(f.width)
+        {
+            self.flush(f, false)?;
+        } else if a > 0 {
+            self.advance(f, a, parent.line)?;
+        }
+        f.pending_space = false;
+        let reserved = self.advance(f, total_width, total_height)?;
+        let r = Rect {
+            x: reserved.x + m.left as i32,
+            y: reserved.y + m.top as i32,
+            width: outer_width,
+            height: outer_height,
+        };
+        let spare = width - intrinsic;
+        let offset = if flex {
+            match self.get(id, "justify-content") {
+                Some("center") => spare / 2,
+                Some("end" | "flex-end" | "right") => spare,
+                _ => 0,
+            }
+        } else {
+            match s.align {
+                Align::Left => 0,
+                Align::Center => spare / 2,
+                Align::Right => spare,
+            }
+        };
+        let cross = if flex {
+            match self.get(id, "align-items") {
+                Some("center") => (height - s.line) / 2,
+                Some("end" | "flex-end") => height - s.line,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        if s.visible {
+            let bg = self
+                .get(id, "background-color")
+                .and_then(color)
+                .unwrap_or(Color::TRANSPARENT);
+            if bg.3 > 0 {
+                self.push(DrawCommand {
+                    node: id,
+                    rect: r,
+                    kind: DrawKind::Fill(bg),
+                })?;
+            }
+            let border_rects = [
+                Rect {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: border[0],
+                },
+                Rect {
+                    x: r.right() - border[1] as i32,
+                    y: r.y,
+                    width: border[1],
+                    height: r.height,
+                },
+                Rect {
+                    x: r.x,
+                    y: r.bottom() - border[2] as i32,
+                    width: r.width,
+                    height: border[2],
+                },
+                Rect {
+                    x: r.x,
+                    y: r.y,
+                    width: border[3],
+                    height: r.height,
+                },
+            ];
+            for i in 0..4 {
+                if border[i] > 0 && border_colors[i].3 > 0 {
+                    self.push(DrawCommand {
+                        node: id,
+                        rect: border_rects[i],
+                        kind: DrawKind::Fill(border_colors[i]),
+                    })?;
+                }
+            }
+            if s.color.3 > 0 {
+                let content = self.text_range(&text)?;
+                self.push(DrawCommand {
+                    node: text_id,
+                    rect: Rect {
+                        x: r.x + border[3] as i32 + p.left as i32 + offset as i32,
+                        y: r.y + border[0] as i32 + p.top as i32 + cross as i32,
+                        width: text_width,
+                        height: s.line,
+                    },
+                    kind: DrawKind::Text {
+                        content,
+                        color: s.color,
+                        font_px: s.font,
+                    },
+                })?;
+            }
+        }
+        self.out.stats.inline_boxes += 1;
+        if icon.is_some() {
+            self.out.stats.unsupported_inline_boxes += 1;
+        }
+        Ok(true)
     }
     // Max-content width for a small, single normal/nowrap text fragment.
     // Complex auto-sized subtrees fall back to normal flow rather than inventing

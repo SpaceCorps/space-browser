@@ -797,3 +797,145 @@ fn absolute_nested_direct_layers_and_relative_sticky_receipt() {
     assert_eq!(out.stats().positioned_boxes, 2);
     assert_eq!(out.stats().unsupported_positioning, 2);
 }
+
+#[test]
+fn inline_block_actual_padding_background_and_link_hit() {
+    let (doc, out) = styled_layout(
+        "<body style='margin:0'>A <a href='local:guide' style='display:inline-block;margin:2px;padding:4px 6px;border:2px solid blue;background:yellow'>Go</a> B</body>",
+    );
+    let fill = out
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::Fill(Color(255, 255, 0, 255))))
+        .unwrap();
+    assert_eq!(
+        fill.rect,
+        Rect {
+            x: 22,
+            y: 2,
+            width: 36,
+            height: 32
+        }
+    );
+    let go = text_runs(&out)
+        .into_iter()
+        .find(|(t, _)| *t == "Go")
+        .unwrap()
+        .1;
+    assert_eq!(
+        go,
+        Rect {
+            x: 30,
+            y: 8,
+            width: 20,
+            height: 20
+        }
+    );
+    let hit = out.hit_test(Scroll::default(), 25, 5).unwrap();
+    assert_eq!(hit.command.node, fill.node);
+    assert!(
+        matches!(&doc.node(fill.node).unwrap().kind,html::NodeKind::Element{attributes,..} if attributes.iter().any(|a|a.name=="href"&&a.value=="local:guide"))
+    );
+    assert_eq!(out.stats().inline_boxes, 1);
+    assert_eq!(out.stats().unsupported_inline_boxes, 0);
+}
+
+#[test]
+fn inline_flex_actual_text_center_and_inert_svg_blank_geometry() {
+    let (_, out) = styled_layout(
+        "<body style='margin:0'><a href='local:guide' style='display:inline-flex;box-sizing:border-box;min-width:80px;min-height:40px;padding:4px;gap:8px;align-items:center;justify-content:center;background:green;color:white'>Go <svg aria-hidden='true' width='16' height='16'><path d='M1 1L4 4'/></svg></a></body>",
+    );
+    let green = out
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::Fill(Color(0, 128, 0, 255))))
+        .unwrap();
+    assert_eq!(
+        green.rect,
+        Rect {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 40
+        }
+    );
+    let go = text_runs(&out)
+        .into_iter()
+        .find(|(t, _)| *t == "Go")
+        .unwrap()
+        .1;
+    assert_eq!(
+        go,
+        Rect {
+            x: 18,
+            y: 10,
+            width: 20,
+            height: 20
+        }
+    );
+    assert_eq!(
+        out.commands().len(),
+        2,
+        "only real solid paint and actual text; no fake SVG"
+    );
+    assert_eq!(out.stats().inline_boxes, 1);
+    assert_eq!(out.stats().unsupported_inline_boxes, 1);
+}
+
+#[test]
+fn inline_atomic_boxes_wrap_or_preserve_nowrap_and_complex_fallback() {
+    for (white_space, expected_y) in [("normal", 20), ("nowrap", 0)] {
+        let doc = parse(&format!(
+            "<body style='margin:0;white-space:{white_space}'><span style='display:inline-block;width:40px;background:red'>One</span><span style='display:inline-block;width:40px;background:blue'>Two</span></body>"
+        ));
+        let style =
+            space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+        let out = layout::layout(&doc, &style, vp(70, 50), Limits::default()).unwrap();
+        let blue = out
+            .commands()
+            .iter()
+            .find(|c| matches!(c.kind, DrawKind::Fill(Color(0, 0, 255, 255))))
+            .unwrap();
+        assert_eq!(blue.rect.y, expected_y);
+    }
+    let (_, out) = styled_layout(
+        "<span style='display:inline-flex;background:red'>One<b>Two</b></span><span style='display:inline-flex;background:red'>Text<svg aria-hidden='true' width='16' height='16'><text>Actual</text></svg></span>",
+    );
+    assert_eq!(out.stats().inline_boxes, 0);
+    assert_eq!(out.stats().unsupported_inline_boxes, 2);
+    assert!(
+        !out.commands()
+            .iter()
+            .any(|c| matches!(c.kind, DrawKind::Fill(Color(255, 0, 0, 255))))
+    );
+    assert!(
+        text_runs(&out).iter().any(|(t, _)| t.contains("Actual")),
+        "unsupported complex child remains actual normal-flow fallback"
+    );
+}
+
+#[test]
+fn inline_atomic_count_and_preflight_are_bounded() {
+    struct Many<'a>(&'a Document);
+    impl StyleSource for Many<'_> {
+        fn value(&self, node: NodeId, property: &'static str) -> Option<&str> {
+            (property=="display"&&matches!(&self.0.node(node)?.kind,html::NodeKind::Element{name,..} if name=="span")).then_some("inline-block")
+        }
+    }
+    let html = "<span>x</span>".repeat(4097);
+    let doc = parse(&html);
+    assert!(matches!(
+        layout::layout(&doc, &Many(&doc), vp(411, 587), Limits::default()),
+        Err(Error::Limit("inline boxes"))
+    ));
+    // A wide, nonpainting SVG child list cannot consume unbounded speculative work.
+    let doc = parse(&format!(
+        "<a style='display:inline-flex'>Text<svg aria-hidden='true' width='16' height='16'>{}</svg></a>",
+        "<path/>".repeat(30)
+    ));
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout(&doc, &style, vp(411, 587), Limits::default()).unwrap();
+    assert_eq!(out.stats().inline_boxes, 0);
+    assert_eq!(out.stats().unsupported_inline_boxes, 1);
+}
