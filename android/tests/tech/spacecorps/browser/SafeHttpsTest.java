@@ -21,6 +21,7 @@ public final class SafeHttpsTest {
         for(String ip:new String[]{"0.0.0.0","10.0.0.1","127.0.0.1","169.254.1.1","100.64.0.1","172.16.0.1","192.168.1.1","192.0.2.1","198.18.0.1","198.51.100.1","203.0.113.1","224.0.0.1","::1","fc00::1","fe80::1","2001:db8::1","2002::1"})check(!SafeHttps.publicIp(InetAddress.getByName(ip)),"private/special IP accepted "+ip);
         check(SafeHttps.publicIp(InetAddress.getByName("93.184.216.34")),"public IPv4");
         check(SafeHttps.publicIp(InetAddress.getByName("2606:4700:4700::1111")),"public IPv6");
+        SafeHttps.Cancel timeout=new SafeHttps.Cancel();Socket inert=new Socket();timeout.bind(inert);timeout.timeout();check(inert.isClosed(),"watchdog must close active socket");try{timeout.check();throw new AssertionError("deadline not enforced");}catch(SocketTimeoutException expected){}
         URI uri=SafeHttps.address("example.com");
         SafeHttps.Document a=SafeHttps.testResponse(uri,latin("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 12\r\n\r\n<h1>Hi!</h1>"));
         check(new String(a.utf8,StandardCharsets.UTF_8).equals("<h1>Hi!</h1>"),"content length");

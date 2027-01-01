@@ -1,6 +1,6 @@
 //! Bounded Android host bridge: trusted local fixture and fetched inert HTML/text bytes.
 use space_browser::{css, html, layout};
-use std::ffi::c_void;
+use std::{cell::Cell, ffi::c_void};
 
 pub const MAX_PACKET: usize = 1024 * 1024;
 pub const MAX_DOCUMENT: usize = 512 * 1024;
@@ -47,7 +47,12 @@ impl Page {
 
 /// Resolve only a painted node's anchor ancestry. The Java transport owns URL/DNS/TLS policy.
 /// Remote links are inert strings until an explicit human action; no form/event/script execution.
-fn anchor(doc: &html::Document, node: html::NodeId, remote: bool) -> Option<&str> {
+fn anchor(
+    doc: &html::Document,
+    node: html::NodeId,
+    remote: bool,
+    base_restricted: bool,
+) -> Option<&str> {
     let mut at = node;
     let mut found = None;
     for _ in 0..doc.nodes().len() {
@@ -73,6 +78,13 @@ fn anchor(doc: &html::Document, node: html::NodeId, remote: bool) -> Option<&str
                     return None;
                 }
                 if remote {
+                    if base_restricted
+                        && !href
+                            .get(..8)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                    {
+                        return None;
+                    }
                     // For a remote document, only relative references or explicit HTTPS. Never local app routes.
                     let first = href.split(['/', '?', '#']).next().unwrap_or("");
                     if first.contains(':')
@@ -166,7 +178,7 @@ pub fn render_remote(
     }
 }
 /// Packet v2: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL). Commands use 1-based link table IDs; length-prefixed UTF-8 links follow.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -192,6 +204,8 @@ fn render_document(
         html::ScanMode::Auto,
     )
     .map_err(|_| "parse limit")?;
+    // Until validated base-URL resolution is implemented, never reinterpret a relative link from a page that declares a base.
+    let base_restricted = remote && doc.nodes().iter().any(|node| matches!(&node.kind, html::NodeKind::Element { name, attributes } if name == "base" && attributes.iter().any(|a| a.name == "href")));
     let limits = css::Limits {
         max_source_bytes: 128 * 1024,
         max_styles: 8192,
@@ -254,7 +268,7 @@ fn render_document(
         list.page_size().height,
         list.commands().len() as u32,
         0,
-        u32::from(fallback),
+        u32::from(fallback) | (u32::from(base_restricted) << 1),
     ] {
         word(&mut out, v);
     }
@@ -281,7 +295,10 @@ fn render_document(
             return Err("packet limit");
         }
         let r = command.rect;
-        let link = pack_link(&mut links, anchor(&doc, command.node, remote));
+        let link = pack_link(
+            &mut links,
+            anchor(&doc, command.node, remote, base_restricted),
+        );
         for v in [
             kind,
             r.x as u32,
@@ -312,9 +329,15 @@ type Measure = unsafe extern "C" fn(*mut c_void, *const u8, usize, u32) -> i32;
 struct HostMeasure {
     callback: Measure,
     context: *mut c_void,
+    calls: Cell<u32>,
 }
 impl layout::TextMeasure for HostMeasure {
     fn width(&self, text: &str, font_px: u32) -> Result<u32, layout::Error> {
+        let calls = self.calls.get();
+        if calls >= 50_000 {
+            return Err(layout::Error::Limit("host measure calls"));
+        }
+        self.calls.set(calls + 1);
         // SAFETY: bridge supplies synchronous callback and live context; Rust owns the text.
         let width = unsafe { (self.callback)(self.context, text.as_ptr(), text.len(), font_px) };
         if !(0..=12000).contains(&width) {
@@ -365,7 +388,16 @@ pub unsafe extern "C" fn sb_android_render(
     }
     write_result(
         std::panic::catch_unwind(|| {
-            render(page, width, height, &HostMeasure { callback, context })
+            render(
+                page,
+                width,
+                height,
+                &HostMeasure {
+                    callback,
+                    context,
+                    calls: Cell::new(0),
+                },
+            )
         }),
         out,
         capacity,
@@ -409,7 +441,11 @@ pub unsafe extern "C" fn sb_android_render_remote(
                 plain == 1,
                 width,
                 height,
-                &HostMeasure { callback, context },
+                &HostMeasure {
+                    callback,
+                    context,
+                    calls: Cell::new(0),
+                },
             )
         }),
         out,
@@ -638,5 +674,28 @@ mod tests {
         };
         assert_eq!(n, 0);
         assert_eq!(out, [0xA5; 64]);
+    }
+
+    #[test]
+    fn remote_base_disables_relative_links_and_css_limit_falls_back() {
+        let packet=render_remote(br#"<html><head><base href='https://other.example.org/path/'></head><body><h1>Page with base</h1><a href='relative'>Relative</a><a href='https://example.com/absolute'>Absolute</a></body></html>"#,false,360,600,&Measure).unwrap();
+        assert_eq!(read(&packet, 32) & 2, 2);
+        assert_eq!(links(&packet), ["https://example.com/absolute"]);
+        let mut html = String::from("<html><head>");
+        for _ in 0..6 {
+            html.push_str("<style>");
+            html.push_str(&"p{color:red}".repeat(2500));
+            html.push_str("</style>");
+        }
+        html.push_str("</head><body><p>Readable fallback</p></body></html>");
+        let packet = render_remote(html.as_bytes(), false, 360, 600, &Measure).unwrap();
+        assert_eq!(read(&packet, 32) & 1, 1);
+        assert!(
+            parse(&packet)
+                .iter()
+                .any(|(k, _, s)| *k == 2 && s.contains("Readable"))
+        );
+        let deep = "<div>".repeat(200) + "too deep" + &"</div>".repeat(200);
+        assert!(render_remote(deep.as_bytes(), false, 360, 600, &Measure).is_err());
     }
 }

@@ -16,6 +16,8 @@ final class SafeHttps {
     private static final ThreadPoolExecutor DNS = new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<Runnable>(1), r -> {Thread t = new Thread(r,"SpaceBrowser-DNS");t.setDaemon(true);return t;},
             new ThreadPoolExecutor.AbortPolicy());
+    private static final ScheduledThreadPoolExecutor WATCHDOG = new ScheduledThreadPoolExecutor(1,r->{Thread t=new Thread(r,"SpaceBrowser-deadline");t.setDaemon(true);return t;});
+    static { WATCHDOG.setRemoveOnCancelPolicy(true); }
     private SafeHttps() {}
     static final class Refused extends IOException { private static final long serialVersionUID=1L; Refused(String message){super(message);} }
     static final class Document {
@@ -26,12 +28,13 @@ final class SafeHttps {
     }
     /** Cancellation closes the actual socket; bounded DNS work is not duplicated. */
     static final class Cancel {
-        private boolean cancelled;
+        private boolean cancelled,timedOut;
         private Socket socket;
         synchronized void bind(Socket next) throws IOException {if(cancelled){next.close();throw new InterruptedIOException("Cancelled");}socket=next;}
         synchronized void clear(Socket current){if(socket==current||socket!=null&&socket.isClosed())socket=null;}
         synchronized void stop(){cancelled=true;if(socket!=null)try{socket.close();}catch(IOException ignored){}}
-        synchronized void check() throws InterruptedIOException {if(cancelled||Thread.currentThread().isInterrupted())throw new InterruptedIOException("Cancelled");}
+        synchronized void timeout(){timedOut=true;stop();}
+        synchronized void check() throws InterruptedIOException {if(timedOut)throw new SocketTimeoutException("Page time limit.");if(cancelled||Thread.currentThread().isInterrupted())throw new InterruptedIOException("Cancelled");}
     }
     static URI address(String value) throws Refused {
         if(value==null)throw new Refused("Enter a public HTTPS address.");
@@ -80,14 +83,19 @@ final class SafeHttps {
         finally{task.cancel(true);DNS.purge();}
     }
     static Document fetch(URI first,Cancel cancel) throws IOException {
-        long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(TOTAL_MS);URI uri=canonical(first);Set<URI> visited=new HashSet<>();
-        for(int hops=0;hops<=MAX_REDIRECTS;hops++){
-            cancel.check();if(!visited.add(uri))throw new Refused("Redirect loop.");
-            Response response=fetchOne(uri,deadline,cancel);
-            if(response.redirect!=null){if(hops==MAX_REDIRECTS)throw new Refused("Redirect limit.");uri=link(uri,response.redirect);continue;}
-            return decode(uri,response);
-        }
-        throw new Refused("Redirect limit.");
+        final long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(TOTAL_MS);
+        // Independent absolute deadline across DNS, TCP, TLS handshake, socket writes and response.
+        // Closing the actual socket interrupts even a peer that trickles handshake records forever.
+        ScheduledFuture<?> watchdog=WATCHDOG.schedule(cancel::timeout,TOTAL_MS,TimeUnit.MILLISECONDS);
+        try{URI uri=canonical(first);Set<URI> visited=new HashSet<>();
+            for(int hops=0;hops<=MAX_REDIRECTS;hops++){
+                cancel.check();remaining(deadline);if(!visited.add(uri))throw new Refused("Redirect loop.");
+                Response response=fetchOne(uri,deadline,cancel);cancel.check();remaining(deadline);
+                if(response.redirect!=null){if(hops==MAX_REDIRECTS)throw new Refused("Redirect limit.");uri=link(uri,response.redirect);continue;}
+                Document document=decode(uri,response);cancel.check();remaining(deadline);return document;
+            }
+            throw new Refused("Redirect limit.");
+        }finally{watchdog.cancel(false);}
     }
     private static Response fetchOne(URI uri,long deadline,Cancel cancel) throws IOException {
         InetAddress[] ips=resolve(uri.getHost(),deadline,cancel);IOException failure=null;
@@ -99,16 +107,17 @@ final class SafeHttps {
                 // Connect to the checked DNS IP, but retain the original DNS hostname for SNI and TLS verification.
                 SSLSocketFactory factory=(SSLSocketFactory)SSLSocketFactory.getDefault();
                 try(SSLSocket tls=(SSLSocket)factory.createSocket(raw,uri.getHost(),443,true)){
-                    cancel.bind(tls);SSLParameters params=tls.getSSLParameters();params.setEndpointIdentificationAlgorithm("HTTPS");
-                    params.setServerNames(Collections.singletonList(new SNIHostName(uri.getHost())));tls.setSSLParameters(params);if(!"HTTPS".equals(tls.getSSLParameters().getEndpointIdentificationAlgorithm()))throw new SSLException("HTTPS endpoint verification unavailable.");
-                    tls.setSoTimeout(remaining(deadline));tls.startHandshake();
+                    // Keep cancellation bound to the raw TCP socket: closing it interrupts TLS without waiting for close_notify.
+                    SSLParameters params=tls.getSSLParameters();params.setEndpointIdentificationAlgorithm("HTTPS");
+                    params.setServerNames(Collections.singletonList(new SNIHostName(uri.getHost())));ArrayList<String> modern=new ArrayList<>();for(String protocol:tls.getSupportedProtocols())if(protocol.equals("TLSv1.3")||protocol.equals("TLSv1.2"))modern.add(protocol);if(modern.isEmpty())throw new SSLException("Modern TLS unavailable.");params.setProtocols(modern.toArray(new String[0]));tls.setSSLParameters(params);if(!"HTTPS".equals(tls.getSSLParameters().getEndpointIdentificationAlgorithm()))throw new SSLException("HTTPS endpoint verification unavailable.");
+                    tls.setSoTimeout(remaining(deadline));tls.startHandshake();cancel.check();remaining(deadline);
                     // HTTPS endpoint identification runs during startHandshake with the platform trust managers.
                     String target=uri.getRawPath()+(uri.getRawQuery()==null?"":"?"+uri.getRawQuery());
                     String request="GET "+target+" HTTP/1.1\r\nHost: "+uri.getHost()+"\r\nUser-Agent: SpaceBrowser-Android/0.1\r\nAccept: text/html, text/plain;q=0.9\r\nAccept-Encoding: gzip, identity\r\nConnection: close\r\n\r\n";
                     tls.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));tls.getOutputStream().flush();
                     return response(new BufferedInputStream(tls.getInputStream(),8192),deadline,cancel);
                 }
-            }catch(SSLException e){throw new IOException("TLS verification or negotiation failed.",e);}catch(Refused e){throw e;}catch(IOException e){failure=e;}
+            }catch(SSLException e){cancel.check();throw new IOException("TLS verification or negotiation failed.",e);}catch(Refused e){throw e;}catch(IOException e){cancel.check();remaining(deadline);failure=e;}
             finally{try{raw.close();}catch(IOException ignored){}cancel.clear(raw);}
         }
         throw new IOException("Public HTTPS connection failed.",failure);

@@ -22,7 +22,7 @@ final class NativePage {
         return paint;
     }
     static int measure(byte[] bytes, int font) {
-        if (bytes.length > 4096 || font < 1 || font > 512) return -1;
+        if (Thread.currentThread().isInterrupted() || bytes.length > 4096 || font < 1 || font > 512) return -1;
         Paint paint=METRICS.get();paint.setTextSize(font);
         float width = paint.measureText(new String(bytes, StandardCharsets.UTF_8));
         return Float.isFinite(width) && width >= 0 && width <= 12000 ? (int)Math.ceil(width) : -1;
@@ -44,14 +44,14 @@ final class NativePage {
         final int page, width, viewportHeight, pageHeight;
         final List<Command> commands;
         final List<String> destinations;
-        final boolean basicStyle;
+        final boolean basicStyle,baseRestricted;
         Frame(byte[] packet, int expectedPage, int expectedWidth, int expectedHeight) {
             if(packet==null||packet.length<36||packet.length>MAX_PACKET) throw new IllegalArgumentException("No supported Rust page content or preview limit exceeded.");
             ByteBuffer bytes=ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
             if(bytes.getInt()!=0x53424131||bytes.getInt()!=2) throw new IllegalArgumentException("Unsupported paint packet");
             page=bytes.getInt(); width=bytes.getInt(); viewportHeight=bytes.getInt(); pageHeight=bytes.getInt(); int count=bytes.getInt(),linkCount=bytes.getInt(),flags=bytes.getInt();
-            if(page!=expectedPage||width!=expectedWidth||viewportHeight!=expectedHeight||pageHeight<viewportHeight||pageHeight>MAX_EXTENT||count<1||count>MAX_COMMANDS||linkCount<0||linkCount>MAX_LINKS||(flags&~1)!=0) throw new IllegalArgumentException("Invalid paint header");
-            basicStyle=(flags&1)!=0;
+            if(page!=expectedPage||width!=expectedWidth||viewportHeight!=expectedHeight||pageHeight<viewportHeight||pageHeight>MAX_EXTENT||count<1||count>MAX_COMMANDS||linkCount<0||linkCount>MAX_LINKS||(flags&~3)!=0) throw new IllegalArgumentException("Invalid paint header");
+            basicStyle=(flags&1)!=0;baseRestricted=(flags&2)!=0;
             ArrayList<Command> list=new ArrayList<>(count);
             for(int i=0;i<count;i++) { if(bytes.remaining()<36) throw new IllegalArgumentException("Truncated paint packet"); list.add(new Command(bytes,linkCount)); }
             ArrayList<String> links=new ArrayList<>(linkCount);
