@@ -46,3 +46,7 @@ Windows debug build, actual `paint_page` over `fixtures/layout-pilot.html` at 64
 | 220 | 640x615 | 51 / 1485 | 3080 / 204 / 174 | 34 / 555 / 3584 | 429 / 572 / 335 |
 
 Both SVGs parsed as valid XML: [viewport start](layout-preview.svg) and [scrolled viewport](layout-preview-scrolled.svg). The identical page geometry and display-list storage show scrolling changes the visible projection, not the underlying layout. These component byte counts are not interchangeable with peak process memory. No Strawberry Browser or full-browser speed comparison has been performed.
+
+### Solid-color HTML canvas background
+
+The native display list now paints a supported root solid background across the full viewport and scrollable page extent, or propagates the first HTML body background if the root is transparent. The propagated source does not repaint its background in its own box; other element backgrounds remain ordinary boxes, and a hidden root/body (display:none) does not supply canvas paint. This models the solid-color subset of [CSS Backgrounds Level 3 §2.11](https://www.w3.org/TR/css-backgrounds-3/#special-backgrounds), not background images, gradients, containment or full compositing semantics. A transparent canvas retains the host's default surface. It does not infer a dark theme or override author colors. Tests check actual display-list fill precedence, alpha composition, full scroll coverage, actual text/solid-background contrast and native Android paint packet colors.

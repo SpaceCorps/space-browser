@@ -755,6 +755,28 @@ mod tests {
         }
     }
     #[test]
+    fn actual_remote_packet_has_author_canvas_and_readable_foreground() {
+        let html=br#"<style>:root{--paper:#171513;--ink:#f4f2ee}html{background:var(--paper)}body{margin:0;background:var(--paper);color:var(--ink)}</style><h1>Harbor directory</h1><p>Read the guide</p>"#;
+        let packet = render_remote(html, false, 360, 600, &Measure).unwrap();
+        let mut at = 36;
+        assert_eq!(read(&packet, at), 1);
+        assert_eq!(read(&packet, at + 4), 0);
+        assert_eq!(read(&packet, at + 8), 0);
+        assert_eq!(read(&packet, at + 12), 360);
+        assert!(read(&packet, at + 16) >= 600);
+        assert_eq!(read(&packet, at + 20), 0xff171513);
+        let mut text = 0;
+        for _ in 0..read(&packet, 24) {
+            let len = read(&packet, at + 32) as usize;
+            if read(&packet, at) == 2 {
+                assert_eq!(read(&packet, at + 20), 0xfff4f2ee);
+                text += 1;
+            }
+            at += 36 + len;
+        }
+        assert!(text >= 2);
+    }
+    #[test]
     fn actual_remote_packet_uses_responsive_media_width() {
         let html=br#"<style>p{font-size:12px}@media (max-width:400px){p{font-size:22px}}</style><p>Responsive text</p>"#;
         for (width, expected) in [(360, 22), (768, 12)] {
