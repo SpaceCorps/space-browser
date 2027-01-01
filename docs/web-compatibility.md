@@ -1,6 +1,6 @@
 # Web compatibility: measured static-engine baseline
 
-Baseline: source commit `87d3a2d50778bae1bebd1140758f0aab30daef65` (Android HTTPS preview merged). This is an engineering coverage matrix, not a percent of websites that work. No website corpus, pixel-level comparison, complete browser performance, or general WPT pass rate has been measured.
+Initial baseline: source commit `87d3a2d50778bae1bebd1140758f0aab30daef65` (Android HTTPS preview merged), 19/29 passing original cases before later increments. The current matrix includes responsive media-query, parser recovery and bounded custom-property increments described below. This is an engineering coverage matrix, not a percent of websites that work. No website corpus, pixel-level comparison, complete browser performance, or general WPT pass rate has been measured.
 
 ## Reproducible tests
 
@@ -8,19 +8,19 @@ Run:
 
     cargo test --locked --offline --test conformance -- --nocapture
 
-The original small HTML/CSS cases in `tests/conformance.rs` run **actual** scalar HTML parse, seven-byte chunked automatic parse (require identical DOM), author CSS computation, and CPU layout/display-list construction at 360×640 CSS px. Bounds: source 4 KiB, DOM 256 nodes/depth 32/payload 16 KiB, CSS 4 KiB/250k matching work/256 styles, layout 512 draws/64 KiB retained/8,192 px extent. No external files, script, network, reference fonts, or mutable profile. Geometry assertions use deterministic core text measurement, not Android or desktop pixel rendering.
+The original small HTML/CSS cases in `tests/conformance.rs` run **actual** scalar HTML parse, seven-byte chunked automatic parse (require identical DOM), author CSS computation with explicit viewport context, and CPU layout/display-list construction at 360×640 CSS px. Bounds: source 4 KiB, DOM 256 nodes/depth 32/payload 16 KiB, CSS 4 KiB/250k matching work/256 styles, layout 512 draws/64 KiB retained/8,192 px extent. No external files, script, network, reference fonts, or mutable profile. Geometry assertions use deterministic core text measurement, not Android or desktop pixel rendering.
 
-On Windows the 29 cases executed in 0.01 s (one local test run, not a benchmark), strict targeted Clippy passed:
+33 conformance cases after responsive media, parser recovery and bounded custom-variable increments (one local test run, not a benchmark):
 
 | Host-independent capability | Pass | Exact known gaps |
 |---|---:|---|
-| HTML tree, character references, attributes | 8 | 3: table foster parenting, formatting reconstruction/adoption agency, select insertion mode |
-| CSS author cascade/selectors | 5 | 4: adjacent sibling, first-child, media width, custom properties |
+| HTML tree, character references, attributes | 14 | 1: formatting reconstruction/adoption agency |
+| CSS author cascade/selectors | 7 | 2: adjacent sibling, first-child |
 | Layout geometry | 4 | 3: flex row, grid columns, absolute positioning |
 | Nonexecuting script/style source suppression | 2 | 0 |
-| Total | 19 | 10 |
+| Total | 27 | 6 |
 
-Each expected gap includes its exact observed value (e.g. select improperly retained a div; flex children stack; media rule produced default black). It is not ignored or marked conformant. An error, panic, changed output, previously working feature failure, or unexpectedly fixed gap fails CI; when implementation improves, independently verify standard behavior and promote the case to pass in the same fix. Do not change expected standards behavior to match engine output. This tiny set deliberately chooses gaps as well as successes; numbers cannot extrapolate to website market share.
+Each expected gap includes its exact observed value (e.g. formatting reconstruction fails; flex children stack; unsupported selector returns default black). It is not ignored or marked conformant. An error, panic, changed output, previously working feature failure, or unexpectedly fixed gap fails CI; when implementation improves, independently verify standard behavior and promote the case to pass in the same fix. Do not change expected standards behavior to match engine output. This tiny set deliberately chooses gaps as well as successes; numbers cannot extrapolate to website market share.
 
 ## What the actual browser supports today
 
@@ -29,7 +29,7 @@ The following combines the above **measured** tests with scope from source and e
 | Area | Measured / implemented | Remaining for ordinary websites |
 |---|---|---|
 | HTML | Above; streaming UTF-8 compact arena, all WHATWG named entities, ordinary raw-text/RCDATA, conservative recovery, implied structure | Full insertion modes, foreign SVG/MathML namespaces/integration, templates, forms, fragment parser, encodings, quirks; differential tree corpus |
-| CSS | Above; basic type/class/ID/attribute/child/descendant, important, inline, inherit/source order; indexed bounded cascade | Full selector semantics, CSS variables and computed values, viewport/media propagation, feature/container queries, author sheets/imports, cascade layers, units/shorthand accuracy |
+| CSS | Above; basic type/class/ID/attribute/child/descendant, important, inline, inherit/source order; indexed bounded cascade | Full selector semantics, full CSS variable substitution and computed values (whole var() longhand and :root now supported), full viewport/media propagation (Android bounded screen conditions now implemented), feature/container queries, author sheets/imports, cascade layers, units/shorthand accuracy |
 | Layout and paint | Above; normal flow, wrapping, dimensions, margins/padding, basic backgrounds/borders and scrolling; desktop has separate shaping/raster/native integration | Flex/Grid, table and inline-block, margin collapse, positioning/sticky/fixed/stacking, floats, overflow/scroll/clip, full line breaking/bidi, scalable compositing; visual reftests |
 | Resources | Windows native static lane has bounded same-origin CSS and selected raster decoders; Android static HTTPS currently renders embedded styles/text only; images/placeholders at the core stage | Bounded resource fetch/decode on Android, stylesheet order, cache/security policy, srcset/picture, SVG, font loading, media |
 | DOM + JS | Existing bounded QuickJS local trusted-fixture realm, retained callback machinery, separate WebMCP approval registry; core DOM read-only/not full browser DOM | Mutable standards DOM, Web IDL and event-loop semantics, async microtasks/tasks, events, navigation/history, fetch, workers, timers, storage, forms; no remote JS before isolation |
@@ -54,3 +54,11 @@ The following combines the above **measured** tests with scope from source and e
    - [Servo embedding](https://book.servo.org/embedding/overview.html) has genuine Rust web-engine embedding, including [Android ServoView architecture](https://book.servo.org/design-documentation/android.html). This is the strongest candidate for broad standards coverage without OS WebView, not a promise of Chromium parity or a tiny dependency. Evaluate current pinned source, actual WPT results and platform restrictions, build size, licenses, accessibility, engine security, JS/DOM boundary, crash isolation, memory, cold/warm navigation on both Windows and Android. Servo uses a full engine stack rather than only pure Rust components; distinguish Rust-first from a strict all-Rust requirement. Do not adopt or build a large engine during this small test PR.
 3. **Dynamic compatibility is a separate secure milestone.** Existing bounded QuickJS execution is useful for trusted scripts. Embedding an ECMAScript engine does not implement browser API semantics. Design explicit typed realm/origin/navigation identities, OS containment, bounded resource broker and event-loop cancel/teardown before remote scripts. Compare actual standards APIs with a trusted fixture harness; remote JS and credentials remain fail closed until those gates.
 4. **Measure product compatibility and performance separately.** Pin original pages representing docs/news/forms/shop/dashboard and a larger approved public corpus with privacy-preserving captures when legally permitted, independently test same-device reference Chrome/Firefox/Servo. Track load/render correctness, navigation ability, critical interactions, memory RSS/peak, time-to-paint and crashes. Report feature parity context; a static reader that omits JS/images must not be presented as faster than a full browser. Release only capabilities that passed actual host integration and security tests, not just core fixtures.
+
+## Parser increment after initial baseline
+
+The original 29-case baseline used an outdated legacy select insertion-mode assumption. The current [WHATWG in-body rules](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody) preserve customizable select content; the old div-removal expected gap was a standards-reference error, corrected to assert that the div is a direct child of select. This is not an implementation-driven improvement.
+
+Actual parser code now fixes the previously measured table foster-parent case and adds four passing cases for nested select, input closing select, separator ending option/optgroup, and stray table-cell rejection. Adoption agency remains a known gap. Full parser details and limitations: [parser design](parser.md). Scoped original source measurement on the parser branch based on 0df39a29: **25 pass / 8 known gaps of 33; no unexpected results**, plus 17 focused HTML regression tests, including malformed byte tests, every network split in the foster fixture, alternative text batching, nested tables and hard DOM limits. The merged media-query feature adds one further measured pass: the combined branch is **26 pass / 7 known gaps of 33** after checking the exact combined source. No general table layout or form support is implied.
+
+The bounded custom-property increment then promotes the original variable case after actual cascade/paint verification: **27 pass / 6 known gaps of 33**. Additional direct tests exercise case-sensitive inheritance, same-element cycles, nested fallback, invalid computed values, malformed parse-time rejection, actual display-list paint and cache isolation. Whole-value longhand var() substitution is a scoped subset, not complete CSS Variables conformance.

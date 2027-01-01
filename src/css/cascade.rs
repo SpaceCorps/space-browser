@@ -6,7 +6,7 @@ use super::{
 use crate::html::{Document, NodeId, NodeKind};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 
@@ -113,8 +113,14 @@ impl Pool {
     }
 }
 #[derive(Clone, Copy)]
+enum DeclarationKey {
+    Property(Property),
+    Deferred(Property),
+    Custom(u32),
+}
+#[derive(Clone, Copy)]
 struct Declaration {
-    property: Property,
+    property: DeclarationKey,
     value: u32,
     important: bool,
     order: usize,
@@ -443,7 +449,161 @@ fn add_decl(
     b.declaration(1)?;
     let value = pool.intern(value, b)?;
     out.push(Declaration {
-        property: p,
+        property: DeclarationKey::Property(p),
+        value,
+        important,
+        order: b.stats.declarations,
+    });
+    Ok(())
+}
+// A deliberately bounded custom-property subset. Names preserve case. A value
+// may be a literal or one complete var() with recursively nested fallbacks;
+// arbitrary token concatenation and shorthand substitution are not implemented.
+const MAX_CUSTOM_VALUE: usize = 4096;
+const MAX_CUSTOM_NAMES: usize = 128;
+const MAX_CUSTOM_ENTRIES: usize = 65_536;
+const MAX_VAR_DEPTH: u8 = 16;
+fn custom_name(s: &str) -> bool {
+    s.starts_with("--")
+        && s.len() > 2
+        && s.len() <= 128
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}
+fn is_var(t: &[Token], i: usize) -> bool {
+    t.get(i)
+        .and_then(syntax::ident)
+        .is_some_and(|s| s.eq_ignore_ascii_case("var"))
+        && t.get(i + 1)
+            .is_some_and(|next| next.kind == Kind::Lparen && t[i].end == next.start)
+}
+fn contains_var(t: &[Token]) -> bool {
+    (0..t.len()).any(|i| is_var(t, i))
+}
+// Defer grammar only when every var() has valid argument syntax. A
+// malformed var(foo)/var() is a parse-time bad declaration, not a valid
+// reference to an unavailable custom property.
+fn valid_var_calls(t: &[Token]) -> bool {
+    for i in 0..t.len() {
+        if !is_var(t, i) {
+            continue;
+        }
+        let mut tail = t[i + 2..].iter().filter(|tok| !syntax::space(tok));
+        if !tail.next().and_then(syntax::ident).is_some_and(custom_name) {
+            return false;
+        }
+        if tail
+            .next()
+            .is_none_or(|tok| !matches!(tok.kind, Kind::Comma | Kind::Rparen))
+        {
+            return false;
+        }
+    }
+    true
+}
+#[derive(Clone)]
+enum VarExpr {
+    Literal(String),
+    Ref {
+        name: String,
+        fallback: Option<Box<VarExpr>>,
+    },
+    Invalid,
+}
+struct ParsedVar {
+    expr: Arc<VarExpr>,
+    refs: Vec<String>,
+}
+fn var_expr(raw: &str, t: &[Token], depth: u8) -> VarExpr {
+    let t = syntax::trim(t);
+    if depth > MAX_VAR_DEPTH {
+        return VarExpr::Invalid;
+    }
+    if !contains_var(t) {
+        return VarExpr::Literal(canonical(raw, t));
+    }
+    if !is_var(t, 0) || t.last().is_none_or(|x| x.kind != Kind::Rparen) {
+        return VarExpr::Invalid;
+    }
+    let mut level = 1usize;
+    let mut comma = None;
+    let mut close = None;
+    for (i, tok) in t.iter().enumerate().skip(2) {
+        match tok.kind {
+            Kind::Lparen | Kind::Lbracket | Kind::Lbrace => level += 1,
+            Kind::Rparen | Kind::Rbracket | Kind::Rbrace => {
+                level = level.saturating_sub(1);
+                if level == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            Kind::Comma if level == 1 && comma.is_none() => comma = Some(i),
+            _ => {}
+        }
+    }
+    if close != Some(t.len() - 1) {
+        return VarExpr::Invalid;
+    }
+    let arg = syntax::trim(&t[2..comma.unwrap_or(t.len() - 1)]);
+    if arg.len() != 1 {
+        return VarExpr::Invalid;
+    }
+    let Some(name) = syntax::ident(&arg[0]).filter(|s| custom_name(s)) else {
+        return VarExpr::Invalid;
+    };
+    let fallback = comma.map(|i| Box::new(var_expr(raw, &t[i + 1..t.len() - 1], depth + 1)));
+    VarExpr::Ref {
+        name: name.to_owned(),
+        fallback,
+    }
+}
+fn parsed_var(raw: &str, b: &mut Budget) -> Result<ParsedVar, Error> {
+    if raw.len() > MAX_CUSTOM_VALUE {
+        return Err(Error::Limit("custom property bytes"));
+    }
+    let t = syntax::lex(raw, b)?;
+    // Bound repeated nested subexpression walks, including fallback parsing.
+    b.work(t.len().saturating_mul(usize::from(MAX_VAR_DEPTH) + 1))?;
+    // Include references in unused fallback branches and in unsupported mixed
+    // expressions: those still participate in a same-element dependency cycle.
+    let mut refs = Vec::new();
+    for i in 0..t.len() {
+        if is_var(&t, i)
+            && let Some(n) = t[i + 2..]
+                .iter()
+                .find(|tok| !syntax::space(tok))
+                .and_then(syntax::ident)
+                .filter(|s| custom_name(s))
+        {
+            if refs.len() >= MAX_CUSTOM_NAMES {
+                return Err(Error::Limit("custom property references"));
+            }
+            refs.push(n.to_owned());
+        }
+    }
+    let expr = Arc::new(if balanced(&t) {
+        var_expr(raw, &t, 0)
+    } else {
+        VarExpr::Invalid
+    });
+    Ok(ParsedVar { expr, refs })
+}
+fn add_variable_decl(
+    out: &mut Vec<Declaration>,
+    key: DeclarationKey,
+    raw: &str,
+    important: bool,
+    pool: &mut Pool,
+    b: &mut Budget,
+) -> Result<(), Error> {
+    if raw.len() > MAX_CUSTOM_VALUE {
+        return Err(Error::Limit("custom property bytes"));
+    }
+    b.declaration(1)?;
+    let value = pool.intern(raw, b)?;
+    out.push(Declaration {
+        property: key,
         value,
         important,
         order: b.stats.declarations,
@@ -541,10 +701,11 @@ fn segment(
     if t.is_empty() {
         return Ok(());
     }
-    let Some(name) = syntax::ident(&t[0]).map(str::to_ascii_lowercase) else {
+    let Some(original_name) = syntax::ident(&t[0]) else {
         b.stats.ignored_declarations += 1;
         return Ok(());
     };
+    let name = original_name.to_ascii_lowercase();
     let rest = syntax::trim(&t[1..]);
     if !rest.first().is_some_and(|t| t.kind == Kind::Colon) {
         b.stats.ignored_declarations += 1;
@@ -563,12 +724,33 @@ fn segment(
             value = syntax::trim(&earlier[..earlier.len() - 1]);
         }
     }
-    if value.is_empty() || !balanced(value) {
+    if (value.is_empty() && !custom_name(original_name)) || !balanced(value) {
         b.stats.ignored_declarations += 1;
         return Ok(());
     }
     let raw = canonical(s, value);
     let lower = raw.to_ascii_lowercase();
+    if custom_name(original_name) {
+        let custom = pool.intern(original_name, b)?;
+        return add_variable_decl(
+            out,
+            DeclarationKey::Custom(custom),
+            &raw,
+            important,
+            pool,
+            b,
+        );
+    }
+    if contains_var(value)
+        && let Some(p) = Property::from_name(&name)
+    {
+        b.work(value.len())?;
+        if !valid_var_calls(value) {
+            b.stats.ignored_declarations += 1;
+            return Ok(());
+        }
+        return add_variable_decl(out, DeclarationKey::Deferred(p), &raw, important, pool, b);
+    }
     if name == "font" {
         if wide(&lower) {
             for p in [FontStyle, FontWeight, FontSize, LineHeight, FontFamily] {
@@ -787,8 +969,127 @@ fn block_end(t: &[Token], start: usize, b: &mut Budget) -> (usize, usize) {
     b.stats.syntax_recoveries += 1;
     (t.len(), t.len())
 }
+/// Explicit screen dimensions in CSS pixels. No inferred device fingerprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaViewport {
+    pub width: u32,
+    pub height: u32,
+}
+impl MediaViewport {
+    fn valid(self) -> bool {
+        self.width > 0 && self.height > 0 && self.width <= 16_000_000 && self.height <= 16_000_000
+    }
+}
+// Evaluate only simple conjunctions of screen/all and px dimensions/orientation.
+// Unknown queries are skipped fail-closed, including unsupported operators and media types.
+fn media_matches(s: &str, prelude: &[Token], v: MediaViewport) -> bool {
+    let mut t = syntax::trim(prelude);
+    if t.first().is_none_or(|x| x.kind != Kind::Delim('@')) {
+        return false;
+    }
+    if t.get(1).is_none_or(|name| {
+        t[0].end != name.start
+            || !syntax::ident(name).is_some_and(|x| x.eq_ignore_ascii_case("media"))
+    }) {
+        return false;
+    }
+    t = syntax::trim(&t[2..]);
+    let mut need_and = false;
+    if let Some(word) = t.first().and_then(syntax::ident) {
+        if !matches!(word.to_ascii_lowercase().as_str(), "screen" | "all") {
+            return false;
+        }
+        t = syntax::trim(&t[1..]);
+        if t.is_empty() {
+            return true;
+        }
+        need_and = true;
+    }
+    let mut clauses = 0;
+    while !t.is_empty() {
+        if need_and {
+            if !t
+                .first()
+                .and_then(syntax::ident)
+                .is_some_and(|x| x.eq_ignore_ascii_case("and"))
+            {
+                return false;
+            }
+            t = syntax::trim(&t[1..]);
+        }
+        if t.first().is_none_or(|x| x.kind != Kind::Lparen) {
+            return false;
+        }
+        let Some(end) = t.iter().position(|x| x.kind == Kind::Rparen) else {
+            return false;
+        };
+        let inner = syntax::trim(&t[1..end]);
+        let Some(feature) = inner.first().and_then(syntax::ident) else {
+            return false;
+        };
+        let rest = syntax::trim(&inner[1..]);
+        if rest.first().is_none_or(|x| x.kind != Kind::Colon) {
+            return false;
+        }
+        let raw = syntax::trim(&rest[1..]);
+        if raw.len() != 1 {
+            return false;
+        }
+        let value = canonical(s, raw).to_ascii_lowercase();
+        let key = feature.to_ascii_lowercase();
+        let ok = if key == "orientation" {
+            match value.as_str() {
+                "portrait" => v.height >= v.width,
+                "landscape" => v.width > v.height,
+                _ => false,
+            }
+        } else {
+            let Some(number) = value
+                .strip_suffix("px")
+                .and_then(finite)
+                .or_else(|| (value == "0").then_some(0.0))
+            else {
+                return false;
+            };
+            if !(0.0..=16_000_000.0).contains(&number) {
+                return false;
+            }
+            match key.as_str() {
+                "width" => f64::from(v.width) == number,
+                "min-width" => f64::from(v.width) >= number,
+                "max-width" => f64::from(v.width) <= number,
+                "height" => f64::from(v.height) == number,
+                "min-height" => f64::from(v.height) >= number,
+                "max-height" => f64::from(v.height) <= number,
+                _ => false,
+            }
+        };
+        if !ok {
+            return false;
+        }
+        t = syntax::trim(&t[end + 1..]);
+        need_and = true;
+        clauses += 1;
+        if clauses > 8 {
+            return false;
+        }
+    }
+    clauses > 0
+}
 fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Result<(), Error> {
     let t = syntax::lex(s, b)?;
+    stylesheet_tokens(s, &t, sheet, pool, b, 0)
+}
+fn stylesheet_tokens(
+    s: &str,
+    t: &[Token],
+    sheet: &mut Sheet,
+    pool: &mut Pool,
+    b: &mut Budget,
+    nesting: u8,
+) -> Result<(), Error> {
+    // Reused token slices; each nested pass is charged to work and recursion is capped.
+    b.work(t.len())?;
     let mut i = 0usize;
     while i < t.len() {
         if matches!(t[i].kind, Kind::Space | Kind::Semi | Kind::Rbrace) {
@@ -797,9 +1098,6 @@ fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Re
         }
         let start = i;
         let at_rule = t[i].kind == Kind::Delim('@');
-        if at_rule {
-            b.stats.skipped_at_rules += 1;
-        }
         let mut depth = 0usize;
         while i < t.len() {
             match t[i].kind {
@@ -814,6 +1112,8 @@ fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Re
             if !at_rule {
                 b.rule()?;
                 b.stats.ignored_rules += 1;
+            } else {
+                b.stats.skipped_at_rules += 1;
             }
             break;
         }
@@ -821,16 +1121,26 @@ fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Re
             if !at_rule {
                 b.rule()?;
                 b.stats.ignored_rules += 1;
+            } else {
+                b.stats.skipped_at_rules += 1;
             }
             i += 1;
             continue;
         }
         let prelude = &t[start..i];
-        let (end, next) = block_end(&t, i + 1, b);
+        let (end, next) = block_end(t, i + 1, b);
         let body = &t[i + 1..end];
         i = next;
-        // Never apply declarations inside unsupported @media, @supports, @import etc.
+        // Only a supported, matching explicit screen query may expose its nested rules.
         if at_rule {
+            if nesting < 8
+                && end < t.len()
+                && b.viewport.is_some_and(|v| media_matches(s, prelude, v))
+            {
+                stylesheet_tokens(s, body, sheet, pool, b, nesting + 1)?;
+            } else {
+                b.stats.skipped_at_rules += 1;
+            }
             continue;
         }
         b.rule()?;
@@ -849,6 +1159,7 @@ fn stylesheet(s: &str, sheet: &mut Sheet, pool: &mut Pool, b: &mut Budget) -> Re
 #[derive(Clone, Copy)]
 struct Winner {
     value: u32,
+    deferred: bool,
     important: bool,
     inline: bool,
     specificity: Specificity,
@@ -864,20 +1175,34 @@ fn apply(
     specificity: Specificity,
     inline: bool,
     winners: &mut [Option<Winner>; COUNT],
+    custom: &mut BTreeMap<u32, Winner>,
     b: &mut Budget,
 ) -> Result<(), Error> {
     for d in decls {
         b.work(1)?;
         let w = Winner {
             value: d.value,
+            deferred: matches!(d.property, DeclarationKey::Deferred(_)),
             important: d.important,
             inline,
             specificity,
             order: d.order,
         };
-        let slot = &mut winners[d.property.index()];
-        if slot.is_none_or(|old| w.key() > old.key()) {
-            *slot = Some(w);
+        match d.property {
+            DeclarationKey::Property(p) | DeclarationKey::Deferred(p) => {
+                let slot = &mut winners[p.index()];
+                if slot.is_none_or(|old| w.key() > old.key()) {
+                    *slot = Some(w);
+                }
+            }
+            DeclarationKey::Custom(name) => {
+                if !custom.contains_key(&name) && custom.len() >= MAX_CUSTOM_NAMES {
+                    return Err(Error::Limit("custom property names"));
+                }
+                if custom.get(&name).is_none_or(|old| w.key() > old.key()) {
+                    custom.insert(name, w);
+                }
+            }
         }
     }
     Ok(())
@@ -888,6 +1213,7 @@ fn apply_candidates(
     doc: &Document,
     node: NodeId,
     winners: &mut [Option<Winner>; COUNT],
+    custom: &mut BTreeMap<u32, Winner>,
     b: &mut Budget,
 ) -> Result<(), Error> {
     for &i in ids {
@@ -901,6 +1227,7 @@ fn apply_candidates(
                 indexed.selector.specificity,
                 false,
                 winners,
+                custom,
                 b,
             )?;
         }
@@ -1023,7 +1350,7 @@ impl StyleTable {
 /// Parse embedded style elements in DOM order, then explicitly supplied local author sheets
 /// in caller order. Inline attributes attach directly; no external resource fetching occurs.
 pub fn compute(doc: &Document, extra: &[&str], limits: Limits) -> Result<StyleTable, Error> {
-    compute_internal(doc, &[], extra, limits, None)
+    compute_internal(doc, &[], extra, limits, None, None)
 }
 pub fn compute_cancellable(
     doc: &Document,
@@ -1031,7 +1358,7 @@ pub fn compute_cancellable(
     limits: Limits,
     cancel: &CancelToken,
 ) -> Result<StyleTable, Error> {
-    compute_internal(doc, &[], extra, limits, Some(cancel))
+    compute_internal(doc, &[], extra, limits, Some(cancel), None)
 }
 /// Host-validated, already fetched same-document stylesheet bytes, anchored
 /// to an actual <link rel=stylesheet> arena node. Does not fetch or authorize.
@@ -1081,7 +1408,24 @@ pub fn compute_linked(
     linked: &[LinkedStylesheet<'_>],
     limits: Limits,
 ) -> Result<StyleTable, Error> {
-    compute_internal(doc, linked, &[], limits, None)
+    compute_internal(doc, linked, &[], limits, None, None)
+}
+/// Evaluate supported screen media conditions against the supplied CSS-pixel viewport.
+pub fn compute_with_viewport(
+    doc: &Document,
+    extra: &[&str],
+    limits: Limits,
+    viewport: MediaViewport,
+) -> Result<StyleTable, Error> {
+    compute_internal(doc, &[], extra, limits, None, Some(viewport))
+}
+pub fn compute_linked_with_viewport(
+    doc: &Document,
+    linked: &[LinkedStylesheet<'_>],
+    limits: Limits,
+    viewport: MediaViewport,
+) -> Result<StyleTable, Error> {
+    compute_internal(doc, linked, &[], limits, None, Some(viewport))
 }
 fn compute_internal(
     doc: &Document,
@@ -1089,9 +1433,10 @@ fn compute_internal(
     extra: &[&str],
     limits: Limits,
     cancel: Option<&CancelToken>,
+    viewport: Option<MediaViewport>,
 ) -> Result<StyleTable, Error> {
     validate_linked(doc, linked)?;
-    let (sheet, pool, b) = prepare(doc, linked, extra, limits, cancel)?;
+    let (sheet, pool, b) = prepare(doc, linked, extra, limits, cancel, viewport)?;
     finish(doc, &sheet, pool, b)
 }
 // Original scan/parse order remains the uncached reference and miss path.
@@ -1101,8 +1446,13 @@ fn prepare(
     extra: &[&str],
     limits: Limits,
     cancel: Option<&CancelToken>,
+    viewport: Option<MediaViewport>,
 ) -> Result<(Sheet, Pool, Budget), Error> {
+    if viewport.is_some_and(|v| !v.valid()) {
+        return Err(Error::InvalidLimits);
+    }
     let mut b = Budget::with_cancel(limits, cancel)?;
+    b.viewport = viewport;
     let mut sheet = Sheet::default();
     let mut pool = Pool::default();
     let mut linked = linked.iter().peekable();
@@ -1178,6 +1528,164 @@ fn prepare(
     b.stats.indexed_selectors = sheet.indexed.len();
     Ok((sheet, pool, b))
 }
+type CustomMap = BTreeMap<u32, u32>;
+fn cached_var(
+    id: u32,
+    pool: &Pool,
+    cache: &mut BTreeMap<u32, ParsedVar>,
+    b: &mut Budget,
+) -> Result<(), Error> {
+    if let std::collections::btree_map::Entry::Vacant(e) = cache.entry(id) {
+        e.insert(parsed_var(pool.get(id), b)?);
+    }
+    Ok(())
+}
+fn cycles(
+    local: &CustomMap,
+    pool: &Pool,
+    parsed: &BTreeMap<u32, ParsedVar>,
+    b: &mut Budget,
+) -> Result<BTreeSet<u32>, Error> {
+    let mut result = BTreeSet::new();
+    for &start in local.keys() {
+        let mut pending = vec![start];
+        let mut seen = BTreeSet::new();
+        while let Some(n) = pending.pop() {
+            if !seen.insert(n) {
+                continue;
+            }
+            let Some(raw) = local.get(&n) else {
+                continue;
+            };
+            for name in &parsed[raw].refs {
+                b.work(1 + name.len())?;
+                if let Some(&next) = pool.index.get(name.as_str())
+                    && local.contains_key(&next)
+                {
+                    if next == start {
+                        result.insert(start);
+                    } else if !seen.contains(&next) {
+                        pending.push(next);
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+struct VariableResolver<'a> {
+    local: &'a CustomMap,
+    inherited: &'a CustomMap,
+    pool: &'a Pool,
+    parsed: &'a BTreeMap<u32, ParsedVar>,
+    cycles: BTreeSet<u32>,
+    memo: BTreeMap<u32, Option<String>>,
+}
+impl VariableResolver<'_> {
+    fn resolve(&mut self, key: u32, depth: u8, b: &mut Budget) -> Result<Option<String>, Error> {
+        if depth > MAX_VAR_DEPTH {
+            return Err(Error::Limit("custom property depth"));
+        }
+        if let Some(value) = self.memo.get(&key) {
+            b.work(value.as_ref().map_or(1, |s| s.len() + 1))?;
+            return Ok(value.clone());
+        }
+        let Some(&raw) = self.local.get(&key) else {
+            let value = self.inherited.get(&key).map(|id| self.pool.get(*id));
+            b.work(value.map_or(1, |s| s.len() + 1))?;
+            return Ok(value.map(str::to_owned));
+        };
+        let value = if self.cycles.contains(&key)
+            || matches!(
+                self.pool.get(raw).to_ascii_lowercase().as_str(),
+                "initial" | "revert" | "revert-layer"
+            ) {
+            None
+        } else {
+            let expr = Arc::clone(&self.parsed[&raw].expr);
+            self.eval(&expr, depth + 1, b)?
+        };
+        b.work(value.as_ref().map_or(1, |s| s.len() + 1))?;
+        self.memo.insert(key, value.clone());
+        Ok(value)
+    }
+    fn eval(&mut self, expr: &VarExpr, depth: u8, b: &mut Budget) -> Result<Option<String>, Error> {
+        if depth > MAX_VAR_DEPTH {
+            return Err(Error::Limit("custom property depth"));
+        }
+        b.work(1)?;
+        match expr {
+            VarExpr::Invalid => Ok(None),
+            VarExpr::Literal(value) => {
+                b.work(value.len())?;
+                Ok(Some(value.clone()))
+            }
+            VarExpr::Ref { name, fallback } => {
+                let value = if let Some(&key) = self.pool.index.get(name.as_str()) {
+                    self.resolve(key, depth + 1, b)?
+                } else {
+                    None
+                };
+                if value.is_some() {
+                    Ok(value)
+                } else if let Some(fallback) = fallback {
+                    self.eval(fallback, depth + 1, b)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+fn resolved_custom(
+    winners: &BTreeMap<u32, Winner>,
+    parent: &CustomMap,
+    pool: &mut Pool,
+    parsed: &mut BTreeMap<u32, ParsedVar>,
+    b: &mut Budget,
+) -> Result<CustomMap, Error> {
+    let mut local = CustomMap::new();
+    for (&name, w) in winners {
+        b.work(pool.get(w.value).len() + 1)?;
+        // CSS-wide inherit/unset keep the parent's already-computed value.
+        if matches!(
+            pool.get(w.value).to_ascii_lowercase().as_str(),
+            "inherit" | "unset"
+        ) {
+            continue;
+        }
+        cached_var(w.value, pool, parsed, b)?;
+        local.insert(name, w.value);
+    }
+    let results = {
+        let mut r = VariableResolver {
+            local: &local,
+            inherited: parent,
+            pool,
+            parsed,
+            cycles: cycles(&local, pool, parsed, b)?,
+            memo: BTreeMap::new(),
+        };
+        for &key in local.keys() {
+            r.resolve(key, 0, b)?;
+        }
+        r.memo
+    };
+    b.work(parent.len())?;
+    let mut values = parent.clone();
+    for (&key, value) in &results {
+        if let Some(value) = value {
+            values.insert(key, pool.intern(value, b)?);
+        } else {
+            values.remove(&key);
+        }
+    }
+    if values.len() > MAX_CUSTOM_NAMES {
+        return Err(Error::Limit("custom property names"));
+    }
+    Ok(values)
+}
+
 fn finish(
     doc: &Document,
     sheet: &Sheet,
@@ -1192,6 +1700,11 @@ fn finish(
     let mut ids = vec![0u32; doc.nodes().len()];
     let mut styles: Vec<Style> = Vec::new();
     let mut shared: BTreeMap<Style, u32> = BTreeMap::new();
+    // Lazy index: pages without custom declarations allocate no per-node map.
+    let mut custom_ids: Vec<u32> = Vec::new();
+    let mut custom_maps: Vec<CustomMap> = vec![CustomMap::new()];
+    let mut customs_retained = 0usize;
+    let mut parsed_vars = BTreeMap::new();
     for (i, node) in doc.nodes().iter().enumerate() {
         b.work(1)?;
         let NodeKind::Element { name, attributes } = &node.kind else {
@@ -1207,21 +1720,54 @@ fn finish(
             .map(|s| styles[(s - 1) as usize])
             .unwrap_or(initial);
         let mut winners = [None; COUNT];
-        apply_candidates(&sheet.universal, sheet, doc, id, &mut winners, &mut b)?;
+        let mut custom = BTreeMap::new();
+        apply_candidates(
+            &sheet.universal,
+            sheet,
+            doc,
+            id,
+            &mut winners,
+            &mut custom,
+            &mut b,
+        )?;
         if let Some(candidates) = sheet.tags.get(name) {
-            apply_candidates(candidates, sheet, doc, id, &mut winners, &mut b)?;
+            apply_candidates(
+                candidates,
+                sheet,
+                doc,
+                id,
+                &mut winners,
+                &mut custom,
+                &mut b,
+            )?;
         }
         if let Some(name) = selectors::attribute(attributes, "id", &mut b)? {
             b.work(name.len())?;
             if let Some(candidates) = sheet.ids.get(name) {
-                apply_candidates(candidates, sheet, doc, id, &mut winners, &mut b)?;
+                apply_candidates(
+                    candidates,
+                    sheet,
+                    doc,
+                    id,
+                    &mut winners,
+                    &mut custom,
+                    &mut b,
+                )?;
             }
         }
         if let Some(classes) = selectors::attribute(attributes, "class", &mut b)? {
             b.work(classes.len())?;
             for class in selectors::classes(classes) {
                 if let Some(candidates) = sheet.classes.get(class) {
-                    apply_candidates(candidates, sheet, doc, id, &mut winners, &mut b)?;
+                    apply_candidates(
+                        candidates,
+                        sheet,
+                        doc,
+                        id,
+                        &mut winners,
+                        &mut custom,
+                        &mut b,
+                    )?;
                 }
             }
         }
@@ -1229,8 +1775,51 @@ fn finish(
             b.stats.inline_styles += 1;
             let tokens = syntax::lex(inline, &mut b)?;
             let decls = declarations(inline, &tokens, &mut pool, &mut b)?;
-            apply(&decls, Specificity::default(), true, &mut winners, &mut b)?;
+            apply(
+                &decls,
+                Specificity::default(),
+                true,
+                &mut winners,
+                &mut custom,
+                &mut b,
+            )?;
         }
+        let parent_custom = node
+            .parent
+            .and_then(|id| custom_ids.get(id.index() as usize))
+            .copied()
+            .unwrap_or(0) as usize;
+        let custom_index = if custom.is_empty() {
+            parent_custom
+        } else {
+            let map = resolved_custom(
+                &custom,
+                &custom_maps[parent_custom],
+                &mut pool,
+                &mut parsed_vars,
+                &mut b,
+            )?;
+            if map == custom_maps[parent_custom] {
+                parent_custom
+            } else if map.is_empty() {
+                0
+            } else {
+                customs_retained = customs_retained
+                    .checked_add(map.len())
+                    .filter(|n| *n <= MAX_CUSTOM_ENTRIES)
+                    .ok_or(Error::Limit("custom property retained entries"))?;
+                custom_maps.push(map);
+                custom_maps.len() - 1
+            }
+        };
+        if custom_index != 0 && custom_ids.is_empty() {
+            custom_ids.resize(doc.nodes().len(), 0);
+        }
+        if !custom_ids.is_empty() {
+            custom_ids[i] = custom_index as u32;
+        }
+        let empty = CustomMap::new();
+        let vars = &custom_maps[custom_index];
         let mut values = initial;
         let anchor = name == "a" && selectors::attribute(attributes, "href", &mut b)?.is_some();
         for &p in Property::ALL {
@@ -1239,7 +1828,53 @@ fn finish(
                 values[j] = inherited[j];
             }
             if let Some(w) = winners[j] {
-                values[j] = match pool.get(w.value) {
+                let value_id = if w.deferred {
+                    cached_var(w.value, &pool, &mut parsed_vars, &mut b)?;
+                    let expr = Arc::clone(&parsed_vars[&w.value].expr);
+                    let value = {
+                        let mut resolver = VariableResolver {
+                            local: &empty,
+                            inherited: vars,
+                            pool: &pool,
+                            parsed: &parsed_vars,
+                            cycles: BTreeSet::new(),
+                            memo: BTreeMap::new(),
+                        };
+                        resolver.eval(&expr, 0, &mut b)?
+                    };
+                    let valid = if let Some(raw) = value {
+                        let value = if p == Property::FontFamily && !wide(&raw.to_ascii_lowercase())
+                        {
+                            raw
+                        } else {
+                            raw.to_ascii_lowercase()
+                        };
+                        let family_ok = if p == Property::FontFamily && !wide(&value) {
+                            font_family(&syntax::lex(&value, &mut b)?)
+                        } else {
+                            true
+                        };
+                        if allowed(p, &value) && family_ok {
+                            Some(pool.intern(&value, &b)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(id) = valid {
+                        id
+                    } else {
+                        if p.inherited() {
+                            inherited[j]
+                        } else {
+                            initial[j]
+                        }
+                    }
+                } else {
+                    w.value
+                };
+                values[j] = match pool.get(value_id) {
                     "inherit" => inherited[j],
                     "initial" => initial[j],
                     "unset" => {
@@ -1249,7 +1884,7 @@ fn finish(
                             initial[j]
                         }
                     }
-                    _ => w.value,
+                    _ => value_id,
                 };
             } else if p == Property::Display {
                 let fallback = if selectors::attribute(attributes, "hidden", &mut b)?.is_some() {
@@ -1704,7 +2339,7 @@ impl AuthorSheetCache {
             Ok(Some(scan)) => scan,
             Ok(None) | Err(Error::Limit(_)) => {
                 self.stats.bypasses = self.stats.bypasses.saturating_add(1);
-                return compute_internal(doc, linked, extra, limits, cancel);
+                return compute_internal(doc, linked, extra, limits, cancel, None);
             }
             Err(e) => return Err(e),
         };
@@ -1738,7 +2373,7 @@ impl AuthorSheetCache {
             return result;
         }
         self.stats.misses = self.stats.misses.saturating_add(1);
-        let (sheet, pool, budget) = prepare(doc, linked, extra, limits, cancel)?;
+        let (sheet, pool, budget) = prepare(doc, linked, extra, limits, cancel, None)?;
         self.stats.parsed_source_bytes = self
             .stats
             .parsed_source_bytes
