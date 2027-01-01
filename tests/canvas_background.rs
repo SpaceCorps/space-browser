@@ -196,3 +196,124 @@ fn hidden_root_or_body_does_not_create_canvas_fill() {
         assert!(l.commands().is_empty());
     }
 }
+
+#[test]
+fn position_only_background_shorthand_resets_color_in_real_cascade() {
+    // Valid one or two <bg-position> components mean no background color
+    // was selected, so the shorthand resets a preceding color to transparent.
+    for value in [
+        "0 0",
+        "center",
+        "left top",
+        "bottom right",
+        "-5px 10%",
+        "50% 25%",
+        "right 2em",
+        "0",
+        "center left",
+    ] {
+        let src =
+            format!("<style>#x{{background:red;background:{value}}}</style><p id=x>Position</p>");
+        let (doc, _, styles) = render(&src, 360, 600);
+        assert_eq!(
+            styles.get(
+                doc.first_element("p").unwrap(),
+                css::Property::BackgroundColor
+            ),
+            Some("transparent"),
+            "{value}"
+        );
+    }
+    for value in [
+        "left right",
+        "top bottom",
+        "top 2px",
+        "5px left",
+        "0 0 0",
+        "0px / 0",
+        "1 0",
+        "0bad 0",
+        "url(x)",
+        "linear-gradient(red,blue)",
+        "0 0, blue",
+    ] {
+        let src =
+            format!("<style>#x{{background:red;background:{value}}}</style><p id=x>Position</p>");
+        let (doc, _, styles) = render(&src, 360, 600);
+        assert_eq!(
+            styles.get(
+                doc.first_element("p").unwrap(),
+                css::Property::BackgroundColor
+            ),
+            Some("red"),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn position_only_reset_preserves_cascade_order_and_button_contrast() {
+    let source = "<style>body{margin:0;background:#141312;color:white}.button{display:inline-flex;padding:4px 12px;min-height:44px;background:#00cc92;color:black;align-items:center}.secondary{background:0 0;color:#fafafa;border:1px solid white}.force{background:red!important;background:0 0}.later{background:0 0!important;background:blue}</style><a class=button href='/a'>Primary</a> <a class='button secondary' href='/b'>Secondary</a><p class=force>Important</p><p class=later>Reset important</p>";
+    let (doc, list, styles) = render(source, 360, 600);
+    let links: Vec<_> = doc
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            if matches!(&n.kind,html::NodeKind::Element{name,..} if name=="a") {
+                html::NodeId::from_index(i as u32)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        styles.get(links[0], css::Property::BackgroundColor),
+        Some("#00cc92")
+    );
+    assert_eq!(
+        styles.get(links[1], css::Property::BackgroundColor),
+        Some("transparent")
+    );
+    let paras: Vec<_> = doc
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| {
+            if matches!(&n.kind,html::NodeKind::Element{name,..} if name=="p") {
+                html::NodeId::from_index(i as u32)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        styles.get(paras[0], css::Property::BackgroundColor),
+        Some("red")
+    );
+    assert_eq!(
+        styles.get(paras[1], css::Property::BackgroundColor),
+        Some("transparent")
+    );
+    for label in ["Primary", "Secondary"] {
+        let (i,c)=list.commands().iter().enumerate().find(|(_,c)|matches!(c.kind,DrawKind::Text{content,..} if list.text(content)==Some(label))).unwrap();
+        let DrawKind::Text { color, .. } = c.kind else {
+            unreachable!()
+        };
+        let under = background_at(&list, c.rect.x, c.rect.y, i);
+        assert_eq!(
+            under,
+            if label == "Primary" {
+                Color(0, 204, 146, 255)
+            } else {
+                Color(20, 19, 18, 255)
+            }
+        );
+        let a = luminance(color);
+        let b = luminance(under);
+        assert!(
+            (a.max(b) + 0.05) / (a.min(b) + 0.05) > 4.5,
+            "actual button text contrast {label}"
+        );
+    }
+}

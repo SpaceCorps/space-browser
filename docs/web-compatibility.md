@@ -95,3 +95,12 @@ decorative geometry, but no path pixels are fabricated. Complex/unsupported
 inline boxes and omitted decorative paint count as partial layout, and Android
 reports that fallback. Tests exercise actual text, fill, link hit, normal/nowrap
 row geometry and malformed/complex content, without network, JS or image loading.
+
+
+The color-only background shorthand subset also recognizes a syntactically
+valid one- or two-component position-only declaration (including `0 0`),
+which resets the modeled color to transparent because no color is specified.
+Invalid axis combinations and unsupported mixed/image/multilayer syntax
+retain the prior valid color rather than inventing a background. This restores
+actual transparent secondary inline-button paint and foreground contrast;
+it does not implement background positioning, images, or gradients.
