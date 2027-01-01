@@ -1447,6 +1447,260 @@ impl Engine<'_> {
         }
         Ok(())
     }
+    // Explicit, bounded auto-placed grid columns. A recognized unsupported
+    // feature falls back to normal flow before any item's paint is committed.
+    fn grid_children(
+        &mut self,
+        id: NodeId,
+        style: TextStyle,
+        inner: &mut Flow,
+        depth: usize,
+    ) -> Result<bool, Error> {
+        use crate::css::grid::{Track, parse_columns};
+        let Some(columns) = self
+            .get(id, "grid-template-columns")
+            .and_then(parse_columns)
+        else {
+            return Ok(false);
+        };
+        if !matches!(self.get(id, "grid-template-rows"), None | Some("none"))
+            || !matches!(self.get(id, "grid-template-areas"), None | Some("none"))
+            || !matches!(self.get(id, "grid-auto-flow"), None | Some("row"))
+            || !matches!(self.get(id, "grid-auto-rows"), None | Some("auto"))
+            || !matches!(self.get(id, "grid-auto-columns"), None | Some("auto"))
+            || !matches!(
+                self.get(id, "justify-content"),
+                None | Some("normal" | "start" | "stretch")
+            )
+            || !matches!(
+                self.get(id, "justify-items"),
+                None | Some("normal" | "stretch")
+            )
+        {
+            return Ok(false);
+        }
+        let stretch = match self.get(id, "align-items") {
+            None | Some("normal" | "stretch") => true,
+            Some("start" | "self-start") => false,
+            _ => return Ok(false),
+        };
+        let count = self.doc.children(id).take(MAX_FLEX_ITEMS + 1).count();
+        if count > MAX_FLEX_ITEMS || self.active_flex_items + count > MAX_ACTIVE_FLEX_ITEMS {
+            return Ok(false);
+        }
+        self.check_visits(count, depth + 1)?;
+        // A percentage row gap depends on implicit grid height; this pilot
+        // does not approximate that cyclic sizing with the inline basis.
+        if self.get(id, "gap").is_some_and(|v| v.ends_with('%')) {
+            return Ok(false);
+        }
+        let gap = self.len(id, "gap", inner.width, style.font).unwrap_or(0);
+        let gaps = (columns.len().saturating_sub(1) as u64) * u64::from(gap);
+        let mut widths = Vec::with_capacity(columns.len());
+        let mut fixed = 0u64;
+        let mut total_fr = 0.0;
+        for t in &columns {
+            let value = match *t {
+                Track::Px(v) => v,
+                Track::Percent(v) => v * f64::from(inner.width) / 100.0,
+                Track::Fraction(v) => {
+                    total_fr += v;
+                    widths.push(0);
+                    continue;
+                }
+            };
+            if !value.is_finite() || value > f64::from(self.limits.max_extent) {
+                return Err(Error::Limit("grid track extent"));
+            }
+            let w = value.round() as u32;
+            fixed += u64::from(w);
+            widths.push(w);
+        }
+        if fixed + gaps > u64::from(self.limits.max_extent) {
+            return Err(Error::Limit("grid track extent"));
+        }
+        let free = u64::from(inner.width).saturating_sub(fixed + gaps);
+        let mut cumulative = 0.0;
+        let mut allocated = 0u32;
+        for (i, t) in columns.iter().enumerate() {
+            if let Track::Fraction(v) = t {
+                cumulative += v;
+                // Fractions summing to less than one take a partial share.
+                let end = (free as f64 * cumulative / total_fr.max(1.0)).round() as u32;
+                widths[i] = end.saturating_sub(allocated);
+                allocated = end;
+            }
+        }
+        // Zero-sized tracks need intrinsic min-sizing, which is outside this
+        // subset; prefer readable flow instead of collapsing their text.
+        if widths.contains(&0) {
+            return Ok(false);
+        }
+        let full_width = self.flex_extent(&widths)?;
+        if u64::from(full_width) + gaps > u64::from(self.limits.max_extent) {
+            return Err(Error::Limit("grid track extent"));
+        }
+        let mut plan = Vec::new();
+        plan.try_reserve_exact(count)
+            .map_err(|_| Error::Limit("grid plan allocation"))?;
+        let mut previous_text = false;
+        for child in self.doc.children(id) {
+            let node = self.doc.node(child).ok_or(Error::InvalidDom)?;
+            match &node.kind {
+                NodeKind::Text(text) => {
+                    if text.chars().all(css_space) {
+                        continue;
+                    }
+                    if previous_text {
+                        return Ok(false);
+                    }
+                    previous_text = true;
+                }
+                NodeKind::Element { name, attributes } => {
+                    if self.display(child, name) == Display::None
+                        || attributes.iter().any(|a| a.name == "hidden")
+                    {
+                        continue;
+                    }
+                    if matches!(name.as_str(), "img" | "br")
+                        || matches!(self.get(child, "display"), Some("contents"))
+                        || matches!(self.get(child, "position"), Some("absolute" | "fixed"))
+                        || ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+                            .iter()
+                            .any(|&p| self.get(child, p) == Some("auto"))
+                        || [
+                            "grid-row-start",
+                            "grid-row-end",
+                            "grid-column-start",
+                            "grid-column-end",
+                        ]
+                        .iter()
+                        .any(|&p| !matches!(self.get(child, p), None | Some("auto")))
+                        || !matches!(self.get(child, "order"), None | Some("0"))
+                        || !matches!(
+                            self.get(child, "justify-self"),
+                            None | Some("auto" | "normal" | "stretch")
+                        )
+                        || !matches!(self.get(child, "align-self"), None | Some("auto"))
+                            && !(stretch
+                                && matches!(
+                                    self.get(child, "align-self"),
+                                    Some("normal" | "stretch")
+                                ))
+                    {
+                        return Ok(false);
+                    }
+                    let child_style = self.text_style(child, style);
+                    let width = widths[plan.len() % widths.len()];
+                    if self.len(child, "width", width, child_style.font).is_none()
+                        && self.get(child, "width").is_some_and(|v| v != "auto")
+                        || self
+                            .len(child, "height", self.out.viewport.height, child_style.font)
+                            .is_none()
+                            && self.get(child, "height").is_some_and(|v| v != "auto")
+                    {
+                        return Ok(false);
+                    }
+                    previous_text = false;
+                }
+                _ => continue,
+            }
+            plan.push(child);
+        }
+        self.out.stats.visited_nodes += count;
+        // Grid and flex share the existing cap for nested temporary item plans.
+        self.active_flex_items += count;
+        let result = self.paint_grid_plan(&plan, &widths, gap, style, inner, depth, stretch);
+        self.active_flex_items -= count;
+        result.map(|()| true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn paint_grid_plan(
+        &mut self,
+        plan: &[NodeId],
+        widths: &[u32],
+        gap: u32,
+        style: TextStyle,
+        inner: &mut Flow,
+        depth: usize,
+        stretch: bool,
+    ) -> Result<(), Error> {
+        let mut list_index = inner.list_index;
+        let mut row_y = inner.y;
+        for (row, items) in plan.chunks(widths.len()).enumerate() {
+            if row > 0 {
+                row_y += gap as i32;
+                self.bound(Rect {
+                    x: inner.x,
+                    y: row_y,
+                    width: 0,
+                    height: 0,
+                })?;
+            }
+            let mut row_height = 0u32;
+            let mut x = inner.x;
+            let mut boxes = Vec::with_capacity(items.len());
+            for (column, &id) in items.iter().enumerate() {
+                let node = self.doc.node(id).ok_or(Error::InvalidDom)?;
+                let width = widths[column];
+                let mut f = Flow::new(x, row_y, width, style, self.out.commands.len());
+                f.list_index = list_index;
+                let block = match &node.kind {
+                    NodeKind::Text(text) => {
+                        self.text(id, text, style, &mut f)?;
+                        self.flush(&mut f, false)?;
+                        None
+                    }
+                    NodeKind::Element { name, .. } => {
+                        let child_style = self.text_style(id, style);
+                        Some(self.block_sized(
+                            id,
+                            name,
+                            child_style,
+                            &mut f,
+                            depth + 1,
+                            BlockSizing {
+                                basis: width,
+                                intrinsic_content: None,
+                                flex_item: true,
+                            },
+                        )?)
+                    }
+                    _ => return Err(Error::InvalidDom),
+                };
+                list_index = f.list_index;
+                let h = (f.y - row_y).max(0) as u32;
+                row_height = row_height.max(h);
+                boxes.push((h, block));
+                x += width as i32;
+                if column + 1 < items.len() {
+                    x += gap as i32;
+                }
+            }
+            if stretch {
+                for (h, block) in boxes {
+                    if let Some(mut item) = block
+                        && item.auto_height
+                        && h < row_height
+                    {
+                        item.rect.height = self.flex_extent(&[item.rect.height, row_height - h])?;
+                        self.set_block_paint(item)?;
+                    }
+                }
+            }
+            row_y += row_height as i32;
+            self.bound(Rect {
+                x: inner.x,
+                y: row_y,
+                width: 0,
+                height: 0,
+            })?;
+        }
+        inner.y = row_y;
+        inner.list_index = list_index;
+        inner.line_start = self.out.commands.len();
+        Ok(())
+    }
     fn flex_children(
         &mut self,
         id: NodeId,
@@ -1925,16 +2179,19 @@ impl Engine<'_> {
             } else {
                 0
             });
-        if self.get(id, "display") != Some("flex")
-            || !self.flex_children(
+        let formatted = match self.get(id, "display") {
+            Some("flex") => self.flex_children(
                 id,
                 s,
                 &mut inner,
                 depth,
                 minimum_inner_height,
                 specified.is_some(),
-            )?
-        {
+            )?,
+            Some("grid") => self.grid_children(id, s, &mut inner, depth)?,
+            _ => false,
+        };
+        if !formatted {
             self.children(id, s, &mut inner, depth)?;
         }
         self.flush(&mut inner, false)?;

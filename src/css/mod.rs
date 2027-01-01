@@ -1,5 +1,6 @@
 //! A bounded author CSS subset over the existing compact HTML arena. No renderer or resource fetch.
 mod cascade;
+pub(crate) mod grid;
 mod selectors;
 mod syntax;
 

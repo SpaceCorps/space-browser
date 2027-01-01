@@ -80,6 +80,21 @@ properties! {
     JustifyContent:"justify-content","normal",false;
     AlignItems:"align-items","normal",false;
     Gap:"gap","normal",false;
+    GridTemplateColumns:"grid-template-columns","none",false;
+    GridTemplateRows:"grid-template-rows","none",false;
+    GridTemplateAreas:"grid-template-areas","none",false;
+    GridAutoFlow:"grid-auto-flow","row",false;
+    GridAutoRows:"grid-auto-rows","auto",false;
+    GridAutoColumns:"grid-auto-columns","auto",false;
+    GridRowStart:"grid-row-start","auto",false;
+    GridRowEnd:"grid-row-end","auto",false;
+    GridColumnStart:"grid-column-start","auto",false;
+    GridColumnEnd:"grid-column-end","auto",false;
+    Order:"order","0",false;
+    JustifyItems:"justify-items","normal",false;
+    JustifySelf:"justify-self","auto",false;
+    AlignSelf:"align-self","auto",false;
+
     Cursor:"cursor","auto",true;
 }
 const COUNT: usize = Property::ALL.len();
@@ -231,6 +246,54 @@ fn border_style(s: &str) -> bool {
             | "outset"
     )
 }
+// Recognize placement metadata only for fallback; no explicit placement is
+// attempted by the current grid renderer.
+fn grid_line(s: &str) -> bool {
+    if s == "auto" {
+        return true;
+    }
+    let tokens = s.split_whitespace().take(4).collect::<Vec<_>>();
+    if tokens.is_empty() || tokens.len() > 3 {
+        return false;
+    }
+    let mut span = false;
+    let mut number = None;
+    let mut name = false;
+    for v in tokens {
+        if v == "span" {
+            if span {
+                return false;
+            }
+            span = true;
+        } else if let Ok(n) = v.parse::<i32>() {
+            if n == 0 || number.replace(n).is_some() {
+                return false;
+            }
+        } else if !wide(v)
+            && v != "auto"
+            && !v.is_empty()
+            && v.len() <= 128
+            && v.bytes()
+                .next()
+                .is_some_and(|x| x.is_ascii_alphabetic() || x == b'_' || x == b'-')
+            && v.bytes()
+                .all(|x| x.is_ascii_alphanumeric() || x == b'_' || x == b'-')
+        {
+            if name {
+                return false;
+            }
+            name = true;
+        } else {
+            return false;
+        }
+    }
+    (number.is_some() || name) && (!span || number.is_none_or(|n| n > 0))
+}
+// Record common unsupported track forms as specified strings. The layout
+// parser rejects them instead of inventing an intrinsic track size.
+fn grid_track_hint(s: &str) -> bool {
+    super::grid::recognized_track_list(s)
+}
 fn allowed(p: Property, s: &str) -> bool {
     use Property::*;
     if wide(s) {
@@ -351,6 +414,42 @@ fn allowed(p: Property, s: &str) -> bool {
                 | "baseline"
         ),
         Gap => s == "normal" || length(s, false, false, true),
+        GridTemplateColumns => s == "none" || grid_track_hint(s),
+        // Keep recognized unsupported row/area/implicit settings so layout
+        // selects readable normal-flow fallback rather than pretending to place.
+        GridTemplateRows => s == "none" || grid_track_hint(s),
+        GridTemplateAreas => {
+            s == "none"
+                || (s.len() <= 512 && (s.starts_with('"') || s.as_bytes().first() == Some(&39)))
+        }
+        GridAutoFlow => matches!(
+            s,
+            "row"
+                | "column"
+                | "dense"
+                | "row dense"
+                | "column dense"
+                | "dense row"
+                | "dense column"
+        ),
+        GridAutoRows | GridAutoColumns => grid_track_hint(s),
+        GridRowStart | GridRowEnd | GridColumnStart | GridColumnEnd => grid_line(s),
+        Order => s.parse::<i32>().is_ok(),
+        JustifyItems | JustifySelf | AlignSelf => matches!(
+            s,
+            "auto"
+                | "normal"
+                | "stretch"
+                | "start"
+                | "end"
+                | "center"
+                | "self-start"
+                | "self-end"
+                | "left"
+                | "right"
+                | "baseline"
+        ),
+
         Cursor => matches!(
             s,
             "auto"
@@ -753,6 +852,38 @@ fn segment(
         }
         return add_variable_decl(out, DeclarationKey::Deferred(p), &raw, important, pool, b);
     }
+    if matches!(name.as_str(), "grid-row" | "grid-column" | "grid-area") {
+        let props: &[Property] = match name.as_str() {
+            "grid-row" => &[GridRowStart, GridRowEnd],
+            "grid-column" => &[GridColumnStart, GridColumnEnd],
+            _ => &[GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd],
+        };
+        if wide(&lower) {
+            for &p in props {
+                add_decl(out, p, &lower, important, pool, b)?;
+            }
+            return Ok(());
+        }
+        let pieces = lower.split('/').take(5).map(str::trim).collect::<Vec<_>>();
+        if pieces.is_empty()
+            || pieces.len() > props.len()
+            || !pieces.iter().all(|v| grid_line(v) && !wide(v))
+        {
+            b.stats.ignored_declarations += 1;
+            return Ok(());
+        }
+        for (i, &p) in props.iter().enumerate() {
+            add_decl(
+                out,
+                p,
+                pieces.get(i).copied().unwrap_or("auto"),
+                important,
+                pool,
+                b,
+            )?;
+        }
+        return Ok(());
+    }
     if name == "font" {
         if wide(&lower) {
             for p in [FontStyle, FontWeight, FontSize, LineHeight, FontFamily] {
@@ -950,7 +1081,17 @@ fn segment(
     } else {
         &lower
     };
-    if !allowed(p, output) || (p == FontFamily && !wide(&lower) && !font_family(value)) {
+    let invalid_grid_areas = p == GridTemplateAreas
+        && !wide(&lower)
+        && lower != "none"
+        && !value
+            .iter()
+            .filter(|tok| !syntax::space(tok))
+            .all(|tok| matches!(tok.kind, Kind::String(_)));
+    if !allowed(p, output)
+        || (p == FontFamily && !wide(&lower) && !font_family(value))
+        || invalid_grid_areas
+    {
         b.stats.ignored_declarations += 1;
         return Ok(());
     }
