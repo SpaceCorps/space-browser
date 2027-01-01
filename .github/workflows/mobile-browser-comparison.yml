@@ -1,0 +1,155 @@
+name: One-shot mobile Chrome comparison
+on:
+  pull_request:
+    types: [opened]
+    paths:
+      - '.github/workflows/mobile-browser-comparison.yml'
+permissions:
+  contents: read
+jobs:
+  public-mobile-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Capture public pages in isolated Chrome mobile emulation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_HEAD_REF" = 'diagnostic/mobile-chrome-baseline-20270101'
+          test "$GITHUB_BASE_REF" = main
+          python3 - <<'PY'
+          import json, os
+          e=json.load(open(os.environ['GITHUB_EVENT_PATH']))
+          assert e['pull_request']['head']['repo']['full_name']==os.environ['GITHUB_REPOSITORY']
+          PY
+          command -v google-chrome
+          google-chrome --version
+          mkdir -p "$GITHUB_WORKSPACE/comparison-artifact"
+          python3 - <<'PY'
+          import base64, hashlib, json, os, shutil, socket, struct, subprocess, tempfile, time
+          from pathlib import Path
+          from urllib.parse import urlparse
+          from urllib.request import build_opener, ProxyHandler
+          out=Path(os.environ['GITHUB_WORKSPACE'])/'comparison-artifact'
+          opener=build_opener(ProxyHandler({}))
+          def get_json(port,path):
+              with opener.open(f'http://127.0.0.1:{port}{path}',timeout=8) as r: return json.load(r)
+          class CDP:
+              def __init__(self,url):
+                  u=urlparse(url)
+                  assert u.hostname=='127.0.0.1' and u.scheme=='ws'
+                  self.sock=socket.create_connection((u.hostname,u.port),timeout=15)
+                  self.sock.settimeout(45)
+                  self.f=self.sock.makefile('rb')
+                  key=base64.b64encode(os.urandom(16)).decode()
+                  req=f'GET {u.path} HTTP/1.1\r\nHost: {u.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'
+                  self.sock.sendall(req.encode())
+                  assert b'101' in self.f.readline()
+                  headers={}
+                  while True:
+                      h=self.f.readline()
+                      if h in (b'\r\n',b''):break
+                      k,v=h.decode().split(':',1)
+                      headers[k.lower()]=v.strip()
+                  assert headers.get('sec-websocket-accept')==base64.b64encode(hashlib.sha1((key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                  self.seq=0
+              def send(self,b,op=1):
+                  n=len(b)
+                  head=bytes((0x80|op,0x80|(n if n<126 else 126 if n<65536 else 127)))
+                  if n>=126:head+=struct.pack('!H' if n<65536 else '!Q',n)
+                  mask=os.urandom(4)
+                  self.sock.sendall(head+mask+bytes(v^mask[i%4] for i,v in enumerate(b)))
+              def read(self):
+                  parts=[]
+                  total=0
+                  while True:
+                      h=self.f.read(2)
+                      if len(h)!=2:raise EOFError('closed CDP socket')
+                      fin,op,masked,n=h[0]&128,h[0]&15,h[1]&128,h[1]&127
+                      if n==126:n=struct.unpack('!H',self.f.read(2))[0]
+                      elif n==127:n=struct.unpack('!Q',self.f.read(8))[0]
+                      total+=n
+                      assert total<=30*1024*1024
+                      mask=self.f.read(4) if masked else None
+                      b=self.f.read(n)
+                      if len(b)!=n:raise EOFError('truncated frame')
+                      if mask:b=bytes(v^mask[i%4] for i,v in enumerate(b))
+                      if op==9:self.send(b,10);continue
+                      if op==8:raise EOFError('server closed')
+                      if op in (0,1,2):parts.append(b)
+                      if fin:return json.loads(b''.join(parts))
+              def call(self,method,params=None):
+                  self.seq+=1
+                  i=self.seq
+                  self.send(json.dumps(dict(id=i,method=method,params=params or {})).encode())
+                  while True:
+                      r=self.read()
+                      if r.get('id')==i:
+                          if 'error' in r:raise RuntimeError((method,r['error']))
+                          return r.get('result',{})
+          base=Path(os.environ['RUNNER_TEMP'])
+          with tempfile.TemporaryDirectory(prefix='sb-mobile-chrome-',dir=base) as tmp:
+              profile=Path(tmp)
+              env={'PATH':os.environ['PATH'],'HOME':tmp,'LANG':'C.UTF-8','TMPDIR':tmp}
+              log=out/'chrome-startup.txt'
+              with log.open('wb') as stream:
+                  chrome=subprocess.Popen([shutil.which('google-chrome'),'--headless=new','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0',f'--user-data-dir={tmp}','--no-first-run','--no-default-browser-check','--disable-sync','--disable-background-networking','--disable-component-update','--disable-extensions','--mute-audio','about:blank'],env=env,stdout=stream,stderr=stream)
+                  try:
+                      deadline=time.monotonic()+35
+                      while not (profile/'DevToolsActivePort').exists():
+                          if chrome.poll() is not None or time.monotonic()>deadline:raise RuntimeError('isolated sandboxed Chrome failed to start')
+                          time.sleep(.2)
+                      port=int((profile/'DevToolsActivePort').read_text().splitlines()[0])
+                      version=get_json(port,'/json/version')
+                      target=next(t for t in get_json(port,'/json/list') if t['type']=='page')
+                      c=CDP(target['webSocketDebuggerUrl'])
+                      c.call('Page.enable');c.call('Runtime.enable');c.call('Network.enable')
+                      c.call('Emulation.setDeviceMetricsOverride',dict(width=411,height=587,deviceScaleFactor=2.625,mobile=True,screenWidth=411,screenHeight=731,screenOrientation={'type':'portraitPrimary','angle':0}))
+                      c.call('Emulation.setTouchEmulationEnabled',dict(enabled=True,maxTouchPoints=5))
+                      major=version['Browser'].split('/')[-1].split('.')[0]
+                      c.call('Network.setUserAgentOverride',dict(userAgent=f'Mozilla/5.0 (Linux; Android 15; Pixel 2) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36',platform='Android'))
+                      # Only top-of-page static screenshots; deliberately avoid media streams and embedded YouTube.
+                      c.call('Network.setBlockedURLs',{'urls':['*youtube.com/*','*youtube-nocookie.com/*','*googlevideo.com/*','*.mp3*','*.m4a*','*.wav*','*.ogg*','*.mp4*','*.webm*']})
+                      report={'browser':version['Browser'],'platform':'Linux Chrome mobile emulation, not Android Chrome','viewport_css':[411,587],'device_scale_factor':2.625,'media_policy':'Audio/video URLs and embedded YouTube blocked; top-viewport comparison only','pages':{}}
+                      for name,url in [('homepage','https://spacecorps.tech/'),('mods','https://play.spacecorps.tech/mods/')]:
+                          c.call('Network.clearBrowserCookies');c.call('Network.clearBrowserCache')
+                          nav=c.call('Page.navigate',{'url':url})
+                          assert 'errorText' not in nav,nav
+                          deadline=time.monotonic()+35
+                          while time.monotonic()<deadline:
+                              try:
+                                  state=c.call('Runtime.evaluate',{'expression':'({ready:document.readyState,url:location.href})','returnByValue':True})['result']['value']
+                                  if state['url'].startswith(url) and state['ready']=='complete':break
+                              except (RuntimeError,KeyError):pass
+                              time.sleep(.25)
+                          else:raise RuntimeError('page load did not complete: '+url)
+                          c.call('Runtime.evaluate',{'expression':'Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,3000))]).then(()=>true)','awaitPromise':True,'returnByValue':True})
+                          time.sleep(3)
+                          expr="""(()=>{const box=e=>{if(!e)return null;const r=e.getBoundingClientRect(),s=getComputedStyle(e);return {rect:[r.x,r.y,r.width,r.height].map(x=>Math.round(x*100)/100),display:s.display,position:s.position,font:s.fontFamily,fontSize:s.fontSize,color:s.color,background:s.backgroundColor}};const imgs=[...document.querySelectorAll('img')];const sels=['h1','header','nav','.nav-links','details.menu','.hero-panel','.hero-bg','.hero-grid','.hero-copy','#gallery','.gallery'];return {url:location.href,title:document.title,inner:[innerWidth,innerHeight],dpr:devicePixelRatio,visual:[visualViewport.width,visualViewport.height,visualViewport.scale],content:[document.documentElement.scrollWidth,document.documentElement.scrollHeight],boxes:Object.fromEntries(sels.map(s=>[s,box(document.querySelector(s))])),images:imgs.length,loadedImages:imgs.filter(e=>e.complete&&e.naturalWidth>0).length,stylesheets:document.styleSheets.length,communityHeadingCount:document.querySelectorAll('#gallery h3,.gallery h3').length,bodyFirstText:document.body.innerText.slice(0,500)}})()"""
+                          metrics=c.call('Runtime.evaluate',{'expression':expr,'returnByValue':True})['result']['value']
+                          assert metrics['url']==url and abs(metrics['visual'][0]-411)<2 and abs(metrics['visual'][1]-587)<2 and abs(metrics['dpr']-2.625)<0.001,metrics
+                          shot=c.call('Page.captureScreenshot',dict(format='png',fromSurface=True,captureBeyondViewport=False))
+                          png=base64.b64decode(shot['data'])
+                          assert png[:8]==b'\x89PNG\r\n\x1a\n'
+                          size=struct.unpack('!II',png[16:24])
+                          assert abs(size[0]-1079.0)<3 and abs(size[1]-1541.0)<3,size
+                          (out/f'Chrome-mobile-{name}.png').write_bytes(png)
+                          metrics['screenshot_pixels']=list(size)
+                          metrics['screenshot_sha256']=hashlib.sha256(png).hexdigest()
+                          report['pages'][name]=metrics
+                          print(name,json.dumps(metrics),flush=True)
+                      (out/'comparison-metrics.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+                      try:c.call('Browser.close')
+                      except (EOFError,OSError):pass
+                      c.f.close();c.sock.close()
+                  finally:
+                      try:chrome.wait(timeout=10)
+                      except subprocess.TimeoutExpired:chrome.terminate();chrome.wait(timeout=10)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success()
+        with:
+          name: mobile-chrome-comparison
+          path: comparison-artifact/
+          if-no-files-found: error
+          retention-days: 7
