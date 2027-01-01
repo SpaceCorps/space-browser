@@ -44,6 +44,12 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     let key = token
         .key()
         .ok_or_else(|| io::Error::other("invalid document identity"))?;
+    if matches!(&command, Command::InitInteractive {}) {
+        if token.fixture != COUNTER_FIXTURE {
+            return Err(io::Error::other("unknown bundled fixture"));
+        }
+        return crate::interactive::serve_interactive(input, output, token, key, diagnostic);
+    }
     let Command::Init { html, turn_ms } = command else {
         return Err(io::Error::other("init required"));
     };
@@ -115,7 +121,9 @@ pub fn serve(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
                 }
             }
             Command::Stop {} => (Answer::Closed {}, true),
-            Command::Init { .. } => return Err(io::Error::other("duplicate init")),
+            Command::Init { .. } | Command::InitInteractive {} | Command::FixtureClick { .. } => {
+                return Err(io::Error::other("command not allowed in immutable mode"));
+            }
         };
         write_frame(
             &mut output,

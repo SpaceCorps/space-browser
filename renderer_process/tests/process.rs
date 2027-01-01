@@ -110,6 +110,14 @@ fn strict_bounded_frame_reader_and_writer() {
 }
 #[test]
 fn actual_worker_rejects_wrong_document_token_before_eval() {
+    raw_worker_rejects(false, false);
+}
+#[test]
+fn actual_bundled_mode_refuses_arbitrary_eval_and_replay() {
+    raw_worker_rejects(true, false);
+    raw_worker_rejects(true, true);
+}
+fn raw_worker_rejects(interactive: bool, replay: bool) {
     struct Dir(std::path::PathBuf);
     impl Drop for Dir {
         fn drop(&mut self) {
@@ -117,7 +125,7 @@ fn actual_worker_rejects_wrong_document_token_before_eval() {
         }
     }
     let dir = std::env::temp_dir().join(format!(
-        "space-browser-worker-protocol-{}",
+        "space-browser-worker-protocol-{}-{interactive}-{replay}",
         std::process::id()
     ));
     std::fs::create_dir(&dir).unwrap();
@@ -162,7 +170,12 @@ fn actual_worker_rejects_wrong_document_token_before_eval() {
     let token = Token {
         frame: 1,
         navigation: 1,
-        fixture: "local".into(),
+        fixture: if interactive {
+            protocol::COUNTER_FIXTURE
+        } else {
+            "local"
+        }
+        .into(),
         session: 1,
     };
     protocol::write_frame(
@@ -171,9 +184,13 @@ fn actual_worker_rejects_wrong_document_token_before_eval() {
             version: VERSION,
             token: token.clone(),
             seq: 1,
-            command: Command::Init {
-                html: "<p>test</p>".into(),
-                turn_ms: 500,
+            command: if interactive {
+                Command::InitInteractive {}
+            } else {
+                Command::Init {
+                    html: "<p>test</p>".into(),
+                    turn_ms: 500,
+                }
             },
         },
     )
@@ -183,17 +200,30 @@ fn actual_worker_rejects_wrong_document_token_before_eval() {
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(matches!(reply.answer, Answer::Ready { .. }));
+    if interactive {
+        assert!(matches!(reply.answer, Answer::InteractiveReady { .. }));
+    } else {
+        assert!(matches!(reply.answer, Answer::Ready { .. }));
+    }
     let mut stale = token;
-    stale.navigation = 2;
+    if !interactive {
+        stale.navigation = 2;
+    }
     protocol::write_frame(
         &mut wr,
         &Request {
             version: VERSION,
             token: stale,
-            seq: 2,
-            command: Command::Eval {
-                source: "2+2".into(),
+            seq: if replay { 1 } else { 2 },
+            command: if replay {
+                Command::FixtureClick {
+                    revision: 0,
+                    node: 1,
+                }
+            } else {
+                Command::Eval {
+                    source: "2+2".into(),
+                }
             },
         },
     )
@@ -336,4 +366,171 @@ fn navigation_cancel_kills_active_worker_without_affecting_new_navigation() {
     let mut fresh = spawn(2, Budgets::default());
     assert_eq!(fresh.evaluate("1+7").unwrap(), Output::Json(json!(8)));
     fresh.close().unwrap();
+}
+
+fn painted_text(
+    renderer: &space_browser_renderer_process::InteractiveRenderer,
+    label: &str,
+) -> (i32, i32) {
+    use space_browser::layout::DrawKind;
+    let list = renderer.display_list();
+    for command in list.commands() {
+        if let DrawKind::Text { content, .. } = command.kind
+            && list.text(content) == Some(label)
+        {
+            return (
+                command.rect.x + (command.rect.width / 2) as i32,
+                command.rect.y + (command.rect.height / 2) as i32,
+            );
+        }
+    }
+    panic!("expected actual painted fixture text {label}");
+}
+#[test]
+fn actual_bundled_interactive_worker_updates_authoritative_native_paint() {
+    use space_browser::layout::{Scroll, Viewport};
+    use space_browser_renderer_process::InteractiveRenderer;
+    let mut r = InteractiveRenderer::spawn(
+        exe(),
+        1,
+        1,
+        Policy::TrustedLocalFixture,
+        Viewport {
+            width: 640,
+            height: 480,
+        },
+    )
+    .unwrap();
+    painted_text(&r, "Count 0");
+    let press = painted_text(&r, "Increment");
+    let first_stamp = r.paint_stamp(Scroll::default());
+    assert!(!r.click(first_stamp, press, (-1, -1)).unwrap());
+    assert_eq!(r.revision(), 0);
+    assert!(r.click(first_stamp, press, press).unwrap());
+    painted_text(&r, "Count 1");
+    let press = painted_text(&r, "Increment");
+    assert!(
+        r.click(r.paint_stamp(Scroll::default()), press, press)
+            .unwrap()
+    );
+    painted_text(&r, "Count 2");
+    let fail = painted_text(&r, "Fail test");
+    assert!(matches!(
+        r.click(r.paint_stamp(Scroll::default()), fail, fail),
+        Err(Error::Remote(_))
+    ));
+    assert_eq!(r.pid(), None);
+    assert_eq!(r.revision(), 2);
+    painted_text(&r, "Count 2");
+    let mut fresh = InteractiveRenderer::spawn(
+        exe(),
+        1,
+        2,
+        Policy::TrustedLocalFixture,
+        Viewport {
+            width: 640,
+            height: 480,
+        },
+    )
+    .unwrap();
+    painted_text(&fresh, "Count 0");
+    assert_eq!(fresh.click(first_stamp, press, press), Err(Error::Protocol));
+    assert_eq!(fresh.pid(), None);
+    assert_eq!(fresh.revision(), 0);
+    painted_text(&fresh, "Count 0");
+    let mut same_navigation = InteractiveRenderer::spawn(
+        exe(),
+        1,
+        1,
+        Policy::TrustedLocalFixture,
+        Viewport {
+            width: 640,
+            height: 480,
+        },
+    )
+    .unwrap();
+    let press = painted_text(&same_navigation, "Increment");
+    assert_eq!(
+        same_navigation.click(first_stamp, press, press),
+        Err(Error::Protocol)
+    );
+    assert_eq!(same_navigation.pid(), None);
+    assert_eq!(same_navigation.revision(), 0);
+    painted_text(&same_navigation, "Count 0");
+}
+#[test]
+fn bundled_interactive_same_session_stale_paint_stamp_rejected() {
+    use space_browser::layout::{Scroll, Viewport};
+    use space_browser_renderer_process::InteractiveRenderer;
+    let mut r = InteractiveRenderer::spawn(
+        exe(),
+        1,
+        1,
+        Policy::TrustedLocalFixture,
+        Viewport {
+            width: 640,
+            height: 480,
+        },
+    )
+    .unwrap();
+    let old_stamp = r.paint_stamp(Scroll::default());
+    let press = painted_text(&r, "Increment");
+    assert!(r.click(old_stamp, press, press).unwrap());
+    assert_eq!(r.click(old_stamp, press, press), Err(Error::Protocol));
+    assert_eq!(r.pid(), None);
+    assert_eq!(r.revision(), 1);
+    painted_text(&r, "Count 1");
+}
+#[test]
+fn bundled_interactive_cancellation_and_hostile_refusal() {
+    use space_browser::layout::{Scroll, Viewport};
+    use space_browser_renderer_process::InteractiveRenderer;
+    let vp = Viewport {
+        width: 640,
+        height: 480,
+    };
+    assert!(matches!(
+        InteractiveRenderer::spawn(Path::new("nonexistent"), 1, 1, Policy::HostileSite, vp),
+        Err(Error::UnsupportedSandbox)
+    ));
+    let mut r = InteractiveRenderer::spawn(exe(), 1, 1, Policy::TrustedLocalFixture, vp).unwrap();
+    let press = painted_text(&r, "Increment");
+    r.cancellation().cancel();
+    assert_eq!(
+        r.click(r.paint_stamp(Scroll::default()), press, press),
+        Err(Error::Cancelled)
+    );
+    assert_eq!(r.pid(), None);
+    painted_text(&r, "Count 0");
+}
+
+#[test]
+fn bundled_event_cap_closes_worker_without_losing_paint() {
+    use space_browser::layout::{Scroll, Viewport};
+    use space_browser_renderer_process::InteractiveRenderer;
+    let mut r = InteractiveRenderer::spawn(
+        exe(),
+        1,
+        1,
+        Policy::TrustedLocalFixture,
+        Viewport {
+            width: 640,
+            height: 480,
+        },
+    )
+    .unwrap();
+    for _ in 0..protocol::INTERACTIVE_TURNS {
+        let press = painted_text(&r, "Increment");
+        assert!(
+            r.click(r.paint_stamp(Scroll::default()), press, press)
+                .unwrap()
+        );
+    }
+    let press = painted_text(&r, "Increment");
+    assert_eq!(
+        r.click(r.paint_stamp(Scroll::default()), press, press),
+        Err(Error::TurnQuota)
+    );
+    assert_eq!(r.pid(), None);
+    painted_text(&r, "Count 32");
 }
