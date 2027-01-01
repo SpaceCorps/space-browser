@@ -10,11 +10,15 @@ KEYSTORE="$(realpath "$1")"; KEY_ALIAS="$2"; CERT="$3"
 size=$(wc -c < "$KEYSTORE"); (( size>0 && ((size+2)/3)*4<=49152 ))
 # Require an existing protected environment and approved tag-only deployment policy.
 gh api "repos/$REPO" | jq -e '.private==false and .permissions.admin==true' >/dev/null
-gh api "repos/$REPO/environments/$ENVIRONMENT" | jq -e '.name=="android-release" and .can_admins_bypass==false and .deployment_branch_policy.custom_branch_policies==true and any(.protection_rules[]; .type=="required_reviewers" and (.reviewers|length)>0)' >/dev/null
+gh api "repos/$REPO/environments/$ENVIRONMENT" | jq -e '.name=="android-release" and .can_admins_bypass==false and .deployment_branch_policy.custom_branch_policies==true and any((.protection_rules // [])[]; .type=="required_reviewers" and (.reviewers|length)>0)' >/dev/null
 gh api "repos/$REPO/environments/$ENVIRONMENT/deployment-branch-policies" | jq -e '.total_count==1 and .branch_policies[0].type=="tag" and .branch_policies[0].name=="v*"' >/dev/null
 # This is first-time provisioning, never overwrite a durable signing identity.
 existing_secrets=$(gh secret list --repo "$REPO" --env "$ENVIRONMENT" --json name)
 existing_variables=$(gh variable list --repo "$REPO" --env "$ENVIRONMENT" --json name)
+repo_secrets=$(gh secret list --repo "$REPO" --json name)
+repo_variables=$(gh variable list --repo "$REPO" --json name)
+jq -e 'type=="array" and all(.[]; (.name|type)=="string" and (.name|test("^ANDROID_RELEASE_(KEYSTORE_BASE64|STORE_PASSWORD|KEY_PASSWORD|KEY_ALIAS)$")|not))' <<< "$repo_secrets" >/dev/null || { echo 'Repository-wide signer secret would violate environment isolation.' >&2; exit 1; }
+jq -e 'type=="array" and all(.[]; (.name|type)=="string" and .name!="ANDROID_RELEASE_CERT_SHA256")' <<< "$repo_variables" >/dev/null || { echo 'Repository-wide fingerprint would violate environment isolation.' >&2; exit 1; }
 jq -e 'type=="array" and all(.[]; (.name|type)=="string" and (.name|test("^ANDROID_RELEASE_(KEYSTORE_BASE64|STORE_PASSWORD|KEY_PASSWORD|KEY_ALIAS)$")|not))' <<< "$existing_secrets" >/dev/null || { echo 'Existing or unreadable release secret ledger; stop and inspect with administrator.' >&2; exit 1; }
 jq -e 'type=="array" and all(.[]; (.name|type)=="string" and .name!="ANDROID_RELEASE_CERT_SHA256")' <<< "$existing_variables" >/dev/null || { echo 'Existing or unreadable release fingerprint ledger; stop and inspect with administrator.' >&2; exit 1; }
 trap 'unset SB_STORE_PASSWORD SB_KEY_PASSWORD KEY_ALIAS' EXIT

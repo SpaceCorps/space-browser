@@ -27,7 +27,7 @@ jobs:
           cargo fmt --manifest-path android/Cargo.toml --check
           cargo test --offline --locked --manifest-path android/Cargo.toml -j 2
           cargo clippy --offline --locked --manifest-path android/Cargo.toml --all-targets -j 2 -- -D warnings
-          python3 -B -m unittest discover -s android -p 'test_version.py'
+          python3 -B -m unittest discover -s android -p 'test_*.py'
       - name: Build actual two-ABI unsigned APK
         run: |
           source android/sdk-env.sh

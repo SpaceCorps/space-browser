@@ -34,7 +34,7 @@ done
 python3 android/stage_notices.py "$STAGE/assets/notices" "$NDK"
 "$BT/aapt2" compile --dir android/res -o "$STAGE/resources.zip"
 "$BT/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml --min-sdk-version "$MIN_API" --target-sdk-version "$SDK_PLATFORM" --version-code "$CODE" --version-name "$VERSION" -o "$STAGE/unaligned.apk" "$STAGE/resources.zip"
-javac -source 8 -target 8 -encoding UTF-8 -bootclasspath "$JAR" -d "$STAGE/classes" android/java/tech/spacecorps/browser/*.java
+javac --release 8 -encoding UTF-8 -classpath "$JAR" -d "$STAGE/classes" android/java/tech/spacecorps/browser/*.java
 jar cf "$STAGE/classes.jar" -C "$STAGE/classes" .
 "$BT/d8" --release --min-api "$MIN_API" --lib "$JAR" --output "$STAGE/dex" "$STAGE/classes.jar"
 cp "$STAGE/dex/classes.dex" "$STAGE/classes.dex"
