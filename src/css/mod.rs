@@ -11,6 +11,13 @@ pub use cascade::{
 };
 pub use selectors::Specificity;
 
+/// Conservative attribute policy for an already authorized, credential-free same-origin
+/// stylesheet transport. This does not authorize requests or relax host CSP/SRI checks.
+/// Unknown values are rejected rather than relying on HTML's invalid-value default.
+pub fn anonymous_stylesheet_attribute(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("anonymous"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub max_source_bytes: usize,

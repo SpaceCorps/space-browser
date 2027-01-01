@@ -42,6 +42,12 @@ await_receipt 'https://play.spacecorps.tech/mods/' public-css
 grep -Eq '[12] CSS fetched, [12] CSS applied' "$EVIDENCE/public-css.xml" || { diagnostic public-css; exit 1; }
 click_desc Back
 await_receipt local:home home-after-css
+# The corporation's public homepage declares an anonymous same-origin stylesheet.
+# Its stylesheet can exceed the current body cap; the page itself must still paint.
+address 'https://spacecorps.tech/'
+await_receipt 'https://spacecorps.tech/' public-homepage
+click_desc Back
+await_receipt local:home home-after-public-homepage
 address 'http://example.com/'
 await_refusal http-refused
 address 'file:///space-browser-denied-fixture.html'
