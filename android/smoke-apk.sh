@@ -11,7 +11,33 @@ adb shell am start -W -n "$PACKAGE/.MainActivity" | tee "$EVIDENCE/launch.txt"
 grep -q 'Status: ok' "$EVIDENCE/launch.txt"
 dump(){ adb shell rm -f /sdcard/space-browser-smoke.xml; adb shell uiautomator dump /sdcard/space-browser-smoke.xml >/dev/null && adb exec-out cat /sdcard/space-browser-smoke.xml > "$EVIDENCE/current.xml" && grep -q '<hierarchy' "$EVIDENCE/current.xml"; }
 diagnostic(){ local label="$1"; adb exec-out screencap -p > "$EVIDENCE/failure-$label.png"; local pid; pid=$(adb shell pidof "$PACKAGE" | tr -d '\r'); if [[ "$pid" =~ ^[0-9]+$ ]]; then adb logcat -d --pid="$pid" -t 200 > "$EVIDENCE/app-failure.log"; cat "$EVIDENCE/app-failure.log" >&2; fi; }
-await_receipt(){ local address="$1" label="$2"; for _ in {1..30}; do if dump && grep -Fq "Rust rendered $address" "$EVIDENCE/current.xml" && grep -Fq 'commands' "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/$label.xml"; adb exec-out screencap -p > "$EVIDENCE/$label.png"; return; fi; sleep 1; done; echo "Missing actual Rust paint receipt for $address" >&2; diagnostic "$label"; exit 1; }
+# On the initial disposable boot only, recover from the independently
+# observed Android *Pixel Launcher* ANR. Never dismiss a browser ANR or
+# arbitrary overlay, never accept the modal itself as a paint receipt.
+launcher_recovered=false
+await_receipt(){
+    local address="$1" label="$2" coords
+    for _ in {1..30}; do
+        if dump; then
+            if python3 "$(dirname "$0")/launcher_anr.py" --receipt "$EVIDENCE/current.xml" "$address"; then
+                cp "$EVIDENCE/current.xml" "$EVIDENCE/$label.xml"; adb exec-out screencap -p > "$EVIDENCE/$label.png"; return
+            fi
+            if [[ "$address" == local:home && "$label" == home && "$launcher_recovered" == false ]]; then
+                coords=$(python3 "$(dirname "$0")/launcher_anr.py" "$EVIDENCE/current.xml")
+                if [[ "$coords" =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
+                    launcher_recovered=true
+                    cp "$EVIDENCE/current.xml" "$EVIDENCE/initial-launcher-anr.xml"
+                    adb exec-out screencap -p > "$EVIDENCE/initial-launcher-anr.png"
+                    adb shell input tap "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+                    adb shell am start -W -n "$PACKAGE/.MainActivity" | tee "$EVIDENCE/launch-after-launcher-anr.txt"
+                    grep -q 'Status: ok' "$EVIDENCE/launch-after-launcher-anr.txt"
+                fi
+            fi
+        fi
+        sleep 1
+    done
+    echo "Missing actual Rust paint receipt for $address" >&2; diagnostic "$label"; exit 1
+}
 await_refusal(){ local label="$1"; for _ in {1..10}; do if dump && grep -Fq 'Navigation refused:' "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/$label.xml"; return; fi; sleep 1; done; echo "Expected explicit refusal: $label" >&2; diagnostic "$label"; exit 1; }
 click_desc(){ local label="$1"; dump; read -r x y < <(python3 - "$EVIDENCE/current.xml" "$label" <<'PY'
 import re,sys,xml.etree.ElementTree as ET
