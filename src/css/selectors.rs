@@ -23,6 +23,7 @@ enum AttrOp {
 }
 #[derive(Clone, Debug)]
 enum Simple {
+    Root,
     Id(String),
     Class(String),
     Attribute {
@@ -66,6 +67,7 @@ impl Selector {
                 );
             for simple in &part.simples {
                 bytes = bytes.saturating_add(match simple {
+                    Simple::Root => 0,
                     Simple::Id(s) | Simple::Class(s) => s.capacity(),
                     Simple::Attribute { name, value, .. } => {
                         name.capacity().saturating_add(value.capacity())
@@ -210,6 +212,14 @@ fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
                     };
                     specificity.1 = specificity.1.saturating_add(1);
                     Simple::Class(name)
+                }
+                Some(Kind::Colon) => {
+                    c.next();
+                    if !c.ident().is_some_and(|v| v.eq_ignore_ascii_case("root")) {
+                        return Ok(None);
+                    }
+                    specificity.1 = specificity.1.saturating_add(1);
+                    Simple::Root
                 }
                 Some(Kind::Lbracket) => {
                     c.next();
@@ -380,6 +390,11 @@ impl Compound {
                     };
                     b.work(a.len().saturating_add(value.len()))?;
                     if a != value {
+                        return Ok(false);
+                    }
+                }
+                Simple::Root => {
+                    if id != doc.html() {
                         return Ok(false);
                     }
                 }
