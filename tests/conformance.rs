@@ -197,12 +197,11 @@ const CASES: &[Case] = &[
         Style("x", Color),
         "green",
     ),
-    gap(
+    pass(
         "css.custom-property",
         "<style>p{--accent:green;color:var(--accent)}</style><p id=x>Text",
         Style("x", Color),
         "green",
-        "black",
     ),
     pass(
         "layout.display-none",
