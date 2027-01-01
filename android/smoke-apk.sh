@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On a disposable connected emulator only: test the actual signed/debug-test APK entrypoint.
+# Disposable Android emulator only. Actual signed/test APK and explicit public HTTPS navigation.
 set -euo pipefail
 APK="$(realpath "$1")"; EVIDENCE="$(realpath -m "$2")"
 mkdir -p "$EVIDENCE"
@@ -9,8 +9,10 @@ adb wait-for-device
 adb install --no-streaming "$APK"
 adb shell am start -W -n "$PACKAGE/.MainActivity" | tee "$EVIDENCE/launch.txt"
 grep -q 'Status: ok' "$EVIDENCE/launch.txt"
-dump(){ adb shell uiautomator dump /sdcard/space-browser-smoke.xml >/dev/null; adb exec-out cat /sdcard/space-browser-smoke.xml > "$EVIDENCE/current.xml"; }
-await_receipt(){ local page="$1"; for _ in {1..20}; do dump; if grep -Fq "Rust rendered local:$page" "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/$page.xml"; adb exec-out screencap -p > "$EVIDENCE/$page.png"; return; fi; sleep 1; done; echo "Missing actual Rust paint receipt for $page" >&2; adb exec-out screencap -p > "$EVIDENCE/failure-$page.png"; pid=$(adb shell pidof "$PACKAGE" | tr -d '\r'); if [[ "$pid" =~ ^[0-9]+$ ]]; then adb logcat -d --pid="$pid" -t 200 > "$EVIDENCE/app-failure.log"; cat "$EVIDENCE/app-failure.log" >&2; fi; exit 1; }
+dump(){ adb shell rm -f /sdcard/space-browser-smoke.xml; adb shell uiautomator dump /sdcard/space-browser-smoke.xml >/dev/null && adb exec-out cat /sdcard/space-browser-smoke.xml > "$EVIDENCE/current.xml" && grep -q '<hierarchy' "$EVIDENCE/current.xml"; }
+diagnostic(){ local label="$1"; adb exec-out screencap -p > "$EVIDENCE/failure-$label.png"; local pid; pid=$(adb shell pidof "$PACKAGE" | tr -d '\r'); if [[ "$pid" =~ ^[0-9]+$ ]]; then adb logcat -d --pid="$pid" -t 200 > "$EVIDENCE/app-failure.log"; cat "$EVIDENCE/app-failure.log" >&2; fi; }
+await_receipt(){ local address="$1" label="$2"; for _ in {1..30}; do if dump && grep -Fq "Rust rendered $address" "$EVIDENCE/current.xml" && grep -Fq 'commands' "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/$label.xml"; adb exec-out screencap -p > "$EVIDENCE/$label.png"; return; fi; sleep 1; done; echo "Missing actual Rust paint receipt for $address" >&2; diagnostic "$label"; exit 1; }
+await_refusal(){ local label="$1"; for _ in {1..10}; do if dump && grep -Fq 'Navigation refused:' "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/$label.xml"; return; fi; sleep 1; done; echo "Expected explicit refusal: $label" >&2; diagnostic "$label"; exit 1; }
 click_desc(){ local label="$1"; dump; read -r x y < <(python3 - "$EVIDENCE/current.xml" "$label" <<'PY'
 import re,sys,xml.etree.ElementTree as ET
 nodes=[n for n in ET.parse(sys.argv[1]).iter('node') if n.get('content-desc')==sys.argv[2]]
@@ -18,25 +20,36 @@ assert len(nodes)==1, sys.argv[2]
 a,b,c,d=map(int,re.findall(r'\d+',nodes[0].get('bounds',''))); print((a+c)//2,(b+d)//2)
 PY
 ); adb shell input tap "$x" "$y"; }
-await_receipt home
+address(){ click_desc 'Page address'; adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_A; adb shell input text "$1"; click_desc 'Go to page'; }
+await_receipt local:home home
 click_desc 'Open layout laboratory'
-await_receipt layout
+await_receipt local:layout layout
 click_desc Back
-await_receipt home
-click_desc 'Local page address'
-adb shell input text 'local:guide'
-click_desc 'Go to local page'
-await_receipt guide
-adb shell input swipe 180 600 180 200 400
+await_receipt local:home home-back
+address 'https://example.com/'
+await_receipt 'https://example.com/' public-https
+# A remote page must not be a stale local repaint.
+! cmp -s "$EVIDENCE/home.png" "$EVIDENCE/public-https.png"
 click_desc Back
-await_receipt home
-click_desc 'Local page address'
-adb shell input text 'https://example.com'
-click_desc 'Go to local page'
-dump; grep -Fq 'Only local:home, local:layout and local:guide are supported.' "$EVIDENCE/current.xml"
-# Prove the installed package had no network permission and no launch crash.
+await_receipt local:home home-after-https
+click_desc Forward
+await_receipt 'https://example.com/' public-https-forward
+click_desc Back
+await_receipt local:home home-after-forward
+address 'http://example.com/'
+await_refusal http-refused
+address 'file:///space-browser-denied-fixture.html'
+await_refusal file-refused
+address 'https://127.0.0.1/'
+await_refusal loopback-refused
+address 'https://space-browser-smoke-nonexistent.invalid/'
+await_refusal reserved-refused
+address 'https://space-browser-smoke-nonexistent-2027.example.com/'
+for _ in {1..35}; do if dump && grep -Fq 'Load failed:' "$EVIDENCE/current.xml"; then cp "$EVIDENCE/current.xml" "$EVIDENCE/network-error.xml"; break; fi; sleep 1; done
+[[ -f "$EVIDENCE/network-error.xml" ]] || { diagnostic network-error; exit 1; }
+# Only INTERNET is requested by the Android preview manifest (source+APK build validates).
 adb shell dumpsys package "$PACKAGE" > "$EVIDENCE/package.txt"
-! grep -Fq 'android.permission.INTERNET' "$EVIDENCE/package.txt"
+grep -Fq 'android.permission.INTERNET' "$EVIDENCE/package.txt"
 adb shell am force-stop "$PACKAGE"
 adb uninstall "$PACKAGE"
-printf 'PASS: actual APK install, native launch, Rust paint, real touch link, local address navigation, history, remote rejection, uninstall\n' | tee "$EVIDENCE/result.txt"
+printf 'PASS: actual APK install, native launch, Rust paint, real touch link and public HTTPS page, back/forward history, blocked non-HTTPS/file/loopback, network failure, uninstall\n' | tee "$EVIDENCE/result.txt"
