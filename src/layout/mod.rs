@@ -385,6 +385,7 @@ struct Flow {
     line_start: usize,
     base_line: u32,
     align: Align,
+    list_index: u32,
 }
 impl Flow {
     fn new(x: i32, y: i32, width: u32, style: TextStyle, start: usize) -> Self {
@@ -398,6 +399,7 @@ impl Flow {
             line_start: start,
             base_line: style.line,
             align: style.align,
+            list_index: 0,
         }
     }
 }
@@ -461,7 +463,7 @@ fn number(s: &str) -> Option<f64> {
         .ok()
         .filter(|n| n.is_finite() && *n >= 0.0)
 }
-fn length(s: &str, basis: u32, font: u32, max: u32) -> Option<u32> {
+fn length(s: &str, basis: u32, font: u32, max: u32, viewport: Viewport) -> Option<u32> {
     let t = s.trim();
     let n = if let Some(v) = t.strip_suffix("px") {
         number(v)?
@@ -471,6 +473,14 @@ fn length(s: &str, basis: u32, font: u32, max: u32) -> Option<u32> {
         number(v)? * 16.0
     } else if let Some(v) = t.strip_suffix("em") {
         number(v)? * font as f64
+    } else if let Some(v) = t.strip_suffix("vmin") {
+        number(v)? * viewport.width.min(viewport.height) as f64 / 100.0
+    } else if let Some(v) = t.strip_suffix("vmax") {
+        number(v)? * viewport.width.max(viewport.height) as f64 / 100.0
+    } else if let Some(v) = t.strip_suffix("vw") {
+        number(v)? * viewport.width as f64 / 100.0
+    } else if let Some(v) = t.strip_suffix("vh") {
+        number(v)? * viewport.height as f64 / 100.0
     } else if t == "0" {
         0.0
     } else {
@@ -626,7 +636,10 @@ impl Engine<'_> {
                 "large" => Some(18),
                 "x-large" => Some(24),
                 "xx-large" => Some(32),
-                x if x == "0" || x.ends_with("px") || x.ends_with("rem") => length(x, 16, 16, 256),
+                "xxx-large" => Some(48),
+                x if x == "0" || x.ends_with("px") || x.ends_with("rem") => {
+                    length(x, 16, 16, 256, self.out.viewport)
+                }
                 _ => None,
             };
             if let Some(f) = f {
@@ -640,7 +653,7 @@ impl Engine<'_> {
             if v == "normal" {
                 s.line = (s.font * 5).div_ceil(4);
             }
-            let lh = length(v, s.font, s.font, 1024).or_else(|| {
+            let lh = length(v, s.font, s.font, 1024, self.out.viewport).or_else(|| {
                 number(v)
                     .filter(|n| *n <= 64.0)
                     .map(|n| (n * s.font as f64).round() as u32)
@@ -686,7 +699,9 @@ impl Engine<'_> {
             Some("none") => Display::None,
             Some("inline" | "inline-block" | "contents") => Display::Inline,
             Some(
-                "block" | "list-item" | "table" | "table-row" | "table-cell" | "flex" | "grid",
+                "block" | "list-item" | "table" | "table-row" | "table-cell" | "table-row-group"
+                | "table-header-group" | "table-footer-group" | "table-caption" | "flow-root"
+                | "flex" | "grid",
             ) => Display::Block,
             _ => {
                 if block_tag(tag) {
@@ -699,7 +714,7 @@ impl Engine<'_> {
     }
     fn len(&self, id: NodeId, prop: &'static str, basis: u32, font: u32) -> Option<u32> {
         self.get(id, prop)
-            .and_then(|v| length(v, basis, font, self.limits.max_extent))
+            .and_then(|v| length(v, basis, font, self.limits.max_extent, self.out.viewport))
     }
     fn edges(
         &self,
@@ -750,7 +765,8 @@ impl Engine<'_> {
                     Some("thin") => 1,
                     Some("thick") => 5,
                     Some("medium") | None => 3,
-                    Some(v) => length(v, 0, style.font, self.limits.max_extent).unwrap_or(0),
+                    Some(v) => length(v, 0, style.font, self.limits.max_extent, self.out.viewport)
+                        .unwrap_or(0),
                 };
                 c[i] = self
                     .get(id, colors[i])
@@ -1357,6 +1373,22 @@ impl Engine<'_> {
             s,
             self.out.commands.len(),
         );
+        // Basic list markers without scanning previous siblings (linear traversal).
+        if tag == "li" && self.get(id, "display").is_none_or(|d| d == "list-item") {
+            let ordered = self
+                .doc
+                .node(id)
+                .and_then(|n| n.parent)
+                .and_then(|p| self.doc.node(p))
+                .is_some_and(|n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "ol"));
+            parent.list_index = parent.list_index.saturating_add(1);
+            let marker = if ordered {
+                format!("{}. ", parent.list_index)
+            } else {
+                "\u{2022} ".to_owned()
+            };
+            self.text(id, &marker, s, &mut inner)?;
+        }
         self.children(id, s, &mut inner, depth)?;
         self.flush(&mut inner, false)?;
         let actual = (inner.y - inner_y).max(0) as u32;
