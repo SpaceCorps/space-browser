@@ -13,7 +13,12 @@ const MAX_COMMANDS: usize = 4096;
 const MAX_LINKS: usize = 256;
 const MAX_HREF: usize = 2048;
 const MAX_EXTENT: u32 = 32_000;
-const VERSION: u32 = 6;
+const IMAGE_FIT_VERSION: u32 = 6;
+const ROUNDED_VERSION: u32 = 7;
+const MAX_ROUNDED_BACKGROUNDS: usize = 256;
+const ROUNDED_ENTRY_BYTES: usize = 36;
+const MAX_ROUNDED_AXIS: u32 = 2048;
+const MAX_ROUNDED_AREA: u64 = 1024 * 1024;
 const IMAGE_FIT_BYTES: usize = 12;
 const HEADER_BYTES: usize = 40;
 const MAX_IMAGE_CANDIDATES: usize = 16;
@@ -474,7 +479,7 @@ fn render_document(
     };
     for v in [
         MAGIC,
-        VERSION,
+        IMAGE_FIT_VERSION,
         page,
         width,
         height,
@@ -626,7 +631,51 @@ fn render_document(
         word(&mut out, href.len() as u32);
         out.extend_from_slice(href.as_bytes());
     }
+    append_rounded_backgrounds(&mut out, &list, MAX_PACKET);
     Ok(out)
+}
+
+// The complete ordinary v6 packet (including links) is already valid.
+// Optional paint-only metadata never causes an otherwise valid page to fail.
+fn append_rounded_backgrounds(out: &mut Vec<u8>, list: &layout::DisplayList, limit: usize) {
+    let rows = (limit.saturating_sub(out.len()).saturating_sub(4) / ROUNDED_ENTRY_BYTES)
+        .min(MAX_ROUNDED_BACKGROUNDS);
+    if rows == 0 {
+        return;
+    }
+    let mut entries = list
+        .commands()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| {
+            list.rounded_background(command)
+                .filter(|rounded| {
+                    let r = rounded.rect;
+                    r.width <= MAX_ROUNDED_AXIS
+                        && r.height <= MAX_ROUNDED_AXIS
+                        && u64::from(r.width) * u64::from(r.height) <= MAX_ROUNDED_AREA
+                })
+                .map(|rounded| (index, rounded.shape.radii_subpixels()))
+        })
+        .take(rows)
+        .peekable();
+    if entries.peek().is_none()
+        || out.try_reserve_exact(4 + rows * ROUNDED_ENTRY_BYTES).is_err()
+    {
+        return;
+    }
+    let offset = out.len();
+    word(out, 0);
+    let mut count = 0u32;
+    for (index, radii) in entries {
+        word(out, index as u32);
+        for radius in radii.into_iter().flatten() {
+            word(out, radius);
+        }
+        count += 1;
+    }
+    out[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
+    out[4..8].copy_from_slice(&ROUNDED_VERSION.to_le_bytes());
 }
 
 type Measure = unsafe extern "C" fn(*mut c_void, *const u8, usize, u32) -> i32;
@@ -919,7 +968,7 @@ mod tests {
     }
     fn parse(packet: &[u8]) -> Vec<(u32, u32, String)> {
         assert_eq!(read(packet, 0), MAGIC);
-        assert_eq!(read(packet, 4), VERSION);
+        assert!(matches!(read(packet, 4), IMAGE_FIT_VERSION | ROUNDED_VERSION));
         let mut at = HEADER_BYTES;
         let mut commands = Vec::new();
         for _ in 0..read(packet, 24) {
@@ -943,9 +992,90 @@ mod tests {
             let len = read(packet, at) as usize;
             at += 4 + len;
         }
-        assert_eq!(at, packet.len());
+        assert_rounded_tail(packet, at);
         commands
     }
+    fn assert_rounded_tail(packet: &[u8], at: usize) {
+        if read(packet, 4) == ROUNDED_VERSION {
+            let count = read(packet, at) as usize;
+            assert!((1..=MAX_ROUNDED_BACKGROUNDS).contains(&count));
+            assert_eq!(at + 4 + count * ROUNDED_ENTRY_BYTES, packet.len());
+        } else {
+            assert_eq!(at, packet.len());
+        }
+    }
+
+    #[test]
+    fn actual_rounded_tail_preserves_v6_commands_links_and_image_mapping() {
+        let page = br#"<style>body{margin:0}div{width:20px;height:20px}#round{background:red;border-radius:10px}#square{background:blue;border-radius:1rem}</style><div id=round></div><div id=square></div><p><a href='/next'>Link</a></p><img src='/allowed.webp' width='80' height='40' style='object-fit:cover'>"#;
+        let plain = br#"<style>body{margin:0}div{width:20px;height:20px}#round{background:red}#square{background:blue;border-radius:1rem}</style><div id=round></div><div id=square></div><p><a href='/next'>Link</a></p><img src='/allowed.webp' width='80' height='40' style='object-fit:cover'>"#;
+        let packet = render_remote(page, false, 360, 600, &Measure).unwrap();
+        let old = render_remote(plain, false, 360, 600, &Measure).unwrap();
+        assert_eq!(read(&old, 4), IMAGE_FIT_VERSION);
+        assert_eq!(read(&packet, 4), ROUNDED_VERSION);
+        assert_eq!(&packet[..4], &old[..4]);
+        assert_eq!(&packet[8..old.len()], &old[8..]);
+        assert_eq!(parse(&packet), parse(&old));
+        assert_eq!(links(&packet), links(&old));
+        assert_eq!(read(&packet, old.len()), 1);
+        assert_eq!(packet.len(), old.len() + 4 + ROUNDED_ENTRY_BYTES);
+        let index = read(&packet, old.len() + 4);
+        let mut at = HEADER_BYTES;
+        for _ in 0..index {
+            at += 36 + read(&packet, at + 32) as usize;
+        }
+        assert_eq!(read(&packet, at), 1);
+        assert_eq!(read(&packet, at + 20), 0xffff0000);
+        for offset in (old.len() + 8..packet.len()).step_by(4) {
+            assert_eq!(read(&packet, offset), 10 * 256);
+        }
+        assert!(
+            parse(&packet)
+                .iter()
+                .any(|(kind, _, text)| *kind == 4 && text == "/allowed.webp")
+        );
+        let doc = parse_document(page).unwrap();
+        let style = css::compute_linked_with_viewport(
+            &doc,
+            &[],
+            css::Limits::default(),
+            css::MediaViewport {
+                width: 360,
+                height: 600,
+            },
+        )
+        .unwrap();
+        let list = layout::layout_with_measurer(
+            &doc,
+            &style,
+            layout::Viewport {
+                width: 360,
+                height: 600,
+            },
+            layout::Limits::default(),
+            &Measure,
+        )
+        .unwrap();
+        let mut bounded = old.clone();
+        let exact = old.len() + 4 + ROUNDED_ENTRY_BYTES;
+        append_rounded_backgrounds(&mut bounded, &list, exact - 1);
+        assert_eq!(bounded, old);
+        append_rounded_backgrounds(&mut bounded, &list, exact);
+        assert_eq!(bounded, packet);
+        let large = br#"<div style='width:2100px;height:20px;background:red;border-radius:10px'></div><p>Fixture</p>"#;
+        let large = render_remote(large, false, 360, 600, &Measure).unwrap();
+        assert_eq!(read(&large, 4), IMAGE_FIT_VERSION);
+        let mut at = HEADER_BYTES;
+        let mut wide_fill = false;
+        for _ in 0..read(&large, 24) {
+            if read(&large, at) == 1 && read(&large, at + 20) == 0xffff0000 {
+                wide_fill = read(&large, at + 12) == 2100;
+            }
+            at += 36 + read(&large, at + 32) as usize;
+        }
+        assert!(wide_fill, "large box retains its actual rectangle");
+    }
+
     #[test]
     fn image_fit_packet_and_mapping_use_actual_bounded_dimensions() {
         let page = br#"<p>text</p><img src='/allowed.webp' width='80' height='40' style='object-fit:cover;object-position:30% 45%'>"#;
@@ -1522,7 +1652,7 @@ mod tests {
             result.push(std::str::from_utf8(&packet[at..at + n]).unwrap().into());
             at += n;
         }
-        assert_eq!(at, packet.len());
+        assert_rounded_tail(packet, at);
         result
     }
     #[test]
