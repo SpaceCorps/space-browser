@@ -334,12 +334,15 @@ fn compound_selector(
     }
     Ok(Some(compound))
 }
-fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
+fn one(t: &[Token], b: &Budget, extra_simple_count: usize) -> Result<Option<Selector>, Error> {
     let mut c = Cursor { t: trim(t), i: 0 };
     let mut parts = Vec::new();
     let mut combinators = Vec::new();
     let mut specificity = Specificity::default();
-    let mut simple_count = 0usize;
+    let mut simple_count = extra_simple_count;
+    if simple_count > b.limits.max_simple_selectors {
+        return Err(Error::Limit("simple selectors"));
+    }
     loop {
         let Some(compound) =
             compound_selector(&mut c, b, &mut specificity, &mut simple_count, true)?
@@ -378,8 +381,52 @@ fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
         specificity,
     }))
 }
+// Known generated-content branches in an author stylesheet selector list. The
+// native DOM contains no pseudo-elements: validate the supported prefix and
+// count the pseudo-element, but never put this branch in the matching index.
+// Unknown or malformed branches still reject the complete selector list.
+enum RuleBranch {
+    Element(Selector),
+    InertPseudo,
+}
+
+fn rule_branch(t: &[Token], b: &Budget) -> Result<Option<RuleBranch>, Error> {
+    let t = trim(t);
+    if let Some(i) = t.len().checked_sub(3) {
+        let tail = &t[i..];
+        if matches!(tail[0].kind, Kind::Colon)
+            && matches!(tail[1].kind, Kind::Colon)
+            && tail[0].end == tail[1].start
+            && tail[1].end == tail[2].start
+            && ident(&tail[2]).is_some_and(|name| {
+                name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after")
+            })
+        {
+            // Permit a bare pseudo-element's implicit universal, or a terminal
+            // pseudo attached directly to a supported selector. More complex
+            // pseudo-element grammar is outside this deliberately narrow lane.
+            let prefix = &t[..i];
+            if prefix.is_empty() {
+                if b.limits.max_simple_selectors < 1 {
+                    return Err(Error::Limit("simple selectors"));
+                }
+                return Ok(Some(RuleBranch::InertPseudo));
+            }
+            if prefix.last().is_none_or(|last| last.end != tail[0].start)
+                || prefix.last().is_some_and(space)
+                || one(prefix, b, 1)?.is_none()
+            {
+                return Ok(None);
+            }
+            return Ok(Some(RuleBranch::InertPseudo));
+        }
+    }
+    Ok(one(t, b, 0)?.map(RuleBranch::Element))
+}
+
 pub(crate) fn parse_list(t: &[Token], b: &mut Budget) -> Result<Option<Vec<Selector>>, Error> {
     let mut result = Vec::new();
+    let mut branches = 0usize;
     let mut start = 0;
     let mut depth = 0usize;
     for (i, tok) in t.iter().enumerate() {
@@ -392,13 +439,16 @@ pub(crate) fn parse_list(t: &[Token], b: &mut Budget) -> Result<Option<Vec<Selec
                 depth -= 1;
             }
             Kind::Comma if depth == 0 => {
-                let Some(s) = one(&t[start..i], b)? else {
+                let Some(branch) = rule_branch(&t[start..i], b)? else {
                     return Ok(None);
                 };
-                if result.len() >= b.limits.max_selectors {
+                if branches >= b.limits.max_selectors {
                     return Err(Error::Limit("selectors"));
                 }
-                result.push(s);
+                branches += 1;
+                if let RuleBranch::Element(selector) = branch {
+                    result.push(selector);
+                }
                 start = i + 1;
             }
             _ => {}
@@ -407,12 +457,15 @@ pub(crate) fn parse_list(t: &[Token], b: &mut Budget) -> Result<Option<Vec<Selec
     if depth != 0 {
         return Ok(None);
     }
-    let Some(s) = one(&t[start..], b)? else {
+    let Some(branch) = rule_branch(&t[start..], b)? else {
         return Ok(None);
     };
-    result.push(s);
-    b.selector(result.len())?;
-    Ok(Some(result))
+    if let RuleBranch::Element(selector) = branch {
+        result.push(selector);
+    }
+    b.selector(branches + 1)?;
+    // A pseudo-only selector list has no generated-content implementation.
+    Ok((!result.is_empty()).then_some(result))
 }
 pub(crate) fn html_space(c: char) -> bool {
     matches!(c, ' ' | '\n' | '\r' | '\t' | '\x0c')
@@ -1227,6 +1280,189 @@ mod indexed_proof_tests {
         assert_eq!(
             cascade_id_style(&attrs, &mut tiny),
             Err(Error::Limit("selector/cascade work"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod inert_pseudo_tests {
+    use super::*;
+    use crate::{css, html, layout};
+
+    fn document(markup: &str) -> html::Document {
+        html::parse(
+            markup.as_bytes(),
+            html::Limits::default(),
+            html::ScanMode::Auto,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn actual_company_border_box_reset_survives_inert_pseudo_branches() {
+        let doc = document(
+            "<style>*,*::before,*::after{box-sizing:border-box} \
+             article{width:100px;padding:10px;background-color:red} \
+             article::before,article::after{width:7px;background-color:blue}</style>\
+             <article>X</article>",
+        );
+        let styles = css::compute(&doc, &[], css::Limits::default()).unwrap();
+        let owner = doc.first_element("article").unwrap();
+        assert_eq!(
+            styles.get(owner, css::Property::BoxSizing),
+            Some("border-box")
+        );
+        let list = layout::layout(
+            &doc,
+            &styles,
+            layout::Viewport {
+                width: 411,
+                height: 587,
+            },
+            layout::Limits::default(),
+        )
+        .unwrap();
+        let red = layout::DrawKind::Fill(layout::Color(255, 0, 0, 255));
+        let blue = layout::DrawKind::Fill(layout::Color(0, 0, 255, 255));
+        let fills: Vec<_> = list.commands().iter().filter(|c| c.kind == red).collect();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].node, owner);
+        assert_eq!(fills[0].rect.width, 100);
+        assert!(!list.commands().iter().any(|c| c.kind == blue));
+
+        let control = document(
+            "<style>article{width:100px;padding:10px;background-color:red}</style><article>X</article>",
+        );
+        let control_styles = css::compute(&control, &[], css::Limits::default()).unwrap();
+        let control_list = layout::layout(
+            &control,
+            &control_styles,
+            layout::Viewport {
+                width: 411,
+                height: 587,
+            },
+            layout::Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            control_list
+                .commands()
+                .iter()
+                .find(|c| c.kind == red)
+                .unwrap()
+                .rect
+                .width,
+            120
+        );
+    }
+
+    #[test]
+    fn only_known_terminal_pseudos_are_inert_not_forgiving() {
+        let mut b = Budget::new(css::Limits::default()).unwrap();
+        for source in [
+            "p, q::unknown",
+            "p, q::before:hover",
+            "p, q::before::after",
+            "p, q: :before",
+            "p, q:: before",
+            "p, q:not(::before)",
+            "p, q > ::before",
+            "p, q ::before",
+            "p, q::before > a",
+            "p, q:unknown::after",
+        ] {
+            let tokens = css::syntax::lex(source, &mut b).unwrap();
+            assert!(parse_list(&tokens, &mut b).unwrap().is_none(), "{source}");
+        }
+        let tokens = css::syntax::lex("p, q.hit::BEFORE, ::after", &mut b).unwrap();
+        let before = b.stats.selectors;
+        let parsed = parse_list(&tokens, &mut b).unwrap().unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(b.stats.selectors - before, 3);
+
+        let tokens = css::syntax::lex("::before, q::after", &mut b).unwrap();
+        assert!(parse_list(&tokens, &mut b).unwrap().is_none());
+    }
+
+    #[test]
+    fn inert_pseudo_branches_cannot_evade_selector_or_simple_caps() {
+        let mut b = Budget::new(css::Limits {
+            max_selectors: 2,
+            ..css::Limits::default()
+        })
+        .unwrap();
+        let tokens = css::syntax::lex("p, q::before, q::after", &mut b).unwrap();
+        assert!(matches!(
+            parse_list(&tokens, &mut b),
+            Err(Error::Limit("selectors"))
+        ));
+
+        let mut b = Budget::new(css::Limits {
+            max_simple_selectors: 1,
+            ..css::Limits::default()
+        })
+        .unwrap();
+        let tokens = css::syntax::lex("p, .x::before", &mut b).unwrap();
+        assert!(matches!(
+            parse_list(&tokens, &mut b),
+            Err(Error::Limit("simple selectors"))
+        ));
+    }
+
+    #[test]
+    fn actual_hero_percentage_and_search_control_computed_reset() {
+        let card_rules = ".demo{width:100%;max-width:570px;padding:clamp(18px,2.4vw,36px);border:1px solid #fff;background:#fff} .search input{width:100%;height:44px;padding:0 44px 0 40px;border:1px solid #111}";
+        let mut measurements = Vec::new();
+        for reset in ["", "*,*::before,*::after{box-sizing:border-box}"] {
+            let markup = format!(
+                "<style>body{{margin:0}}.column{{width:300px}}{reset}{card_rules}</style><main class=column><div class=demo>Sample sale</div><div class=search><input type=search placeholder=Search></div></main>"
+            );
+            let doc = document(&markup);
+            let styles = css::compute_with_viewport(
+                &doc,
+                &[],
+                css::Limits::default(),
+                css::MediaViewport {
+                    width: 411,
+                    height: 587,
+                },
+            )
+            .unwrap();
+            let card = css::query_basic(&doc, ".demo", 1).unwrap().unwrap()[0];
+            let input = doc.first_element("input").unwrap();
+            assert_eq!(
+                css::query_basic(&doc, ".demo,.demo::before", 2).unwrap(),
+                None
+            );
+            let list = layout::layout(
+                &doc,
+                &styles,
+                layout::Viewport {
+                    width: 411,
+                    height: 587,
+                },
+                layout::Limits::default(),
+            )
+            .unwrap();
+            let fill = list
+                .commands()
+                .iter()
+                .find(|c| c.node == card && c.kind == layout::DrawKind::Fill(layout::Color::WHITE))
+                .unwrap();
+            measurements.push((
+                fill.rect.width,
+                styles
+                    .get(input, css::Property::BoxSizing)
+                    .unwrap()
+                    .to_owned(),
+            ));
+        }
+        assert_eq!(
+            measurements,
+            [
+                (338, "content-box".to_owned()),
+                (300, "border-box".to_owned())
+            ]
         );
     }
 }
