@@ -85,12 +85,16 @@ public final class DecoderInstrumentation extends Instrumentation {
     /** Host Canvas proof with a fixed synthetic bitmap; no resource access. */
     private static NativePage.Command imageCommand(int version,int mode,int px,int py){
         byte[] url=new byte[]{47,97};
-        int extra=version==6?12:0;
-        ByteBuffer packet=ByteBuffer.allocate(40+36+extra+url.length).order(ByteOrder.LITTLE_ENDIAN);
-        for(int word:new int[]{PaintHeader.MAGIC,version,4,411,587,587,1,0,0,411,
+        int extra=version>=6?12:0,rounded=version==7?76:0;
+        ByteBuffer packet=ByteBuffer.allocate(40+36+extra+url.length+rounded).order(ByteOrder.LITTLE_ENDIAN);
+        for(int word:new int[]{PaintHeader.MAGIC,version,4,411,587,587,version==7?2:1,0,0,411,
                 4,10,10,8,4,0xffcbd5e1,0,0,extra+url.length})packet.putInt(word);
-        if(version==6)packet.putInt(mode).putInt(px).putInt(py);
+        if(version>=6)packet.putInt(mode).putInt(px).putInt(py);
         packet.put(url);
+        if(version==7){
+            for(int word:new int[]{1,25,25,4,4,Color.RED,0,0,0,1,1})packet.putInt(word);
+            for(int i=0;i<8;i++)packet.putInt(512);
+        }
         NativePage.Frame frame=new NativePage.Frame(packet.array(),4,411,587);
         require(frame.imageIndices.size()==1&&frame.imageIndices.get(0)==0,"Image candidate changed");
         NativePage.Command cmd=frame.commands.get(0);
@@ -103,7 +107,7 @@ public final class DecoderInstrumentation extends Instrumentation {
         try{
             source.setPixels(new int[]{Color.RED,Color.RED,Color.BLUE,Color.BLUE},0,2,0,0,2,2);
             Canvas canvas=new Canvas(target);Paint paint=new Paint();paint.setFilterBitmap(true);
-            for(int[] fixture:new int[][]{{5,0,0,0},{6,0,1000000,1000000},{6,1,500000,500000},{6,2,0,0},{6,2,0,1000000}}){
+            for(int[] fixture:new int[][]{{5,0,0,0},{6,0,1000000,1000000},{6,1,500000,500000},{6,2,0,0},{6,2,0,1000000},{7,0,1000000,1000000},{7,1,500000,500000},{7,2,0,0},{7,2,0,1000000}}){
                 NativePage.Command cmd=imageCommand(fixture[0],fixture[1],fixture[2],fixture[3]);
                 NativePage.ImagePaint fitted=NativePage.ImagePaint.create(source,cmd.x,cmd.y,cmd.width,cmd.height,cmd.imageFit);
                 canvas.drawColor(Color.WHITE);fitted.draw(canvas,paint);
@@ -125,6 +129,73 @@ public final class DecoderInstrumentation extends Instrumentation {
             try{imageCommand(6,3,0,0);throw new AssertionError("Invalid mode accepted");}catch(IllegalArgumentException expected){}
             try{imageCommand(6,2,1000001,0);throw new AssertionError("Invalid position accepted");}catch(IllegalArgumentException expected){}
         }finally{target.recycle();source.recycle();}
+    }
+    private static byte[] roundedPacket(int version,int... indices){
+        int extra=version==7?4+36*indices.length:0;
+        ByteBuffer packet=ByteBuffer.allocate(40+72+extra).order(ByteOrder.LITTLE_ENDIAN);
+        for(int word:new int[]{PaintHeader.MAGIC,version,4,411,587,587,2,0,0,411,
+                1,10,10,20,20,0x80ff0000,0,0,0,1,40,10,20,20,Color.BLUE,0,0,0})packet.putInt(word);
+        if(version==7){
+            packet.putInt(indices.length);
+            for(int index:indices){packet.putInt(index);for(int i=0;i<8;i++)packet.putInt(2560);}
+        }
+        return packet.array();
+    }
+    private static void rejectRounded(byte[] packet){
+        try{new NativePage.Frame(packet,4,411,587);throw new AssertionError("Invalid rounded packet accepted");}
+        catch(IllegalArgumentException expected){}
+    }
+    private static void actualRoundedFill(){
+        Bitmap target=Bitmap.createBitmap(400,200,Bitmap.Config.ARGB_8888);
+        try{
+            Canvas canvas=new Canvas(target);Paint paint=NativePage.textPaint();
+            // The same real Rust/JNI/Frame path used by the activity; no transport.
+            String html="<style>body{margin:0}div{width:20px;height:20px}#round{background:red;border-radius:10px}#square{background:blue;border-radius:1rem}</style><div id=round></div><div id=square></div><p>Fixture</p>";
+            NativePage.Frame actual=NativePage.layout(new SafeHttps.Document(
+                    java.net.URI.create("https://example.test/rounded"),
+                    html.getBytes(java.nio.charset.StandardCharsets.UTF_8),false,false),411,587);
+            require(actual.roundedCount==1,"Actual Rust rounded metadata missing");
+            int red=-1,blue=-1;
+            for(int i=0;i<actual.commands.size();i++){
+                NativePage.Command c=actual.commands.get(i);
+                if(c.kind==1&&c.color==Color.RED)red=i;
+                if(c.kind==1&&c.color==Color.BLUE)blue=i;
+            }
+            require(red>=0&&blue>=0,"Actual fill commands missing");
+            for(float scale:new float[]{1f,1.5f}){
+                canvas.drawColor(Color.WHITE);
+                int save=canvas.save();canvas.scale(scale,scale);
+                for(int index:new int[]{red,blue}){
+                    NativePage.Command c=actual.commands.get(index);
+                    require(c.width==20&&c.height==20&&c.contains(c.x,c.y),"Fill geometry or hit changed");
+                    paint.setColor(c.color);actual.drawSolid(index,canvas,paint);
+                }
+                canvas.restoreToCount(save);
+                NativePage.Command r=actual.commands.get(red),b=actual.commands.get(blue);
+                require(target.getPixel((int)Math.ceil(r.x*scale),(int)Math.ceil(r.y*scale))==Color.WHITE
+                        &&target.getPixel((int)((r.x+10)*scale),(int)((r.y+10)*scale))==Color.RED
+                        &&target.getPixel((int)Math.ceil(b.x*scale),(int)Math.ceil(b.y*scale))==Color.BLUE,
+                        "Actual rounded geometry or rectangular fallback pixels changed");
+            }
+            for(int version:new int[]{5,6,7}){
+                NativePage.Frame frame=new NativePage.Frame(version==7?roundedPacket(7,0):roundedPacket(version),4,411,587);
+                canvas.drawColor(Color.WHITE);paint.setColor(frame.commands.get(0).color);
+                frame.drawSolid(0,canvas,paint);
+                int center=target.getPixel(20,20);
+                require(Color.red(center)==255&&Math.abs(Color.green(center)-127)<=1&&Math.abs(Color.blue(center)-127)<=1,"Rounded alpha changed");
+                require(target.getPixel(10,10)==(version==7?Color.WHITE:center),"Legacy rectangular or v7 corner changed");
+                canvas.drawColor(Color.WHITE);int save=canvas.save();canvas.clipRect(19,19,21,21);
+                frame.drawSolid(0,canvas,paint);canvas.restoreToCount(save);
+                require(target.getPixel(20,20)==center&&target.getPixel(18,20)==Color.WHITE&&target.getPixel(21,20)==Color.WHITE,"Rounded fill escaped caller clip");
+            }
+            for(int[] indices:new int[][]{{},{0,0},{1,0},{-1},{2}})rejectRounded(roundedPacket(7,indices));
+            byte[] wrongKind=roundedPacket(7,0);
+            ByteBuffer.wrap(wrongKind).order(ByteOrder.LITTLE_ENDIAN).putInt(40,3);rejectRounded(wrongKind);
+            byte[] legacyTail=roundedPacket(7,0);
+            ByteBuffer.wrap(legacyTail).order(ByteOrder.LITTLE_ENDIAN).putInt(4,6);rejectRounded(legacyTail);
+            byte[] complete=roundedPacket(7,0);
+            rejectRounded(Arrays.copyOf(complete,complete.length-1));
+        }finally{target.recycle();}
     }
     @Override public void onStart(){
         Bundle out=new Bundle(); File canary=null; boolean created=false;
@@ -181,7 +252,8 @@ public final class DecoderInstrumentation extends Instrumentation {
             require(canary.isFile()&&canary.length()==3,"Private canary changed");
             try(FileInputStream file=new FileInputStream(canary)){require(file.read()==1&&file.read()==2&&file.read()==3&&file.read()==-1,"Host fixture content changed");}
             actualImageFit();
-            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; actual Android fitted Canvas v5/v6 pixels PASS; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", canary="+canaryOutcome+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs+", largeSource=1180x760, scaled=512x329, largeEncoded="+large.encodedBytes+
+            actualRoundedFill();
+            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; actual Android fitted Canvas v5/v6 pixels PASS; v7 image fit parity and actual Android Rust rounded Canvas pixels PASS; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", canary="+canaryOutcome+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs+", largeSource=1180x760, scaled=512x329, largeEncoded="+large.encodedBytes+
                 ", largeRetainedRgba="+large.decodedBytes+", largePipeBytes="+large.pipeBytes+", workerPeakBeforeKiB="+large.rssBeforeKiB+
                 ", workerPeakAfterKiB="+large.rssAfterKiB+", codecScaleNs="+large.decodeNs+", largeWallMs="+large.elapsedMs);
             finish(-1,out);

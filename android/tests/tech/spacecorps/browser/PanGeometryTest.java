@@ -18,7 +18,8 @@ public final class PanGeometryTest {
         PaintHeader current=new PaintHeader(header(6,411,587,1200,2400),4,411,587,4096,256);
         check(current.version==6);
         reject(header(4,411,587,1200,2400),411,587);
-        reject(header(7,411,587,1200,2400),411,587);
+        check(new PaintHeader(header(7,411,587,1200,2400),4,411,587,4096,256).version==7);
+        reject(header(8,411,587,1200,2400),411,587);
         ByteBuffer legacy=ByteBuffer.wrap(new byte[]{47,97}).order(ByteOrder.LITTLE_ENDIAN);
         PaintHeader.ImageFit oldFit=PaintHeader.ImageFit.read(legacy,5,2,2048);
         check(oldFit.mode==0&&oldFit.x==500000&&oldFit.y==500000&&legacy.position()==0);
@@ -26,6 +27,34 @@ public final class PanGeometryTest {
         typed.putInt(2).putInt(300000).putInt(450000).put((byte)47).put((byte)97).flip();
         PaintHeader.ImageFit fit=PaintHeader.ImageFit.read(typed,6,14,2048);
         check(fit.mode==2&&fit.x==300000&&fit.y==450000&&typed.position()==12&&typed.get()==47&&typed.get()==97);
+        typed.rewind();
+        PaintHeader.ImageFit v7Fit=PaintHeader.ImageFit.read(typed,7,14,2048);
+        check(v7Fit.mode==fit.mode&&v7Fit.x==fit.x&&v7Fit.y==fit.y&&typed.position()==12);
+        ByteBuffer rounded=ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+        rounded.putInt(1).putInt(0);
+        for(int radius:new int[]{2560,2560,0,0,1280,1280,1280,1280})rounded.putInt(radius);
+        rounded.flip();
+        check(PaintHeader.RoundedFill.count(rounded,1)==1&&rounded.getInt()==0);
+        float[] radii=PaintHeader.RoundedFill.radii(rounded,20,20);
+        check(radii[0]==10&&radii[1]==10&&radii[2]==0&&radii[4]==5&&!rounded.hasRemaining());
+        for(int count:new int[]{0,-1,257,2}){
+            ByteBuffer bad=ByteBuffer.allocate(40).order(ByteOrder.LITTLE_ENDIAN);
+            bad.putInt(count).rewind();
+            try{PaintHeader.RoundedFill.count(bad,1);throw new AssertionError("accepted invalid rounded count");}catch(IllegalArgumentException expected){}
+        }
+        for(int[] fields:new int[][]{
+                {-1,1,1,1,1,1,1,1},{1,0,0,0,0,0,0,0},{0,0,0,0,0,0,0,0},
+                {5121,1,0,0,0,0,0,0},{3000,3000,3000,3000,0,0,0,0},
+                {0,0,3000,3000,3000,3000,0,0}}){
+            ByteBuffer bad=ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN);
+            for(int field:fields)bad.putInt(field);
+            bad.flip();
+            try{PaintHeader.RoundedFill.radii(bad,20,20);throw new AssertionError("accepted invalid rounded radius");}catch(IllegalArgumentException expected){}
+        }
+        for(int[] box:new int[][]{{2049,20},{1025,1025},{0,20}}){
+            try{PaintHeader.RoundedFill.radii(ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN),box[0],box[1]);throw new AssertionError("accepted oversized rounded box");}catch(IllegalArgumentException expected){}
+        }
+        try{PaintHeader.RoundedFill.radii(ByteBuffer.allocate(31).order(ByteOrder.LITTLE_ENDIAN),20,20);throw new AssertionError("accepted truncated radius");}catch(IllegalArgumentException expected){}
         for(int[] fields:new int[][]{{3,0,0},{1,-1,0},{1,0,1000001}}){
             ByteBuffer bad=ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN);
             bad.putInt(fields[0]).putInt(fields[1]).putInt(fields[2]).put((byte)47).flip();
@@ -65,6 +94,6 @@ public final class PanGeometryTest {
         tap.begin(3,7,2,100,100,300,50,42);check(!tap.finish(3,7,1,100,100,300,50,8,42));
         tap.begin(3,7,1,100,100,300,50,42);check(!tap.finish(3,7,1,100,100,300,50,8,43));
         tap.begin(3,7,1,100,100,300,50,0);check(!tap.finish(3,7,1,100,100,300,50,8,42));
-        System.out.println("PASS: v5/v6 viewport and typed image wire, malformed/old packets, two-axis history clamp/resize and single-pointer stale/drag/cancel guards");
+        System.out.println("PASS: v5/v6/v7 viewport, typed image and rounded wire, malformed/old packets, two-axis history clamp/resize and single-pointer stale/drag/cancel guards");
     }
 }
