@@ -177,8 +177,7 @@ mod cache_policy_tests {
         .unwrap();
         session.enable_semantic_tree();
         let initial = session.context();
-        let initial_scope =
-            DocumentScope::new("local:overflow", 1, session.generation).unwrap();
+        let initial_scope = DocumentScope::new("local:overflow", 1, session.generation).unwrap();
         let initial_revision = session.revision;
 
         // Prove the actual reason, rather than accepting an unrelated parser,
@@ -233,12 +232,14 @@ mod cache_policy_tests {
             .unwrap();
         assert_eq!(session.context(), initial);
         cached_refusal(&session);
-        assert!(session
-            .call(
-                "browser.navigate",
-                &json!({"context":initial,"page":"not-approved"}),
-            )
-            .is_err());
+        assert!(
+            session
+                .call(
+                    "browser.navigate",
+                    &json!({"context":initial,"page":"not-approved"}),
+                )
+                .is_err()
+        );
         assert_eq!(session.context(), initial);
         cached_refusal(&session);
 
@@ -262,11 +263,13 @@ mod cache_policy_tests {
                 &json!({"context":next,"offset":0,"limit":128}),
             )
             .unwrap();
-        assert!(visible["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["name"] == "Small approved fixture"));
+        assert!(
+            visible["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "Small approved fixture")
+        );
         let (scope, revision, result) = session.semantic.current.as_ref().unwrap();
         assert_eq!(scope.origin(), "local:small");
         assert_ne!(scope.navigation(), initial_scope.navigation());
