@@ -971,7 +971,17 @@ mod tests {
         // Real retained bitmap 2×2, not the pre-scale authored dimensions.
         let mapped = unsafe {
             sb_android_image_mapping(
-                2, 2, 10, 10, 8, 4, 1, 500_000, 500_000, output.as_mut_ptr(), output.len(),
+                2,
+                2,
+                10,
+                10,
+                8,
+                4,
+                1,
+                500_000,
+                500_000,
+                output.as_mut_ptr(),
+                output.len(),
             )
         };
         assert_eq!(mapped, 8);
@@ -981,7 +991,17 @@ mod tests {
             assert_eq!(
                 unsafe {
                     sb_android_image_mapping(
-                        sw, 2, 10, 10, 8, 4, mode, px, 0, denied.as_mut_ptr(), denied.len(),
+                        sw,
+                        2,
+                        10,
+                        10,
+                        8,
+                        4,
+                        mode,
+                        px,
+                        0,
+                        denied.as_mut_ptr(),
+                        denied.len(),
                     )
                 },
                 0
