@@ -143,7 +143,10 @@ fn unsupported_placement_rows_and_tracks_fall_back_without_partial_grid() {
         ),
         ("grid-auto-rows:40px", ""),
         ("gap:10%", ""),
-        ("", "grid-column:span 2"),
+        ("", "grid-column:span 3"),
+        ("", "grid-row:span 2"),
+        ("", "grid-column:2"),
+        ("", "grid-column:span 1 / span 2"),
         ("", "grid-area:featured"),
         ("", "order:2"),
     ] {
@@ -260,4 +263,92 @@ fn two_value_grid_gap_keeps_separate_axes() {
     assert_eq!(fill(&d, &p, "a").width, 41);
     assert_eq!(fill(&d, &p, "b").x, 59);
     assert_eq!(fill(&d, &p, "c").y, 28);
+}
+
+#[test]
+fn actual_bento_column_spans_follow_responsive_source_order() {
+    let source = "<style>body{margin:0}.bento{display:grid;grid-template-columns:repeat(12,1fr);gap:16px}.span-7{grid-column:span 7}.span-5{grid-column:span 5}.span-4{grid-column:span 4}@media(max-width:980px){.span-7,.span-5,.span-4{grid-column:span 12}}@media(min-width:981px) and (max-width:1180px){.span-4{grid-column:span 6}.span-4:last-child{grid-column:span 12}}article{height:40px;background:red;border-radius:8px}</style><main class=bento><article id=a class=span-7>A</article><article id=b class=span-5>B</article><article id=c class=span-4>C</article><article id=d class=span-4>D</article><article id=e class=span-4>E</article></main>";
+    for (width, expected) in [
+        (
+            1200,
+            [(0, 0, 693), (709, 0, 491), (0, 56, 389), (405, 56, 390), (811, 56, 389)],
+        ),
+        (
+            1000,
+            [(0, 0, 577), (593, 0, 407), (0, 56, 492), (508, 56, 492), (0, 112, 1000)],
+        ),
+        (
+            411,
+            [(0, 0, 411), (0, 56, 411), (0, 112, 411), (0, 168, 411), (0, 224, 411)],
+        ),
+    ] {
+        let (doc, styles) = prepare(source, width, 587);
+        let viewport = Viewport { width, height: 587 };
+        let fallback =
+            layout::layout(&doc, &styles, viewport, layout::Limits::default()).unwrap();
+        let measured = layout::layout_with_measurer(
+            &doc,
+            &styles,
+            viewport,
+            layout::Limits::default(),
+            &Measure,
+        )
+        .unwrap();
+        for list in [&fallback, &measured] {
+            for (name, (x, y, w)) in ["a", "b", "c", "d", "e"].into_iter().zip(expected) {
+                let rect = fill(&doc, list, name);
+                assert_eq!(
+                    rect,
+                    Rect { x, y, width: w, height: 40 },
+                    "{width}/{name}"
+                );
+                let command = list
+                    .commands()
+                    .iter()
+                    .find(|c| c.node == id(&doc, name) && matches!(c.kind, DrawKind::Fill(_)))
+                    .unwrap();
+                assert_eq!(list.rounded_background(command).unwrap().rect, rect);
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_spans_preserve_holes_actual_percentage_basis_and_measured_hits() {
+    let s = "<style>body{margin:0}main{display:grid;width:320px;grid-template-columns:repeat(3,1fr);gap:10px}article{height:180px;background:#abc}#a,#b{grid-column:span 2}#b{width:50%}#d{grid-column:auto / span 3}</style><main><article id=a>A</article><article hidden style='grid-column:span 3'>Hidden</article><article id=b>B</article><article id=c>C</article><article id=d><a href='/archive'>Archive</a></article></main>";
+    let (doc, style) = prepare(s, 320, 320);
+    let list = layout::layout_with_measurer(
+        &doc,
+        &style,
+        Viewport { width: 320, height: 320 },
+        layout::Limits::default(),
+        &Measure,
+    )
+    .unwrap();
+    let a = fill(&doc, &list, "a");
+    let b = fill(&doc, &list, "b");
+    let c = fill(&doc, &list, "c");
+    let d = fill(&doc, &list, "d");
+    assert_eq!((a.x, a.y, a.width), (0, 0, 210));
+    // The second span cannot fill the remainder of row zero, and its own
+    // requested percentage width is resolved against both tracks plus gap.
+    assert_eq!((b.x, b.y, b.width), (0, 190, 105));
+    assert_eq!((c.x, c.y, c.width), (220, 190, 100));
+    assert_eq!((d.x, d.y, d.width), (0, 380, 320));
+    assert!(!list.commands().iter().any(
+        |c| matches!(c.kind, DrawKind::Text {content, ..} if list.text(content) == Some("Hidden"))
+    ));
+    let link = list
+        .commands()
+        .iter()
+        .find(|c| matches!(c.kind, DrawKind::Text {content, ..} if list.text(content) == Some("Archive")))
+        .unwrap();
+    let scroll = list.clamp_scroll(Scroll {
+        x: 0,
+        y: link.rect.y as u32,
+    });
+    let hit = list
+        .hit_test(scroll, link.rect.x + 1, link.rect.y - scroll.y as i32 + 1)
+        .unwrap();
+    assert_eq!(doc.node(hit.command.node).unwrap().parent, doc.first_element("a"));
 }
