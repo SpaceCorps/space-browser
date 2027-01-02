@@ -148,6 +148,7 @@ struct Declaration {
 struct Indexed {
     selector: Selector,
     rule: usize,
+    proof: Option<selectors::KeyProof>,
 }
 #[derive(Default)]
 struct Sheet {
@@ -172,12 +173,22 @@ impl Sheet {
             self.needs_class_attributes |= selector.needs_class_attributes();
             let i = self.indexed.len();
             let key = selector.key();
-            self.indexed.push(Indexed { selector, rule });
+            let proof = match &key {
+                Key::Tag(_) => Some(selectors::KeyProof::Tag),
+                Key::Id(_, slot) => Some(selectors::KeyProof::Id(*slot)),
+                Key::Class(_, slot) => Some(selectors::KeyProof::Class(*slot)),
+                Key::Universal => None,
+            };
+            self.indexed.push(Indexed {
+                selector,
+                rule,
+                proof,
+            });
             match key {
                 Key::Universal => self.universal.push(i),
                 Key::Tag(s) => self.tags.entry(s).or_default().push(i),
-                Key::Id(s) => self.ids.entry(s).or_default().push(i),
-                Key::Class(s) => self.classes.entry(s).or_default().push(i),
+                Key::Id(s, _) => self.ids.entry(s).or_default().push(i),
+                Key::Class(s, _) => self.classes.entry(s).or_default().push(i),
             }
         }
     }
@@ -1578,7 +1589,7 @@ fn apply(
     Ok(())
 }
 fn apply_candidates(
-    ids: &[usize],
+    (ids, exact_map): (&[usize], Option<selectors::IndexKind>),
     sheet: &Sheet,
     ctx: &MatchContext<'_>,
     node: NodeId,
@@ -1590,7 +1601,12 @@ fn apply_candidates(
         b.work(1)?;
         b.stats.candidate_checks += 1;
         let indexed = &sheet.indexed[i];
-        if indexed.selector.matches(ctx, node, b)? {
+        if indexed.selector.matches_indexed(
+            ctx,
+            node,
+            indexed.proof.filter(|p| Some(p.kind()) == exact_map),
+            b,
+        )? {
             b.stats.matched_selectors += 1;
             apply(
                 &sheet.rules[indexed.rule],
@@ -2109,7 +2125,7 @@ fn finish(
         let mut winners = [None; COUNT];
         let mut custom = BTreeMap::new();
         apply_candidates(
-            &sheet.universal,
+            (&sheet.universal, None),
             sheet,
             &ctx,
             id,
@@ -2119,7 +2135,7 @@ fn finish(
         )?;
         if let Some(candidates) = sheet.tags.get(name) {
             apply_candidates(
-                candidates,
+                (candidates, Some(selectors::IndexKind::Tag)),
                 sheet,
                 &ctx,
                 id,
@@ -2128,11 +2144,12 @@ fn finish(
                 &mut b,
             )?;
         }
-        if let Some(name) = selectors::attribute(attributes, "id", &mut b)? {
+        let (element_id, inline_style) = selectors::cascade_id_style(attributes, &mut b)?;
+        if let Some(name) = element_id {
             b.work(name.len())?;
             if let Some(candidates) = sheet.ids.get(name) {
                 apply_candidates(
-                    candidates,
+                    (candidates, Some(selectors::IndexKind::Id)),
                     sheet,
                     &ctx,
                     id,
@@ -2147,9 +2164,13 @@ fn finish(
         {
             b.work(classes.len())?;
             for class in selectors::classes(classes) {
+                // Charge exact token-key lookup separately from the splitting
+                // scan. Only this live-element class-map path can prove its
+                // stored selector slot, without another class membership scan.
+                b.work(class.len().saturating_add(1))?;
                 if let Some(candidates) = sheet.classes.get(class) {
                     apply_candidates(
-                        candidates,
+                        (candidates, Some(selectors::IndexKind::Class)),
                         sheet,
                         &ctx,
                         id,
@@ -2160,7 +2181,7 @@ fn finish(
                 }
             }
         }
-        if let Some(inline) = selectors::attribute(attributes, "style", &mut b)? {
+        if let Some(inline) = inline_style {
             b.stats.inline_styles += 1;
             let tokens = syntax::lex(inline, &mut b)?;
             let decls = declarations(inline, &tokens, &mut pool, &mut b)?;

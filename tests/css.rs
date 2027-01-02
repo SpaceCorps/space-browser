@@ -462,3 +462,20 @@ fn unsupported_negation_invalidates_entire_list_and_bounds_inner_work() {
         css::Error::Limit("selector/cascade work")
     );
 }
+
+#[test]
+fn actual_duplicate_id_style_and_class_key_keep_winners_and_negation_backtracking() {
+    let d = doc(
+        "<main class=root><section class='parent skip'><section class=parent><p ID=first id=second STYLE='color:green' style='color:red' class='hit other hit'>First</p><p id=b class='hit other skip'>B</p><p id=c class='HIT other'>C</p></section></section></main>",
+    );
+    let sheet = "#first{padding:7px}#second{padding:99px}.root .parent:not(.skip) .hit.other:not(.skip){background:blue}.hit.hit{margin-left:9px}.hit:not(.other){font-size:99px}.hit:not(.skip) + .hit{font-size:21px}";
+    let s = css::compute(&d, &[sheet], css::Limits::default()).unwrap();
+    assert_eq!(value(&s, &d, "first", Property::Color), "green");
+    assert_eq!(value(&s, &d, "first", Property::PaddingTop), "7px");
+    assert_eq!(value(&s, &d, "first", Property::BackgroundColor), "blue");
+    assert_eq!(value(&s, &d, "first", Property::MarginLeft), "9px");
+    assert_ne!(value(&s, &d, "first", Property::FontSize), "99px");
+    assert_eq!(value(&s, &d, "b", Property::FontSize), "21px");
+    assert_eq!(value(&s, &d, "b", Property::BackgroundColor), "transparent");
+    assert_eq!(value(&s, &d, "c", Property::BackgroundColor), "transparent");
+}

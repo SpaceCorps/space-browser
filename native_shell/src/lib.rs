@@ -232,6 +232,44 @@ struct Page {
     css_applied: usize,
 }
 impl Page {
+    /// Compute from the committed document and its already adopted immutable
+    /// linked sheets. Resizing/zooming never plans, fetches or decodes assets.
+    fn responsive_style(
+        source: &Source,
+        document: &Document,
+        view: Viewport,
+        cache: &RefCell<css::AuthorSheetCache>,
+    ) -> Result<(css::StyleTable, usize), Error> {
+        let linked = source
+            .assets()
+            .map(|a| a.linked(document))
+            .unwrap_or_default();
+        let scope = source.cache_scope();
+        let viewport = css::MediaViewport {
+            width: view.width,
+            height: view.height,
+        };
+        let limits = source.css_limits();
+        let compute = |sheets: &[css::LinkedStylesheet<'_>]| match &scope {
+            Some(scope) => cache.borrow_mut().compute_linked_with_options(
+                scope,
+                document,
+                sheets,
+                &[],
+                css::CacheOptions {
+                    limits,
+                    viewport: Some(viewport),
+                    cancel: None,
+                },
+            ),
+            None => css::compute_linked_with_viewport(document, sheets, limits, viewport),
+        };
+        match compute(&linked) {
+            Ok(style) => Ok((style, linked.len())),
+            Err(_) if !linked.is_empty() => Ok((compute(&[]).map_err(|_| Error::Css)?, 0)),
+            Err(_) => Err(Error::Css),
+        }
+    }
     fn load(
         source: &Source,
         view: Viewport,
@@ -240,27 +278,7 @@ impl Page {
     ) -> Result<Self, Error> {
         let document = html::parse(source.html(), source.html_limits(), ScanMode::Auto)
             .map_err(|_| Error::Html)?;
-        let linked = source
-            .assets()
-            .map(|a| a.linked(&document))
-            .unwrap_or_default();
-        let scope = source.cache_scope();
-        let compute = |sheets: &[css::LinkedStylesheet<'_>]| match &scope {
-            Some(scope) => cache.borrow_mut().compute_linked(
-                scope,
-                &document,
-                sheets,
-                &[],
-                source.css_limits(),
-                None,
-            ),
-            None => css::compute_linked(&document, sheets, source.css_limits()),
-        };
-        let (style, css_applied) = match compute(&linked) {
-            Ok(style) => (style, linked.len()),
-            Err(_) if !linked.is_empty() => (compute(&[]).map_err(|_| Error::Css)?, 0),
-            Err(_) => return Err(Error::Css),
-        };
+        let (style, css_applied) = Self::responsive_style(source, &document, view, cache)?;
         let images = source
             .assets()
             .map(|a| a.decode(&document))
@@ -525,16 +543,35 @@ impl Shell {
     }
     fn commit_geometry(&mut self, geometry: Geometry) -> Result<(), Error> {
         if geometry.viewport != self.geometry.viewport {
+            // Stage both responsive cascade and paint using the same DOM,
+            // source and decoded image ownership. Any failure leaves the
+            // committed geometry/style/paint/scroll/history/selection intact.
+            let (style, css_applied) = Page::responsive_style(
+                &self.source,
+                &self.page.document,
+                geometry.viewport,
+                &self.css_cache,
+            )?;
             let display = page_layout(
                 &self.page.document,
-                &self.page.style,
+                &style,
                 geometry.viewport,
                 self.source.layout_limits(),
                 self.page_font.as_deref(),
             )?;
+            let scroll = display.clamp_scroll(self.scroll);
+            let refresh_status =
+                self.page.css_applied != css_applied && self.status == self.loaded_status();
+            self.page.style = style;
             self.page.display = display;
-            self.scroll = self.page.display.clamp_scroll(self.scroll);
-            self.history[self.history_index].scroll = self.scroll;
+            self.page.css_applied = css_applied;
+            self.scroll = scroll;
+            self.history[self.history_index].scroll = scroll;
+            if refresh_status {
+                self.status = self.loaded_status();
+            }
+        }
+        if geometry != self.geometry {
             self.selected_hit = None;
         }
         self.geometry = geometry;
@@ -1179,6 +1216,145 @@ mod remote_link_tests {
         let r = b.geometry().content_pixels(visible.clip);
         Some((r.x + (r.width as i32 / 2), r.y + (r.height as i32 / 2)))
     }
+    fn painted_font(shell: &Shell, label: &str) -> u32 {
+        shell
+            .display()
+            .commands()
+            .iter()
+            .find_map(|command| match command.kind {
+                DrawKind::Text {
+                    content, font_px, ..
+                } if shell
+                    .display()
+                    .text(content)
+                    .is_some_and(|text| text.contains(label)) =>
+                {
+                    Some(font_px)
+                }
+                _ => None,
+            })
+            .expect("actual painted text")
+    }
+    #[test]
+    fn local_responsive_resize_zoom_history_and_noop_share_current_document() {
+        let dpi = Dpi::from_scale(1.0);
+        let narrow = SurfaceSize {
+            width: 411,
+            height: 661,
+        };
+        let wide = SurfaceSize {
+            width: 731,
+            height: 661,
+        };
+        let mut s = Shell::new(narrow, dpi).unwrap();
+        s.navigate(PageId::Layout).unwrap();
+        assert_eq!(
+            s.geometry().viewport,
+            Viewport {
+                width: 411,
+                height: 587
+            }
+        );
+        assert_eq!(painted_font(&s, "Layout laboratory"), 21);
+        let doc = std::ptr::from_ref(s.document());
+        let stats = s.css_cache_stats();
+        let history = s.history.clone();
+        let hit = s
+            .display()
+            .visible(s.scroll())
+            .find(|v| {
+                matches!(v.command.kind, DrawKind::Text { .. })
+                    && v.clip.width > 0
+                    && v.clip.height > 0
+            })
+            .unwrap();
+        let pixel = s.geometry().content_pixels(hit.clip);
+        s.selected_hit = s.hit_content(pixel.x, pixel.y);
+        assert!(s.selected_hit.is_some());
+        s.resize(narrow, dpi).unwrap();
+        assert_eq!(s.css_cache_stats(), stats);
+        assert_eq!(s.history, history);
+        assert!(s.selected_hit.is_some());
+        s.resize(wide, dpi).unwrap();
+        assert_eq!(
+            s.geometry().viewport,
+            Viewport {
+                width: 731,
+                height: 587
+            }
+        );
+        assert_eq!(painted_font(&s, "Layout laboratory"), 29);
+        assert_eq!(std::ptr::from_ref(s.document()), doc);
+        assert!(s.selected_hit.is_none());
+        assert_eq!(s.history.len(), history.len());
+        s.scroll_by(0, 200);
+        s.set_zoom(175).unwrap();
+        assert_eq!(s.geometry().viewport.width, 417);
+        assert_eq!(painted_font(&s, "Layout laboratory"), 21);
+        assert_eq!(std::ptr::from_ref(s.document()), doc);
+        let hits = s.css_cache_stats().hits;
+        s.set_zoom(100).unwrap();
+        assert_eq!(painted_font(&s, "Layout laboratory"), 29);
+        assert!(s.css_cache_stats().hits > hits);
+        let scroll = s.scroll();
+        s.navigate(PageId::Guide).unwrap();
+        assert!(s.back().unwrap());
+        assert_eq!(s.page_id(), Some(PageId::Layout));
+        assert_eq!(s.scroll(), scroll);
+        assert_eq!(painted_font(&s, "Layout laboratory"), 29);
+        s.reload().unwrap();
+        assert_eq!(painted_font(&s, "Layout laboratory"), 29);
+        assert_eq!(s.scroll(), scroll);
+    }
+    #[test]
+    fn responsive_layout_refusal_keeps_committed_geometry_style_paint_history_and_hit() {
+        let dpi = Dpi::from_scale(1.0);
+        let mut s = Shell::new(
+            SurfaceSize {
+                width: 411,
+                height: 661,
+            },
+            dpi,
+        )
+        .unwrap();
+        s.commit_static(document("https://example.test/fixture", r#"<style>body{margin:0}p{font-size:12px} .overflow{background-color:#ccc} @media (width >= 900px){p{font-size:32px}.overflow{height:60000px}}</style><p>Responsive text</p><div style='height:800px;background-color:#f0f0f0'>Spacer</div><div class='overflow'>One</div><div class='overflow'>Two</div>"#)).unwrap();
+        s.scroll_by(0, 140);
+        let geometry = s.geometry();
+        let scroll = s.scroll();
+        let history = s.history.clone();
+        let address = s.address.clone();
+        let status = s.status.clone();
+        let identity = std::ptr::from_ref(s.document());
+        let commands = s.display().commands().to_vec();
+        let style = s.page.style.stats();
+        let actual = s.display().visible(s.scroll()).next().unwrap();
+        let pixel = geometry.content_pixels(actual.clip);
+        s.selected_hit = s.hit_content(pixel.x, pixel.y);
+        let selected = s.selected_hit;
+        assert!(selected.is_some());
+        assert_eq!(painted_font(&s, "Responsive text"), 12);
+        assert_eq!(
+            s.resize(
+                SurfaceSize {
+                    width: 1000,
+                    height: 661
+                },
+                dpi
+            ),
+            Err(Error::Layout)
+        );
+        assert_eq!(s.geometry(), geometry);
+        assert_eq!(s.scroll(), scroll);
+        assert_eq!(s.history, history);
+        assert_eq!(s.address, address);
+        assert_eq!(s.status, status);
+        assert_eq!(std::ptr::from_ref(s.document()), identity);
+        assert_eq!(s.display().commands(), commands.as_slice());
+        assert_eq!(s.page.style.stats(), style);
+        assert_eq!(s.selected_hit, selected);
+        assert_eq!(painted_font(&s, "Responsive text"), 12);
+        assert_eq!(s.applied_stylesheets(), 0);
+    }
     #[test]
     fn public_painted_anchor_only_and_forbidden_actions_are_inert() {
         let mut b = browser();
@@ -1356,6 +1532,15 @@ mod remote_link_tests {
         let address = format!("http://{}/page", server.local_addr().unwrap());
         let serve = tokio::spawn(async move {
             let mut paths = std::collections::BTreeSet::new();
+            let mut linked_css = String::from(
+                "@import url('/never.css');p{color:green;font-size:12px}img{width:40px;height:40px}@media (width <= 600px){p{font-size:clamp(16px,5vw,36px)}}@media (width <= 300px){",
+            );
+            // Below 300 CSS px, matching these rules exceeds the existing
+            // remote rule cap. Inactive block remains small and inert otherwise.
+            for _ in 0..1100 {
+                linked_css.push_str("p{color:red}");
+            }
+            linked_css.push('}');
             for _ in 0..3 {
                 let (mut client, _) = server.accept().await.unwrap();
                 let mut req = Vec::new();
@@ -1370,7 +1555,7 @@ mod remote_link_tests {
                 assert!(paths.insert(path.to_owned()));
                 let (mime,body):(&str,&[u8])=match path {
                     "/page" => ("text/html; charset=utf-8", b"<!doctype html><style>p{color:red}</style><link rel=stylesheet href='/style.css'><style>p{color:blue}</style><p>Target</p><img src='/pixel.png' width='40' height='40'>"),
-                    "/style.css" => ("text/css; charset=utf-8",b"@import url('/never.css');p{color:green} img{width:40px;height:40px}"),
+                    "/style.css" => ("text/css; charset=utf-8",linked_css.as_bytes()),
                     "/pixel.png" => ("image/png",include_bytes!("../../raster/fixtures/rgba.png")),
                     _=>panic!("unexpected resource"),
                 };
@@ -1422,6 +1607,45 @@ mod remote_link_tests {
             }
         }
         assert!(rendered_image);
+        // The loopback server and exact three requests have already finished.
+        // Use the committed borrowed CSS and retain the actual decoded Arc
+        // and parsed document while changing only the responsive viewport.
+        let image_node = *b.page.images.keys().next().unwrap();
+        let decoded = b.page.images[&image_node].clone();
+        let doc = std::ptr::from_ref(b.document());
+        let geometry = b.geometry();
+        let dpi = Dpi::from_scale(1.0);
+        assert_eq!(painted_font(&b, "Target"), 12);
+        b.resize(
+            SurfaceSize {
+                width: 411,
+                height: 661,
+            },
+            dpi,
+        )
+        .unwrap();
+        assert_eq!(painted_font(&b, "Target"), 21);
+        assert_eq!(b.applied_stylesheets(), 1);
+        assert_eq!(std::ptr::from_ref(b.document()), doc);
+        assert!(Arc::ptr_eq(&decoded, &b.page.images[&image_node]));
+        b.set_zoom(200).unwrap();
+        assert_eq!(b.geometry().viewport.width, 205);
+        assert_eq!(painted_font(&b, "Target"), 16);
+        assert_eq!(
+            b.applied_stylesheets(),
+            0,
+            "linked rule budget falls back to actual embedded styles"
+        );
+        assert_eq!(std::ptr::from_ref(b.document()), doc);
+        assert!(Arc::ptr_eq(&decoded, &b.page.images[&image_node]));
+        b.set_zoom(100).unwrap();
+        assert_eq!(b.applied_stylesheets(), 1);
+        assert_eq!(painted_font(&b, "Target"), 21);
+        let before_wide = b.css_cache_stats().hits;
+        b.resize(geometry.size, geometry.dpi).unwrap();
+        assert_eq!(painted_font(&b, "Target"), 12);
+        assert!(b.css_cache_stats().hits > before_wide);
+        assert!(Arc::ptr_eq(&decoded, &b.page.images[&image_node]));
         let hits = b.css_cache_stats().hits;
         b.reload().unwrap();
         assert!(b.css_cache_stats().hits > hits);
