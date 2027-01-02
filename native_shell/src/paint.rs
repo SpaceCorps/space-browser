@@ -85,6 +85,10 @@ fn rounded_axis_samples(pixel: i32, origin: i32, physical: u32, css: u32) -> [u3
 pub struct Canvas {
     size: SurfaceSize,
     pixels: Vec<u32>,
+    // Reused horizontal source samples for the current clipped image. The
+    // surface's dimension cap bounds the requested entries; no decoded
+    // raster or page resource is retained here.
+    image_x_samples: Vec<usize>,
 }
 impl Canvas {
     pub fn new(size: SurfaceSize) -> io::Result<Self> {
@@ -100,7 +104,11 @@ impl Canvas {
             .try_reserve_exact(count)
             .map_err(|_| io::Error::other("surface allocation failed"))?;
         pixels.resize(count, 0);
-        Ok(Self { size, pixels })
+        Ok(Self {
+            size,
+            pixels,
+            image_x_samples: Vec::new(),
+        })
     }
     pub fn size(&self) -> SurfaceSize {
         self.size
@@ -157,6 +165,41 @@ impl Canvas {
         };
         let src = image.rgba();
         let stride = image.stride_bytes();
+        // X is independent of Y for both the existing integer Fill mapping
+        // and fitted continuous edges. Reuse exactly the same per-axis
+        // sampler, without changing floating-point operation ordering.
+        let sample_x = |x: i32| {
+            if let Some(m) = mapping {
+                fitted_sample(
+                    x,
+                    m.destination.left,
+                    m.destination.right,
+                    m.source.left,
+                    m.source.right,
+                    image.width(),
+                )
+            } else {
+                Some(
+                    ((i64::from(x) - i64::from(rect.x)) as u64 * u64::from(image.width())
+                        / u64::from(rect.width)) as usize,
+                )
+            }
+        };
+        // One-row clips need no reuse. A failed scratch allocation uses the
+        // original sampler per pixel rather than changing output or budget.
+        // usize::MAX cannot be a source index (even a u32::MAX-wide axis
+        // ends at u32::MAX - 1), and denotes an untouched letterbox column.
+        self.image_x_samples.clear();
+        let cached_x = clip.height > 1
+            && self
+                .image_x_samples
+                .try_reserve_exact(clip.width as usize)
+                .is_ok();
+        if cached_x {
+            self.image_x_samples.extend(
+                (clip.x..clip.x + clip.width as i32).map(|x| sample_x(x).unwrap_or(usize::MAX)),
+            );
+        }
         for y in clip.y..clip.y + clip.height as i32 {
             let sy = if let Some(m) = mapping {
                 let Some(sy) = fitted_sample(
@@ -175,22 +218,14 @@ impl Canvas {
                     / u64::from(rect.height)) as usize
             };
             for x in clip.x..clip.x + clip.width as i32 {
-                let sx = if let Some(m) = mapping {
-                    let Some(sx) = fitted_sample(
-                        x,
-                        m.destination.left,
-                        m.destination.right,
-                        m.source.left,
-                        m.source.right,
-                        image.width(),
-                    ) else {
-                        continue;
-                    };
-                    sx
+                let sx = if cached_x {
+                    self.image_x_samples[(x - clip.x) as usize]
                 } else {
-                    ((i64::from(x) - i64::from(rect.x)) as u64 * u64::from(image.width())
-                        / u64::from(rect.width)) as usize
+                    sample_x(x).unwrap_or(usize::MAX)
                 };
+                if sx == usize::MAX {
+                    continue;
+                }
                 let at = sy * stride + sx * 4;
                 let c = Color(src[at], src[at + 1], src[at + 2], src[at + 3]);
                 self.blend(x, y, c, 1., clip)
@@ -1505,6 +1540,254 @@ mod shaped_native_tests {
                 assert_eq!(canvas.pixel(10 + x, 10 + y), Some(expected));
             }
         }
+    }
+
+    // Exact previous per-pixel source-coordinate path, retained only as a
+    // differential oracle for the optimized separable X sampling.
+    fn legacy_raster_reference(
+        canvas: &mut Canvas,
+        rect: Rect,
+        clip: Rect,
+        image: &space_browser_raster::Image,
+        fit: Fit,
+        position: Position,
+        budget: &mut u64,
+    ) -> bool {
+        let Some(clip) = intersect(rect, clip).and_then(|r| intersect(r, canvas.rect())) else {
+            return true;
+        };
+        if rect.width == 0 || rect.height == 0 || image.width() == 0 || image.height() == 0 {
+            return false;
+        }
+        let cost = u64::from(clip.width) * u64::from(clip.height);
+        if cost > *budget {
+            return false;
+        }
+        *budget -= cost;
+        // The entire original visible box is still charged. A contain
+        // letterbox is transparent to the already painted background.
+        // Preserve the established integer Fill path exactly.
+        let mapping = if fit == Fit::Fill {
+            None
+        } else {
+            match image_fit::map(image.width(), image.height(), rect, clip, fit, position) {
+                Ok(Some(mapping)) => Some(mapping),
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        };
+        let src = image.rgba();
+        let stride = image.stride_bytes();
+        for y in clip.y..clip.y + clip.height as i32 {
+            let sy = if let Some(m) = mapping {
+                let Some(sy) = fitted_sample(
+                    y,
+                    m.destination.top,
+                    m.destination.bottom,
+                    m.source.top,
+                    m.source.bottom,
+                    image.height(),
+                ) else {
+                    continue;
+                };
+                sy
+            } else {
+                ((i64::from(y) - i64::from(rect.y)) as u64 * u64::from(image.height())
+                    / u64::from(rect.height)) as usize
+            };
+            for x in clip.x..clip.x + clip.width as i32 {
+                let sx = if let Some(m) = mapping {
+                    let Some(sx) = fitted_sample(
+                        x,
+                        m.destination.left,
+                        m.destination.right,
+                        m.source.left,
+                        m.source.right,
+                        image.width(),
+                    ) else {
+                        continue;
+                    };
+                    sx
+                } else {
+                    ((i64::from(x) - i64::from(rect.x)) as u64 * u64::from(image.width())
+                        / u64::from(rect.width)) as usize
+                };
+                let at = sy * stride + sx * 4;
+                let c = Color(src[at], src[at + 1], src[at + 2], src[at + 3]);
+                canvas.blend(x, y, c, 1., clip)
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn actual_native_cached_x_samples_match_legacy_pixels_across_clips() {
+        let image = space_browser_raster::decode(
+            space_browser_raster::Format::Png,
+            include_bytes!("../../raster/fixtures/rgba.png"),
+            space_browser_raster::Limits::default(),
+        )
+        .unwrap();
+        let size = SurfaceSize {
+            width: 400,
+            height: 200,
+        };
+        let mut optimized = Canvas::new(size).unwrap();
+        let mut reference = Canvas::new(size).unwrap();
+        let background = Color(17, 34, 51, 255);
+        let full = optimized.rect();
+        let cases = [
+            (
+                Rect {
+                    x: -3,
+                    y: 4,
+                    width: 13,
+                    height: 7,
+                },
+                Rect {
+                    x: 1,
+                    y: 6,
+                    width: 9,
+                    height: 5,
+                },
+            ),
+            (
+                Rect {
+                    x: 7,
+                    y: -4,
+                    width: 9,
+                    height: 15,
+                },
+                Rect {
+                    x: 5,
+                    y: 0,
+                    width: 10,
+                    height: 9,
+                },
+            ),
+            (
+                Rect {
+                    x: 398,
+                    y: 198,
+                    width: 10,
+                    height: 8,
+                },
+                full,
+            ),
+            (
+                Rect {
+                    x: 12,
+                    y: 13,
+                    width: 11,
+                    height: 1,
+                },
+                full,
+            ),
+            (
+                Rect {
+                    x: 20,
+                    y: 20,
+                    width: 13,
+                    height: 8,
+                },
+                Rect {
+                    x: 100,
+                    y: 100,
+                    width: 2,
+                    height: 2,
+                },
+            ),
+        ];
+        for fit in [Fit::Fill, Fit::Contain, Fit::Cover] {
+            for position in [
+                Position::default(),
+                Position::parse("27.5% 68.25%").unwrap(),
+                Position::parse("bottom right").unwrap(),
+            ] {
+                for (rect, clip) in cases {
+                    let cost = intersect(rect, clip)
+                        .and_then(|r| intersect(r, full))
+                        .map_or(0, |r| u64::from(r.width) * u64::from(r.height));
+                    for allowed in [cost.saturating_sub(1), cost] {
+                        optimized.clear(background);
+                        reference.clear(background);
+                        let mut actual_budget = allowed;
+                        let mut expected_budget = allowed;
+                        assert_eq!(
+                            optimized.raster_image(
+                                rect,
+                                clip,
+                                &image,
+                                fit,
+                                position,
+                                &mut actual_budget
+                            ),
+                            legacy_raster_reference(
+                                &mut reference,
+                                rect,
+                                clip,
+                                &image,
+                                fit,
+                                position,
+                                &mut expected_budget
+                            ),
+                        );
+                        assert_eq!(actual_budget, expected_budget);
+                        assert_eq!(
+                            optimized.pixels(),
+                            reference.pixels(),
+                            "{fit:?} {position:?} {rect:?} {clip:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // The scratch is genuinely populated once per visible X, not each Y.
+        // Repeated smaller images reuse owned capacity, a single-row clip
+        // needs no cache, and none of these paths changes the pixel budget.
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 31,
+            height: 11,
+        };
+        let mut budget = 341;
+        assert!(optimized.raster_image(
+            rect,
+            full,
+            &image,
+            Fit::Fill,
+            Position::default(),
+            &mut budget
+        ));
+        assert_eq!(budget, 0);
+        assert_eq!(optimized.image_x_samples.len(), 31);
+        let capacity = optimized.image_x_samples.capacity();
+        let rect = Rect { width: 7, ..rect };
+        let mut budget = 77;
+        assert!(optimized.raster_image(
+            rect,
+            full,
+            &image,
+            Fit::Fill,
+            Position::default(),
+            &mut budget
+        ));
+        assert_eq!(budget, 0);
+        assert_eq!(optimized.image_x_samples.len(), 7);
+        assert_eq!(optimized.image_x_samples.capacity(), capacity);
+        let rect = Rect { height: 1, ..rect };
+        let mut budget = 7;
+        assert!(optimized.raster_image(
+            rect,
+            full,
+            &image,
+            Fit::Fill,
+            Position::default(),
+            &mut budget
+        ));
+        assert_eq!(budget, 0);
+        assert!(optimized.image_x_samples.is_empty());
     }
 
     #[test]
