@@ -67,6 +67,15 @@ final class SafeHttps {
         if(address.length()>MAX_URL||!address.chars().allMatch(c->c>=33&&c<=126))throw new Refused("Address must be encoded HTTPS text.");
         try{return new URI(address).normalize();}catch(URISyntaxException e){throw new Refused("Invalid HTTPS address.");}
     }
+    // Independently selected measurement endpoints, shared policy with Rust network.
+    // canonical() already accepts only lower-case, ordinary DNS names; a trailing
+    // dot is refused there rather than rewritten. Never compare URL text or query.
+    private static boolean trackerBlocked(URI uri) {
+        String host=uri.getHost();
+        return host.equals("google-analytics.com")||host.endsWith(".google-analytics.com")||
+                host.equals("api.mixpanel.com")||host.equals("api-js.mixpanel.com")||
+                host.equals("api-eu.mixpanel.com")||host.equals("api-in.mixpanel.com");
+    }
     static boolean publicIp(InetAddress ip) {
         if(ip.isAnyLocalAddress()||ip.isLoopbackAddress()||ip.isLinkLocalAddress()||ip.isSiteLocalAddress()||ip.isMulticastAddress())return false;
         byte[] b=ip.getAddress();int a=b[0]&255,c=b[1]&255,d=b[2]&255;
@@ -90,6 +99,9 @@ final class SafeHttps {
         finally{task.cancel(true);DNS.purge();}
     }
     static Document fetch(URI first,Cancel cancel) throws IOException {
+        return fetch(first,cancel,SafeHttps::sendOne);
+    }
+    private static Document fetch(URI first,Cancel cancel,HopTransport transport) throws IOException {
         final long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(TOTAL_MS);
         // Independent absolute deadline across DNS, TCP, TLS handshake, socket writes and response.
         // Closing the actual socket interrupts even a peer that trickles handshake records forever.
@@ -97,7 +109,7 @@ final class SafeHttps {
         try{URI uri=canonical(first);Set<URI> visited=new HashSet<>();
             for(int hops=0;hops<=MAX_REDIRECTS;hops++){
                 cancel.check();remaining(deadline);if(!visited.add(uri))throw new Refused("Redirect loop.");
-                Response response=fetchOne(uri,deadline,cancel,Resource.PAGE);cancel.check();remaining(deadline);
+                Response response=fetchOne(uri,deadline,cancel,Resource.PAGE,transport);cancel.check();remaining(deadline);
                 if(response.redirect!=null){if(hops==MAX_REDIRECTS)throw new Refused("Redirect limit.");uri=link(uri,response.redirect);continue;}
                 Document document=decode(uri,response);cancel.check();remaining(deadline);return document;
             }
@@ -111,12 +123,15 @@ final class SafeHttps {
         return destination;
     }
     static byte[] fetchCss(URI document, String href, long deadline, Cancel cancel) throws IOException {
+        return fetchCss(document,href,deadline,cancel,SafeHttps::sendOne);
+    }
+    private static byte[] fetchCss(URI document,String href,long deadline,Cancel cancel,HopTransport transport) throws IOException {
         URI uri=cssAddress(document,href);Set<URI> visited=new HashSet<>();
         long nanos=deadline-System.nanoTime();if(nanos<=0)throw new SocketTimeoutException("Stylesheet phase limit.");
         ScheduledFuture<?> watchdog=WATCHDOG.schedule(cancel::closeSocket,nanos,TimeUnit.NANOSECONDS);
         try{for(int hops=0;hops<=2;hops++){
             cancel.check();remaining(deadline);if(!visited.add(uri))throw new Refused("Stylesheet redirect loop.");
-            Response response=fetchOne(uri,deadline,cancel,Resource.CSS);cancel.check();remaining(deadline);
+            Response response=fetchOne(uri,deadline,cancel,Resource.CSS,transport);cancel.check();remaining(deadline);
             if(response.redirect!=null){if(hops==2)throw new Refused("Stylesheet redirect limit.");uri=cssAddress(document,link(uri,response.redirect).toString());continue;}
             byte[] data=decodeText(response,MAX_CSS);cancel.check();remaining(deadline);return data;
         }throw new Refused("Stylesheet redirect limit.");}finally{watchdog.cancel(false);}
@@ -133,12 +148,15 @@ final class SafeHttps {
         return destination;
     }
     static Image fetchImage(URI document,String href,long deadline,Cancel cancel) throws IOException {
+        return fetchImage(document,href,deadline,cancel,SafeHttps::sendOne);
+    }
+    private static Image fetchImage(URI document,String href,long deadline,Cancel cancel,HopTransport transport) throws IOException {
         URI uri=imageAddress(document,href);Set<URI> visited=new HashSet<>();
         long nanos=deadline-System.nanoTime();if(nanos<=0)throw new SocketTimeoutException("Image phase limit.");
         ScheduledFuture<?> watchdog=WATCHDOG.schedule(cancel::timeout,nanos,TimeUnit.NANOSECONDS);
         try{for(int hops=0;hops<=2;hops++){
             cancel.check();remaining(deadline);if(!visited.add(uri))throw new Refused("Image redirect loop.");
-            Response response=fetchOne(uri,deadline,cancel,Resource.IMAGE);cancel.check();remaining(deadline);
+            Response response=fetchOne(uri,deadline,cancel,Resource.IMAGE,transport);cancel.check();remaining(deadline);
             if(response.redirect!=null){if(hops==2)throw new Refused("Image redirect limit.");uri=imageAddress(document,link(uri,response.redirect).toString());continue;}
             return image(response);
         }throw new Refused("Image redirect limit.");}finally{watchdog.cancel(false);}
@@ -150,7 +168,16 @@ final class SafeHttps {
         if(format==0)throw new Refused("Unsupported image MIME.");
         return new Image(format,r.body);
     }
-    private static Response fetchOne(URI uri,long deadline,Cancel cancel,Resource resource) throws IOException {
+    // All three real resource loops use this admission boundary for every hop.
+    // The test transport seam is private and cannot be selected by a page or caller.
+    private interface HopTransport {
+        Response send(URI uri,long deadline,Cancel cancel,Resource resource) throws IOException;
+    }
+    private static Response fetchOne(URI uri,long deadline,Cancel cancel,Resource resource,HopTransport transport) throws IOException {
+        if(trackerBlocked(uri))throw new Refused("Tracker blocked.");
+        return transport.send(uri,deadline,cancel,resource);
+    }
+    private static Response sendOne(URI uri,long deadline,Cancel cancel,Resource resource) throws IOException {
         InetAddress[] ips=resolve(uri.getHost(),deadline,cancel);IOException failure=null;
         for(InetAddress ip:ips){
             cancel.check();Socket raw=new Socket(Proxy.NO_PROXY);cancel.bind(raw);
@@ -165,8 +192,7 @@ final class SafeHttps {
                     params.setServerNames(Collections.singletonList(new SNIHostName(uri.getHost())));ArrayList<String> modern=new ArrayList<>();for(String protocol:tls.getSupportedProtocols())if(protocol.equals("TLSv1.3")||protocol.equals("TLSv1.2"))modern.add(protocol);if(modern.isEmpty())throw new SSLException("Modern TLS unavailable.");params.setProtocols(modern.toArray(new String[0]));tls.setSSLParameters(params);if(!"HTTPS".equals(tls.getSSLParameters().getEndpointIdentificationAlgorithm()))throw new SSLException("HTTPS endpoint verification unavailable.");
                     tls.setSoTimeout(remaining(deadline));tls.startHandshake();cancel.check();remaining(deadline);
                     // HTTPS endpoint identification runs during startHandshake with the platform trust managers.
-                    String target=uri.getRawPath()+(uri.getRawQuery()==null?"":"?"+uri.getRawQuery());
-                    String request="GET "+target+" HTTP/1.1\r\nHost: "+uri.getHost()+"\r\nUser-Agent: SpaceBrowser-Android/0.1\r\nAccept: "+(resource==Resource.CSS?"text/css":resource==Resource.IMAGE?"image/png, image/jpeg, image/webp":"text/html, text/plain;q=0.9")+"\r\nAccept-Encoding: "+(resource==Resource.IMAGE?"identity":"gzip, identity")+"\r\nConnection: close\r\n\r\n";
+                    String request=requestText(uri,resource);
                     tls.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));tls.getOutputStream().flush();
                     return response(new BufferedInputStream(tls.getInputStream(),8192),deadline,cancel,resource);
                 }
@@ -174,6 +200,10 @@ final class SafeHttps {
             finally{try{raw.close();}catch(IOException ignored){}cancel.clear(raw);}
         }
         throw new IOException("Public HTTPS connection failed.",failure);
+    }
+    private static String requestText(URI uri,Resource resource) {
+        String target=uri.getRawPath()+(uri.getRawQuery()==null?"":"?"+uri.getRawQuery());
+        return "GET "+target+" HTTP/1.1\r\nHost: "+uri.getHost()+"\r\nUser-Agent: SpaceBrowser-Android/0.1\r\nAccept: "+(resource==Resource.CSS?"text/css":resource==Resource.IMAGE?"image/png, image/jpeg, image/webp":"text/html, text/plain;q=0.9")+"\r\nAccept-Encoding: "+(resource==Resource.IMAGE?"identity":"gzip, identity")+"\r\nConnection: close\r\n\r\n";
     }
     private static final class Response {
         final String redirect,type,encoding;final byte[] body;final boolean csp;
@@ -215,4 +245,79 @@ final class SafeHttps {
     static Document testResponse(URI uri,byte[] wire) throws IOException {return decode(uri,response(new ByteArrayInputStream(wire),System.nanoTime()+TimeUnit.SECONDS.toNanos(5),new Cancel(),Resource.PAGE));}
     static byte[] testCssResponse(byte[] wire) throws IOException {return decodeText(response(new ByteArrayInputStream(wire),System.nanoTime()+TimeUnit.SECONDS.toNanos(5),new Cancel(),Resource.CSS),MAX_CSS);}
     static Image testImageResponse(byte[] wire)throws IOException{return image(response(new ByteArrayInputStream(wire),System.nanoTime()+TimeUnit.SECONDS.toNanos(5),new Cancel(),Resource.IMAGE));}
+    // Runs only when the existing standalone JVM test explicitly calls it.
+    // Fixed inert responses exercise the real page/CSS/image redirect loops;
+    // no actual DNS, socket, HTTP or tracker request can occur in this fixture.
+    static void testTrackerProtection() throws IOException {
+        final int[] calls={0};
+        HopTransport harmless=(uri,deadline,cancel,resource)->{
+            calls[0]++;
+            String request=requestText(uri,resource).toLowerCase(Locale.ROOT);
+            if(request.contains("\r\ncookie:")||request.contains("\r\nauthorization:")||
+                    request.contains("\r\nreferer:"))throw new AssertionError("ambient ID header");
+            if(resource==Resource.CSS)return new Response(null,"text/css",null,new byte[]{'x','{','}'},false);
+            if(resource==Resource.IMAGE)return new Response(null,"image/png",null,new byte[]{1},false);
+            return new Response(null,"text/html",null,new byte[]{'<','p','>'},false);
+        };
+        for(String url:new String[]{
+                "https://google-analytics.com/collect?client_id=synthetic-secret",
+                "https://WWW.GOOGLE-ANALYTICS.COM/pixel.png",
+                "https://region1.google-analytics.com/style.css",
+                "https://api.mixpanel.com/track","https://api-js.mixpanel.com/track",
+                "https://api-eu.mixpanel.com/track","https://api-in.mixpanel.com/track"}){
+            URI target=address(url);
+            calls[0]=0;
+            expectTracker(()->fetch(target,new Cancel(),harmless));
+            expectTracker(()->fetchCss(target,"/style.css",cssDeadline(),new Cancel(),harmless));
+            expectTracker(()->fetchImage(target,"/pixel.png",cssDeadline(),new Cancel(),harmless));
+            if(calls[0]!=0)throw new AssertionError("denied resource entered DNS/TCP/HTTP transport");
+        }
+        try{address("https://www.google-analytics.com./collect");throw new AssertionError("trailing dot accepted");}
+        catch(Refused expected){/* Existing DNS host policy remains strict. */}
+        URI start=address("https://example.com/start");
+        calls[0]=0;
+        HopTransport redirecting=(uri,deadline,cancel,resource)->{
+            calls[0]++;
+            return new Response(uri.equals(start)?"/next":"https://google-analytics.com/pixel.png?client_id=synthetic-secret",null,null,null,false);
+        };
+        expectTracker(()->fetch(start,new Cancel(),redirecting));
+        if(calls[0]!=2)throw new AssertionError("blocked third hop entered transport");
+        calls[0]=0;
+        HopTransport cookieRedirect=(uri,deadline,cancel,resource)->{
+            if(uri.equals(start)){
+                calls[0]++;
+                byte[] wire="HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: id=synthetic-secret\r\nContent-Length: 0\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+                return response(new ByteArrayInputStream(wire),deadline,cancel,resource);
+            }
+            return harmless.send(uri,deadline,cancel,resource);
+        };
+        fetch(start,new Cancel(),cookieRedirect);
+        if(calls[0]!=2)throw new AssertionError("allowed redirect did not use two hops");
+        HopTransport resourceRedirect=(uri,deadline,cancel,resource)->{
+            calls[0]++;
+            return new Response("https://google-analytics.com/pixel.png",null,null,null,false);
+        };
+        calls[0]=0;
+        try{fetchCss(start,"/style.css",cssDeadline(),new Cancel(),resourceRedirect);throw new AssertionError("CSS cross-origin redirect accepted");}
+        catch(Refused expected){if(!"Cross-origin stylesheet refused.".equals(expected.getMessage()))throw expected;}
+        try{fetchImage(start,"/pixel.png",cssDeadline(),new Cancel(),resourceRedirect);throw new AssertionError("image cross-origin redirect accepted");}
+        catch(Refused expected){if(!"Cross-origin image refused.".equals(expected.getMessage()))throw expected;}
+        if(calls[0]!=2)throw new AssertionError("cross-origin resource entered next transport");
+        for(String url:new String[]{"https://google-analytics.com.example.com/style.css",
+                "https://notgoogle-analytics.com/logo.png","https://api.mixpanel.com.example.com/pixel.png",
+                "https://analytics.google.com/analytics/web/","https://fonts.gstatic.com/font.woff2",
+                "https://example.com/google-analytics.com?client_id=synthetic"}){
+            calls[0]=0;URI allowed=address(url);
+            fetch(allowed,new Cancel(),harmless);
+            fetchCss(allowed,"/style.css",cssDeadline(),new Cancel(),harmless);
+            fetchImage(allowed,"/image.png",cssDeadline(),new Cancel(),harmless);
+            if(calls[0]!=3)throw new AssertionError("unlisted same-origin asset refused");
+        }
+    }
+    private interface InertCheck {void run() throws IOException;}
+    private static void expectTracker(InertCheck check) throws IOException {
+        try{check.run();throw new AssertionError("tracker request accepted");}
+        catch(Refused expected){if(!"Tracker blocked.".equals(expected.getMessage()))throw expected;}
+    }
+
 }
