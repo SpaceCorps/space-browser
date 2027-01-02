@@ -334,11 +334,7 @@ fn compound_selector(
     }
     Ok(Some(compound))
 }
-fn one(
-    t: &[Token],
-    b: &Budget,
-    extra_simple_count: usize,
-) -> Result<Option<Selector>, Error> {
+fn one(t: &[Token], b: &Budget, extra_simple_count: usize) -> Result<Option<Selector>, Error> {
     let mut c = Cursor { t: trim(t), i: 0 };
     let mut parts = Vec::new();
     let mut combinators = Vec::new();
@@ -1312,11 +1308,17 @@ mod inert_pseudo_tests {
         );
         let styles = css::compute(&doc, &[], css::Limits::default()).unwrap();
         let owner = doc.first_element("article").unwrap();
-        assert_eq!(styles.get(owner, css::Property::BoxSizing), Some("border-box"));
+        assert_eq!(
+            styles.get(owner, css::Property::BoxSizing),
+            Some("border-box")
+        );
         let list = layout::layout(
             &doc,
             &styles,
-            layout::Viewport { width: 411, height: 587 },
+            layout::Viewport {
+                width: 411,
+                height: 587,
+            },
             layout::Limits::default(),
         )
         .unwrap();
@@ -1335,12 +1337,21 @@ mod inert_pseudo_tests {
         let control_list = layout::layout(
             &control,
             &control_styles,
-            layout::Viewport { width: 411, height: 587 },
+            layout::Viewport {
+                width: 411,
+                height: 587,
+            },
             layout::Limits::default(),
         )
         .unwrap();
         assert_eq!(
-            control_list.commands().iter().find(|c| c.kind == red).unwrap().rect.width,
+            control_list
+                .commands()
+                .iter()
+                .find(|c| c.kind == red)
+                .unwrap()
+                .rect
+                .width,
             120
         );
     }
@@ -1381,7 +1392,10 @@ mod inert_pseudo_tests {
         })
         .unwrap();
         let tokens = css::syntax::lex("p, q::before, q::after", &mut b).unwrap();
-        assert!(matches!(parse_list(&tokens, &mut b), Err(Error::Limit("selectors"))));
+        assert!(matches!(
+            parse_list(&tokens, &mut b),
+            Err(Error::Limit("selectors"))
+        ));
 
         let mut b = Budget::new(css::Limits {
             max_simple_selectors: 1,
@@ -1433,9 +1447,7 @@ mod inert_pseudo_tests {
             let fill = list
                 .commands()
                 .iter()
-                .find(|c| {
-                    c.node == card && c.kind == layout::DrawKind::Fill(layout::Color::WHITE)
-                })
+                .find(|c| c.node == card && c.kind == layout::DrawKind::Fill(layout::Color::WHITE))
                 .unwrap();
             measurements.push((
                 fill.rect.width,
@@ -1447,7 +1459,10 @@ mod inert_pseudo_tests {
         }
         assert_eq!(
             measurements,
-            [(338, "content-box".to_owned()), (300, "border-box".to_owned())]
+            [
+                (338, "content-box".to_owned()),
+                (300, "border-box".to_owned())
+            ]
         );
     }
 }
