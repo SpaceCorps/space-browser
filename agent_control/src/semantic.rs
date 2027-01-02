@@ -143,3 +143,155 @@ fn row(n: &SemanticNode) -> Value {
         "states":{"disabled":s.disabled,"focusable":s.focusable,"tabbable":s.tabbable,"checked":checked,"selected":s.selected,"expanded":s.expanded,"readonly":s.readonly,"protected":s.protected,"level":s.level},
         "bounds":n.bounds.map(|b| json!({"x":b.rect.x,"y":b.rect.y,"width":b.rect.width,"height":b.rect.height,"fragments":b.fragments}))})
 }
+
+#[cfg(test)]
+mod cache_policy_tests {
+    use super::*;
+    use crate::{Scopes, Session};
+    use space_browser::layout::Viewport;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn actual_semantic_policy_refusal_is_retained_and_navigation_clears_exact_view() {
+        // A shallow actual document with more semantic buttons than the
+        // semantic output cap, but well below Session's parse/style/layout
+        // caps. No network, script or private input.
+        let overflow = "<button aria-label=x></button>".repeat(MAX_NODES + 1);
+        let pages = BTreeMap::from([
+            ("overflow".into(), overflow.into_bytes()),
+            ("small".into(), b"<h1>Small approved fixture</h1>".to_vec()),
+        ]);
+        let mut session = Session::new(
+            pages,
+            "overflow",
+            Viewport {
+                width: 411,
+                height: 587,
+            },
+            Scopes {
+                scroll: false,
+                viewport: true,
+                navigate: true,
+            },
+        )
+        .unwrap();
+        session.enable_semantic_tree();
+        let initial = session.context();
+        let initial_scope = DocumentScope::new("local:overflow", 1, session.generation).unwrap();
+        let initial_revision = session.revision;
+
+        // Prove the actual reason, rather than accepting an unrelated parser,
+        // CSS, layout or accessibility failure as a successful cap test.
+        let direct = ax::snapshot(
+            initial_scope.clone(),
+            &session.doc,
+            &session.style,
+            &session.paint,
+            session.scroll,
+            ax::Limits {
+                max_output_nodes: MAX_NODES,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(direct, Err(ax::Error::Limit("semantic nodes"))));
+        let read = |s: &mut Session, context: &Value| {
+            s.call(
+                "browser.semantic_tree",
+                &json!({"context":context,"offset":0,"limit":1}),
+            )
+        };
+        let cached_refusal = |s: &Session| {
+            let (scope, revision, result) = s.semantic.current.as_ref().unwrap();
+            assert_eq!(scope, &initial_scope);
+            assert_eq!(*revision, initial_revision);
+            assert_eq!(
+                result.as_ref().err().copied(),
+                Some("semantic snapshot refused by bounded policy")
+            );
+        };
+        assert!(session.semantic.current.is_none());
+        assert_eq!(
+            read(&mut session, &initial),
+            Err("semantic snapshot refused by bounded policy")
+        );
+        cached_refusal(&session);
+        assert_eq!(
+            read(&mut session, &initial),
+            Err("semantic snapshot refused by bounded policy")
+        );
+        assert_eq!(session.context(), initial);
+        cached_refusal(&session);
+
+        // A no-op viewport and refused navigation preserve the exact view
+        // and its stored refusal.
+        session
+            .call(
+                "browser.set_viewport",
+                &json!({"context":initial,"width":411,"height":587}),
+            )
+            .unwrap();
+        assert_eq!(session.context(), initial);
+        cached_refusal(&session);
+        assert!(
+            session
+                .call(
+                    "browser.navigate",
+                    &json!({"context":initial,"page":"not-approved"}),
+                )
+                .is_err()
+        );
+        assert_eq!(session.context(), initial);
+        cached_refusal(&session);
+
+        // A successful actual document change clears the old refusal even
+        // though the new view revision starts at the same numeric value.
+        let next = session
+            .call(
+                "browser.navigate",
+                &json!({"context":initial,"page":"small"}),
+            )
+            .unwrap()["context"]
+            .clone();
+        assert_ne!(next, initial);
+        assert_eq!(session.revision, initial_revision);
+        assert!(session.semantic.current.is_none());
+        assert!(read(&mut session, &initial).is_err());
+        assert!(session.semantic.current.is_none());
+        let visible = session
+            .call(
+                "browser.semantic_tree",
+                &json!({"context":next,"offset":0,"limit":128}),
+            )
+            .unwrap();
+        assert!(
+            visible["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "Small approved fixture")
+        );
+        let (scope, revision, result) = session.semantic.current.as_ref().unwrap();
+        assert_eq!(scope.origin(), "local:small");
+        assert_ne!(scope.navigation(), initial_scope.navigation());
+        assert_eq!(*revision, initial_revision);
+        assert!(result.is_ok());
+
+        let revisit = session
+            .call(
+                "browser.navigate",
+                &json!({"context":next,"page":"overflow"}),
+            )
+            .unwrap()["context"]
+            .clone();
+        assert!(session.semantic.current.is_none());
+        assert_eq!(
+            read(&mut session, &revisit),
+            Err("semantic snapshot refused by bounded policy")
+        );
+        let (scope, revision, result) = session.semantic.current.as_ref().unwrap();
+        assert_eq!(scope.origin(), "local:overflow");
+        assert_ne!(scope.navigation(), initial_scope.navigation());
+        assert_eq!(*revision, initial_revision);
+        assert!(result.is_err());
+    }
+}
