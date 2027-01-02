@@ -67,14 +67,40 @@ final class SafeHttps {
         if(address.length()>MAX_URL||!address.chars().allMatch(c->c>=33&&c<=126))throw new Refused("Address must be encoded HTTPS text.");
         try{return new URI(address).normalize();}catch(URISyntaxException e){throw new Refused("Invalid HTTPS address.");}
     }
-    // Independently selected measurement endpoints, shared policy with Rust network.
+    // BEGIN GENERATED TRACKER HOSTS (privacy/tracker-hosts.tsv)
+    private static final String[] TRACKER_EXACT = {
+        "api-eu.mixpanel.com",
+        "api-in.mixpanel.com",
+        "api-js.mixpanel.com",
+        "api.eu.amplitude.com",
+        "api.mixpanel.com",
+        "api.segment.io",
+        "api2.amplitude.com",
+        "browser-intake-ap1-datadoghq.com",
+        "browser-intake-ap2-datadoghq.com",
+        "browser-intake-datadoghq.com",
+        "browser-intake-datadoghq.eu",
+        "browser-intake-uk1-datadoghq.com",
+        "browser-intake-us3-datadoghq.com",
+        "browser-intake-us5-datadoghq.com",
+        "events.eu1.segmentapis.com",
+    };
+    private static final String[] TRACKER_SUFFIX = {
+        "google-analytics.com",
+    };
+    // END GENERATED TRACKER HOSTS
     // canonical() already accepts only lower-case, ordinary DNS names; a trailing
     // dot is refused there rather than rewritten. Never compare URL text or query.
     private static boolean trackerBlocked(URI uri) {
-        String host=uri.getHost();
-        return host.equals("google-analytics.com")||host.endsWith(".google-analytics.com")||
-                host.equals("api.mixpanel.com")||host.equals("api-js.mixpanel.com")||
-                host.equals("api-eu.mixpanel.com")||host.equals("api-in.mixpanel.com");
+        return trackerHostBlocked(uri.getHost());
+    }
+    private static boolean trackerHostBlocked(String host) {
+        if(Arrays.binarySearch(TRACKER_EXACT,host)>=0)return true;
+        for(String suffix:TRACKER_SUFFIX){
+            if(host.equals(suffix)||(host.length()>suffix.length()&&host.endsWith(suffix)&&
+                    host.charAt(host.length()-suffix.length()-1)=='.'))return true;
+        }
+        return false;
     }
     static boolean publicIp(InetAddress ip) {
         if(ip.isAnyLocalAddress()||ip.isLoopbackAddress()||ip.isLinkLocalAddress()||ip.isSiteLocalAddress()||ip.isMulticastAddress())return false;
@@ -249,6 +275,7 @@ final class SafeHttps {
     // Fixed inert responses exercise the real page/CSS/image redirect loops;
     // no actual DNS, socket, HTTP or tracker request can occur in this fixture.
     static void testTrackerProtection() throws IOException {
+        testTrackerMatcher();
         final int[] calls={0};
         HopTransport harmless=(uri,deadline,cancel,resource)->{
             calls[0]++;
@@ -264,7 +291,17 @@ final class SafeHttps {
                 "https://WWW.GOOGLE-ANALYTICS.COM/pixel.png",
                 "https://region1.google-analytics.com/style.css",
                 "https://api.mixpanel.com/track","https://api-js.mixpanel.com/track",
-                "https://api-eu.mixpanel.com/track","https://api-in.mixpanel.com/track"}){
+                "https://api-eu.mixpanel.com/track","https://api-in.mixpanel.com/track",
+                "https://api2.amplitude.com/2/httpapi","https://API2.AMPLITUDE.COM/2/httpapi",
+                "https://api.eu.amplitude.com/2/httpapi",
+                "https://api.segment.io/v1/track","https://events.eu1.segmentapis.com/v1/track",
+                "https://browser-intake-datadoghq.com/api/v2/rum",
+                "https://browser-intake-us3-datadoghq.com/api/v2/rum",
+                "https://browser-intake-us5-datadoghq.com/api/v2/rum",
+                "https://browser-intake-datadoghq.eu/api/v2/rum",
+                "https://browser-intake-ap1-datadoghq.com/api/v2/rum",
+                "https://browser-intake-ap2-datadoghq.com/api/v2/rum",
+                "https://browser-intake-uk1-datadoghq.com/api/v2/rum"}){
             URI target=address(url);
             calls[0]=0;
             expectTracker(()->fetch(target,new Cancel(),harmless));
@@ -272,16 +309,22 @@ final class SafeHttps {
             expectTracker(()->fetchImage(target,"/pixel.png",cssDeadline(),new Cancel(),harmless));
             if(calls[0]!=0)throw new AssertionError("denied resource entered DNS/TCP/HTTP transport");
         }
-        try{address("https://www.google-analytics.com./collect");throw new AssertionError("trailing dot accepted");}
-        catch(Refused expected){/* Existing DNS host policy remains strict. */}
+        for(String url:new String[]{"https://www.google-analytics.com./collect","https://api2.amplitude.com./2/httpapi"}){
+            try{address(url);throw new AssertionError("trailing dot accepted");}
+            catch(Refused expected){/* Existing DNS host policy remains strict. */}
+        }
         URI start=address("https://example.com/start");
-        calls[0]=0;
-        HopTransport redirecting=(uri,deadline,cancel,resource)->{
-            calls[0]++;
-            return new Response(uri.equals(start)?"/next":"https://google-analytics.com/pixel.png?client_id=synthetic-secret",null,null,null,false);
-        };
-        expectTracker(()->fetch(start,new Cancel(),redirecting));
-        if(calls[0]!=2)throw new AssertionError("blocked third hop entered transport");
+        for(String blocked:new String[]{"https://google-analytics.com/pixel.png?client_id=synthetic-secret",
+                "https://api2.amplitude.com/2/httpapi?client_id=synthetic-secret",
+                "https://browser-intake-datadoghq.eu/api/v2/rum"}){
+            calls[0]=0;
+            HopTransport redirecting=(uri,deadline,cancel,resource)->{
+                calls[0]++;
+                return new Response(uri.equals(start)?"/next":blocked,null,null,null,false);
+            };
+            expectTracker(()->fetch(start,new Cancel(),redirecting));
+            if(calls[0]!=2)throw new AssertionError("blocked third hop entered transport");
+        }
         calls[0]=0;
         HopTransport cookieRedirect=(uri,deadline,cancel,resource)->{
             if(uri.equals(start)){
@@ -305,7 +348,12 @@ final class SafeHttps {
         if(calls[0]!=2)throw new AssertionError("cross-origin resource entered next transport");
         for(String url:new String[]{"https://google-analytics.com.example.com/style.css",
                 "https://notgoogle-analytics.com/logo.png","https://api.mixpanel.com.example.com/pixel.png",
-                "https://analytics.google.com/analytics/web/","https://fonts.gstatic.com/font.woff2",
+                "https://analytics.google.com/analytics/web/","https://analytics.amplitude.com/",
+                "https://api.amplitude.com/","https://cdn.amplitude.com/style.css",
+                "https://app.datadoghq.com/","https://cdn.segment.com/image.png",
+                "https://sdk-configuration.browser-intake-datadoghq.com/config",
+                "https://browser-intake-datadoghq.com.example.com/pixel.png",
+                "https://child.api2.amplitude.com/image.png","https://fonts.gstatic.com/font.woff2",
                 "https://example.com/google-analytics.com?client_id=synthetic"}){
             calls[0]=0;URI allowed=address(url);
             fetch(allowed,new Cancel(),harmless);
@@ -313,6 +361,42 @@ final class SafeHttps {
             fetchImage(allowed,"/image.png",cssDeadline(),new Cancel(),harmless);
             if(calls[0]!=3)throw new AssertionError("unlisted same-origin asset refused");
         }
+    }
+
+    private static String repeated(char c,int n){
+        char[] chars=new char[n];Arrays.fill(chars,c);return new String(chars);
+    }
+    private static boolean referenceTracker(String host){
+        if(Arrays.asList(TRACKER_EXACT).contains(host))return true;
+        List<String> labels=Arrays.asList(host.split("\\."));
+        for(String suffix:TRACKER_SUFFIX){
+            List<String> zone=Arrays.asList(suffix.split("\\."));
+            if(labels.size()>=zone.size()&&labels.subList(labels.size()-zone.size(),labels.size()).equals(zone))return true;
+        }
+        return false;
+    }
+    private static void testTrackerMatcher(){
+        if(TRACKER_EXACT.length!=15||!Arrays.equals(TRACKER_SUFFIX,new String[]{"google-analytics.com"}))throw new AssertionError("tracker table count");
+        for(int i=1;i<TRACKER_EXACT.length;i++)if(TRACKER_EXACT[i-1].compareTo(TRACKER_EXACT[i])>=0)throw new AssertionError("unsorted tracker table");
+        String longHost=repeated('a',63)+"."+repeated('b',63)+"."+repeated('c',63)+"."+repeated('d',61);
+        if(longHost.length()!=253)throw new AssertionError("long fixture size");
+        List<String> corpus=new ArrayList<>(Arrays.asList(longHost,"analytics.amplitude.com",
+                "fonts.gstatic.com","google-analytics.com","x.y.google-analytics.com",
+                "google-analytics.com.example.com","evilgoogle-analytics.com"));
+        for(String host:TRACKER_EXACT)Collections.addAll(corpus,host,"x."+host,host+".example.com");
+        boolean[] expected=new boolean[corpus.size()];
+        for(int i=0;i<expected.length;i++)expected[i]=referenceTracker(corpus.get(i));
+        int denied=0;long start=System.nanoTime();
+        for(int i=0;i<100000;i++){
+            int at=i%corpus.size();boolean blocked=trackerHostBlocked(corpus.get(at));
+            if(blocked!=expected[at])throw new AssertionError("tracker matcher/reference mismatch");
+            if(blocked)denied++;
+        }
+        long elapsed=System.nanoTime()-start;int bytes=0;
+        for(String host:TRACKER_EXACT)bytes+=host.length();
+        for(String host:TRACKER_SUFFIX)bytes+=host.length();
+        if(denied!=32692||bytes!=386)throw new AssertionError("tracker matcher bounds");
+        System.out.println("synthetic tracker classifications=100000 denied="+denied+" host-string-bytes="+bytes+" elapsed-ns="+elapsed);
     }
     private interface InertCheck {void run() throws IOException;}
     private static void expectTracker(InertCheck check) throws IOException {

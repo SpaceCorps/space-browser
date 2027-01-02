@@ -1,0 +1,17 @@
+# Space Browser owned measurement-host rules v1: kind<TAB>host<TAB>evidence-id
+exact	api-eu.mixpanel.com	mixpanel
+exact	api-in.mixpanel.com	mixpanel
+exact	api-js.mixpanel.com	mixpanel
+exact	api.eu.amplitude.com	amplitude
+exact	api.mixpanel.com	mixpanel
+exact	api.segment.io	segment
+exact	api2.amplitude.com	amplitude
+exact	browser-intake-ap1-datadoghq.com	datadog
+exact	browser-intake-ap2-datadoghq.com	datadog
+exact	browser-intake-datadoghq.com	datadog
+exact	browser-intake-datadoghq.eu	datadog
+exact	browser-intake-uk1-datadoghq.com	datadog
+exact	browser-intake-us3-datadoghq.com	datadog
+exact	browser-intake-us5-datadoghq.com	datadog
+exact	events.eu1.segmentapis.com	segment
+suffix	google-analytics.com	google
