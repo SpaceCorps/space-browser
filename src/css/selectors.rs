@@ -29,6 +29,7 @@ enum Simple {
     FirstChild,
     LastChild,
     OnlyChild,
+    Not(Box<Compound>),
     Id(String),
     Class(String),
     Attribute {
@@ -42,6 +43,7 @@ enum Simple {
 struct Compound {
     tag: Option<String>,
     simples: Vec<Simple>,
+    has_negation: bool,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Selector {
@@ -63,32 +65,80 @@ impl Selector {
                     .saturating_mul(std::mem::size_of::<Combinator>()),
             );
         for part in &self.parts {
-            bytes = bytes
-                .saturating_add(part.tag.as_ref().map_or(0, String::capacity))
-                .saturating_add(
-                    part.simples
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Simple>()),
-                );
-            for simple in &part.simples {
-                bytes = bytes.saturating_add(match simple {
-                    Simple::Root | Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => 0,
-                    Simple::Id(s) | Simple::Class(s) => s.capacity(),
-                    Simple::Attribute { name, value, .. } => {
-                        name.capacity().saturating_add(value.capacity())
-                    }
-                });
-            }
+            bytes = bytes.saturating_add(part.retained_dynamic_bytes());
         }
         bytes
+    }
+}
+impl Compound {
+    fn retained_dynamic_bytes(&self) -> usize {
+        let mut bytes = self
+            .tag
+            .as_ref()
+            .map_or(0, String::capacity)
+            .saturating_add(
+                self.simples
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Simple>()),
+            );
+        for simple in &self.simples {
+            bytes = bytes.saturating_add(match simple {
+                Simple::Root | Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => 0,
+                Simple::Id(s) | Simple::Class(s) => s.capacity(),
+                Simple::Attribute { name, value, .. } => {
+                    name.capacity().saturating_add(value.capacity())
+                }
+                Simple::Not(inner) => {
+                    std::mem::size_of::<Compound>().saturating_add(inner.retained_dynamic_bytes())
+                }
+            });
+        }
+        bytes
+    }
+    fn needs_class_attributes(&self) -> bool {
+        self.simples.iter().any(|simple| match simple {
+            Simple::Class(_) => true,
+            Simple::Not(inner) => inner.needs_class_attributes(),
+            _ => false,
+        })
+    }
+    fn needs_siblings(&self) -> bool {
+        self.simples.iter().any(|simple| match simple {
+            Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => true,
+            Simple::Not(inner) => inner.needs_siblings(),
+            _ => false,
+        })
+    }
+}
+// Exact positive rightmost key proof; the parsed index stores it and the
+// cascade selects it only from the corresponding live-element map lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyProof {
+    Tag,
+    Id(usize),
+    Class(usize),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexKind {
+    Tag,
+    Id,
+    Class,
+}
+impl KeyProof {
+    pub(crate) fn kind(self) -> IndexKind {
+        match self {
+            Self::Tag => IndexKind::Tag,
+            Self::Id(_) => IndexKind::Id,
+            Self::Class(_) => IndexKind::Class,
+        }
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Key {
     Universal,
     Tag(String),
-    Id(String),
-    Class(String),
+    Id(String, usize),
+    Class(String, usize),
 }
 
 struct Cursor<'a> {
@@ -186,43 +236,72 @@ impl<'a> Cursor<'a> {
         })
     }
 }
-fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
-    let mut c = Cursor { t: trim(t), i: 0 };
-    let mut parts = Vec::new();
-    let mut combinators = Vec::new();
-    let mut specificity = Specificity::default();
-    let mut simple_count = 0usize;
-    loop {
-        let mut compound = Compound::default();
-        let mut valid = false;
-        if let Some(tag) = c.ident() {
-            compound.tag = Some(tag.to_ascii_lowercase());
-            specificity.2 = specificity.2.saturating_add(1);
-            valid = true;
-        } else if c.delim('*') {
-            valid = true;
+// Only the outer compound permits :not; recursive parsing is at most one level.
+fn compound_selector(
+    c: &mut Cursor<'_>,
+    b: &Budget,
+    specificity: &mut Specificity,
+    simple_count: &mut usize,
+    allow_not: bool,
+) -> Result<Option<Compound>, Error> {
+    let mut compound = Compound::default();
+    let mut valid = false;
+    if let Some(tag) = c.ident() {
+        compound.tag = Some(tag.to_ascii_lowercase());
+        specificity.2 = specificity.2.saturating_add(1);
+        valid = true;
+    } else if c.delim('*') {
+        valid = true;
+    }
+    if valid && !allow_not {
+        *simple_count += 1;
+        if *simple_count > b.limits.max_simple_selectors {
+            return Err(Error::Limit("simple selectors"));
         }
-        loop {
-            let simple = match c.peek().map(|t| &t.kind) {
-                Some(Kind::Hash(s, true)) => {
-                    let s = s.clone();
-                    c.next();
-                    specificity.0 = specificity.0.saturating_add(1);
-                    Simple::Id(s)
-                }
-                Some(Kind::Delim('.')) => {
-                    c.next();
-                    let Some(name) = c.ident() else {
+    }
+    loop {
+        let simple = match c.peek().map(|t| &t.kind) {
+            Some(Kind::Hash(s, true)) => {
+                let s = s.clone();
+                c.next();
+                specificity.0 = specificity.0.saturating_add(1);
+                Simple::Id(s)
+            }
+            Some(Kind::Delim('.')) => {
+                c.next();
+                let Some(name) = c.ident() else {
+                    return Ok(None);
+                };
+                specificity.1 = specificity.1.saturating_add(1);
+                Simple::Class(name)
+            }
+            Some(Kind::Colon) => {
+                c.next();
+                let Some(name) = c.ident() else {
+                    return Ok(None);
+                };
+                if name.eq_ignore_ascii_case("not") {
+                    // A functional pseudo must have its opening parenthesis immediately
+                    // after the name. Restrict its argument to exactly one compound.
+                    if !allow_not
+                        || c.peek().is_none_or(|t| t.start != c.t[c.i - 1].end)
+                        || !c.kind(&Kind::Lparen)
+                    {
+                        return Ok(None);
+                    }
+                    c.ws();
+                    let Some(inner) = compound_selector(c, b, specificity, simple_count, false)?
+                    else {
                         return Ok(None);
                     };
-                    specificity.1 = specificity.1.saturating_add(1);
-                    Simple::Class(name)
-                }
-                Some(Kind::Colon) => {
-                    c.next();
-                    let Some(name) = c.ident() else {
+                    c.ws();
+                    if !c.kind(&Kind::Rparen) {
                         return Ok(None);
-                    };
+                    }
+                    // :not contributes its argument's specificity only.
+                    compound.has_negation = true;
+                    Simple::Not(Box::new(inner))
+                } else {
                     specificity.1 = specificity.1.saturating_add(1);
                     match name.to_ascii_lowercase().as_str() {
                         "root" => Simple::Root,
@@ -232,26 +311,41 @@ fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
                         _ => return Ok(None),
                     }
                 }
-                Some(Kind::Lbracket) => {
-                    c.next();
-                    let Some(a) = c.attribute() else {
-                        return Ok(None);
-                    };
-                    specificity.1 = specificity.1.saturating_add(1);
-                    a
-                }
-                _ => break,
-            };
-            valid = true;
-            compound.simples.push(simple);
-            simple_count += 1;
-            if simple_count > b.limits.max_simple_selectors {
-                return Err(Error::Limit("simple selectors"));
             }
+            Some(Kind::Lbracket) => {
+                c.next();
+                let Some(a) = c.attribute() else {
+                    return Ok(None);
+                };
+                specificity.1 = specificity.1.saturating_add(1);
+                a
+            }
+            _ => break,
+        };
+        valid = true;
+        compound.simples.push(simple);
+        *simple_count += 1;
+        if *simple_count > b.limits.max_simple_selectors {
+            return Err(Error::Limit("simple selectors"));
         }
-        if !valid {
+    }
+    if !valid {
+        return Ok(None);
+    }
+    Ok(Some(compound))
+}
+fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
+    let mut c = Cursor { t: trim(t), i: 0 };
+    let mut parts = Vec::new();
+    let mut combinators = Vec::new();
+    let mut specificity = Specificity::default();
+    let mut simple_count = 0usize;
+    loop {
+        let Some(compound) =
+            compound_selector(&mut c, b, &mut specificity, &mut simple_count, true)?
+        else {
             return Ok(None);
-        }
+        };
         parts.push(compound);
         if parts.len() > b.limits.max_selector_parts {
             return Err(Error::Limit("selector parts"));
@@ -338,6 +432,39 @@ pub(crate) fn attribute<'a>(
         }
     }
     Ok(None)
+}
+// ID candidate lookup and inline style both need the first exact attribute.
+// Traverse the same immutable attribute list once rather than twice. Length
+// dispatch only compares bytes for one possible key; every visit and actual
+// name comparison is charged. The general selector attribute API is unchanged.
+pub(crate) fn cascade_id_style<'a>(
+    attrs: &'a [Attribute],
+    b: &mut Budget,
+) -> Result<(Option<&'a str>, Option<&'a str>), Error> {
+    let (mut id, mut style) = (None, None);
+    for a in attrs {
+        let n = a.name.len();
+        b.work(n.saturating_add(1))?;
+        match n {
+            2 if id.is_none() => {
+                b.work(2)?;
+                if a.name == "id" {
+                    id = Some(a.value.as_str());
+                }
+            }
+            5 if style.is_none() => {
+                b.work(5)?;
+                if a.name == "style" {
+                    style = Some(a.value.as_str());
+                }
+            }
+            _ => {}
+        }
+        if id.is_some() && style.is_some() {
+            break;
+        }
+    }
+    Ok((id, style))
 }
 fn eq(a: &[u8], v: &[u8], i: bool) -> bool {
     if i { a.eq_ignore_ascii_case(v) } else { a == v }
@@ -530,22 +657,37 @@ impl<'a> MatchContext<'a> {
     }
 }
 impl Compound {
-    fn matches(&self, ctx: &MatchContext<'_>, id: NodeId, b: &mut Budget) -> Result<bool, Error> {
+    fn matches(
+        &self,
+        ctx: &MatchContext<'_>,
+        id: NodeId,
+        known_key: Option<KeyProof>,
+        defer_negation: bool,
+        b: &mut Budget,
+    ) -> Result<bool, Error> {
         b.work(1)?;
         let doc = ctx.doc;
         let Some(NodeKind::Element { name, attributes }) = doc.node(id).map(|n| &n.kind) else {
             return Ok(false);
         };
         if let Some(tag) = &self.tag {
-            b.work(name.len().saturating_add(tag.len()))?;
-            if name != tag {
-                return Ok(false);
+            if known_key == Some(KeyProof::Tag) {
+                b.work(1)?;
+            } else {
+                b.work(name.len().saturating_add(tag.len()))?;
+                if name != tag {
+                    return Ok(false);
+                }
             }
         }
-        for simple in &self.simples {
+        for (slot, simple) in self.simples.iter().enumerate() {
             b.work(1)?;
             match simple {
                 Simple::Id(value) => {
+                    if known_key == Some(KeyProof::Id(slot)) {
+                        b.work(1)?;
+                        continue;
+                    }
                     let Some(a) = attribute(attributes, "id", b)? else {
                         return Ok(false);
                     };
@@ -575,7 +717,22 @@ impl Compound {
                         return Ok(false);
                     }
                 }
+                Simple::Not(inner) => {
+                    // The inner match charges the ordinary compound, attribute and
+                    // sibling work; errors must propagate, never become a negated match.
+                    if !defer_negation && inner.matches(ctx, id, None, false, b)? {
+                        return Ok(false);
+                    }
+                }
                 Simple::Class(value) => {
+                    // This exact positive slot was selected by Selector::key,
+                    // stored on its Indexed candidate and reached only from
+                    // the current element's exact case-sensitive class-map
+                    // lookup. No other slot (even a duplicate) is proven.
+                    if known_key == Some(KeyProof::Class(slot)) {
+                        b.work(1)?;
+                        continue;
+                    }
                     let Some(a) = ctx.class_attribute(id, b)? else {
                         return Ok(false);
                     };
@@ -611,6 +768,22 @@ impl Compound {
         }
         Ok(true)
     }
+    fn matches_deferred_negations(
+        &self,
+        ctx: &MatchContext<'_>,
+        id: NodeId,
+        b: &mut Budget,
+    ) -> Result<bool, Error> {
+        for simple in &self.simples {
+            b.work(1)?;
+            if let Simple::Not(inner) = simple
+                && inner.matches(ctx, id, None, false, b)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 fn parent(doc: &Document, id: NodeId) -> Option<NodeId> {
     let p = doc.node(id)?.parent?;
@@ -618,42 +791,33 @@ fn parent(doc: &Document, id: NodeId) -> Option<NodeId> {
 }
 impl Selector {
     pub(crate) fn needs_class_attributes(&self) -> bool {
-        self.parts
-            .iter()
-            .any(|part| part.simples.iter().any(|s| matches!(s, Simple::Class(_))))
+        self.parts.iter().any(Compound::needs_class_attributes)
     }
     pub(crate) fn needs_siblings(&self) -> bool {
         self.combinators
             .iter()
             .any(|c| matches!(c, Combinator::Adjacent | Combinator::Subsequent))
-            || self.parts.iter().any(|part| {
-                part.simples.iter().any(|s| {
-                    matches!(
-                        s,
-                        Simple::FirstChild | Simple::LastChild | Simple::OnlyChild
-                    )
-                })
-            })
+            || self.parts.iter().any(Compound::needs_siblings)
     }
     pub(crate) fn key(&self) -> Key {
         let c = self.parts.last().unwrap();
-        if let Some(id) = c.simples.iter().find_map(|s| {
+        if let Some((slot, id)) = c.simples.iter().enumerate().find_map(|(slot, s)| {
             if let Simple::Id(id) = s {
-                Some(id)
+                Some((slot, id))
             } else {
                 None
             }
         }) {
-            return Key::Id(id.clone());
+            return Key::Id(id.clone(), slot);
         }
-        if let Some(class) = c.simples.iter().find_map(|s| {
+        if let Some((slot, class)) = c.simples.iter().enumerate().find_map(|(slot, s)| {
             if let Simple::Class(class) = s {
-                Some(class)
+                Some((slot, class))
             } else {
                 None
             }
         }) {
-            return Key::Class(class.clone());
+            return Key::Class(class.clone(), slot);
         }
         if let Some(tag) = &c.tag {
             return Key::Tag(tag.clone());
@@ -666,35 +830,49 @@ impl Selector {
         id: NodeId,
         b: &mut Budget,
     ) -> Result<bool, Error> {
-        self.at(ctx, self.parts.len() - 1, id, b)
+        self.matches_indexed(ctx, id, None, b)
+    }
+    // A proof is available only in the cascade's current-element exact
+    // tag/ID/class candidate lookup, never in the trusted query API.
+    pub(crate) fn matches_indexed(
+        &self,
+        ctx: &MatchContext<'_>,
+        id: NodeId,
+        known_key: Option<KeyProof>,
+        b: &mut Budget,
+    ) -> Result<bool, Error> {
+        self.at(ctx, self.parts.len() - 1, id, known_key, b)
     }
     fn at(
         &self,
         ctx: &MatchContext<'_>,
         index: usize,
         id: NodeId,
+        known_key: Option<KeyProof>,
         b: &mut Budget,
     ) -> Result<bool, Error> {
         let doc = ctx.doc;
-        if !self.parts[index].matches(ctx, id, b)? {
+        let part = &self.parts[index];
+        let defer_negation = index > 0 && part.has_negation;
+        if !part.matches(ctx, id, known_key, defer_negation, b)? {
             return Ok(false);
         }
         if index == 0 {
             return Ok(true);
         }
-        match self.combinators[index - 1] {
+        let left = match self.combinators[index - 1] {
             Combinator::Child => {
                 if let Some(p) = parent(doc, id) {
-                    self.at(ctx, index - 1, p, b)
+                    self.at(ctx, index - 1, p, None, b)?
                 } else {
-                    Ok(false)
+                    false
                 }
             }
             Combinator::Adjacent => {
                 if let Some(p) = ctx.siblings.and_then(|s| s.previous(id)) {
-                    self.at(ctx, index - 1, p, b)
+                    self.at(ctx, index - 1, p, None, b)?
                 } else {
-                    Ok(false)
+                    false
                 }
             }
             Combinator::Subsequent => {
@@ -702,27 +880,35 @@ impl Selector {
                     return Ok(false);
                 };
                 let mut prev = siblings.previous(id);
+                let mut found = false;
                 while let Some(p) = prev {
                     b.work(1)?;
-                    if self.at(ctx, index - 1, p, b)? {
-                        return Ok(true);
+                    if self.at(ctx, index - 1, p, None, b)? {
+                        found = true;
+                        break;
                     }
                     prev = siblings.previous(p);
                 }
-                Ok(false)
+                found
             }
             Combinator::Descendant => {
                 let mut ancestor = parent(doc, id);
+                let mut found = false;
                 while let Some(p) = ancestor {
                     b.work(1)?;
-                    // Backtrack across matching ancestors: the nearest match may fail a prior child combinator.
-                    if self.at(ctx, index - 1, p, b)? {
-                        return Ok(true);
+                    if self.at(ctx, index - 1, p, None, b)? {
+                        found = true;
+                        break;
                     }
                     ancestor = parent(doc, p);
                 }
-                Ok(false)
+                found
             }
+        };
+        if left && defer_negation {
+            part.matches_deferred_negations(ctx, id, b)
+        } else {
+            Ok(left)
         }
     }
 }
@@ -851,5 +1037,196 @@ mod class_attribute_index_tests {
         )
         .unwrap();
         assert_eq!(style.get(id, super::super::Property::Color), Some("red"));
+    }
+}
+
+#[cfg(test)]
+mod indexed_proof_tests {
+    use super::*;
+    use crate::html::{self, ScanMode};
+
+    // Original eager, unproved traversal oracle. Only the internal test uses it.
+    fn eager(
+        selector: &Selector,
+        ctx: &MatchContext<'_>,
+        at: usize,
+        id: NodeId,
+        b: &mut Budget,
+    ) -> Result<bool, Error> {
+        if !selector.parts[at].matches(ctx, id, None, false, b)? {
+            return Ok(false);
+        }
+        if at == 0 {
+            return Ok(true);
+        }
+        match selector.combinators[at - 1] {
+            Combinator::Child => match parent(ctx.doc, id) {
+                Some(p) => eager(selector, ctx, at - 1, p, b),
+                None => Ok(false),
+            },
+            Combinator::Adjacent => match ctx.siblings.and_then(|s| s.previous(id)) {
+                Some(p) => eager(selector, ctx, at - 1, p, b),
+                None => Ok(false),
+            },
+            Combinator::Descendant | Combinator::Subsequent => {
+                let descendant = selector.combinators[at - 1] == Combinator::Descendant;
+                let step = |id| {
+                    if descendant {
+                        parent(ctx.doc, id)
+                    } else {
+                        ctx.siblings.and_then(|s| s.previous(id))
+                    }
+                };
+                let mut next = step(id);
+                while let Some(p) = next {
+                    b.work(1)?;
+                    if eager(selector, ctx, at - 1, p, b)? {
+                        return Ok(true);
+                    }
+                    next = step(p);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    #[test]
+    fn exact_live_positive_key_and_deferred_negation_match_eager_oracle() {
+        let doc=html::parse(b"<main class='root'><section class='parent skip'><section class=parent><p id=a class='hit other hit' data-x=off>A</p><!--gap--><p id=b CLASS='hit other' class='bad' data-x=ON>B</p><p id=c class='HIT other'>C</p><p id=d class=other>D</p><p id=e class='hit other skip'>E</p></section></section><p id=f class='hit other'>F</p></main>",html::Limits::default(),ScanMode::Auto).unwrap();
+        let mut b = Budget::new(super::super::Limits::default()).unwrap();
+        let siblings = SiblingIndex::build(&doc, &mut b).unwrap();
+        let class = ClassAttributeIndex::build(&doc, &mut b).unwrap().unwrap();
+        let ctx = MatchContext {
+            doc: &doc,
+            siblings: Some(&siblings),
+            class_attributes: Some(&class),
+        };
+        for source in [
+            ".hit.hit.other:not(.skip)",
+            ".hit:not(.other[data-x=ON i])",
+            ".root > .parent:not(.skip) .hit.other",
+            ".root .parent:not(.skip) .hit:not(.skip)",
+            ".root .parent > .hit:not(.skip):not([data-x=on i])",
+            ".hit:not([data-x=off]) + .hit.other",
+            ".hit:not([data-x=on i]) ~ .hit:not(.skip)",
+            ".parent:not(.skip) > .hit:not(:first-child)",
+            ":not(.parent) > p.hit",
+            "#a.hit:not(.skip)",
+            "#a#a:not(.skip)",
+            "#a#b:not(.skip)",
+            "p:not(.skip)[data-x=off]",
+            ".parent p:not(.skip)",
+            "p:not(.skip)",
+            ".missing .hit:not([data-x*=off])",
+        ] {
+            let tokens = super::super::syntax::lex(source, &mut b).unwrap();
+            let list = parse_list(&tokens, &mut b).unwrap().unwrap();
+            let selector = &list[0];
+            for (i, node) in doc.nodes().iter().enumerate() {
+                if !matches!(node.kind, NodeKind::Element { .. }) {
+                    continue;
+                }
+                let id = NodeId::from_index(i as u32).unwrap();
+                let expected = eager(selector, &ctx, selector.parts.len() - 1, id, &mut b).unwrap();
+                let unproved = selector.matches(&ctx, id, &mut b).unwrap();
+                assert_eq!(unproved, expected, "unproved {source} {id:?}");
+                let proof = match selector.key() {
+                    Key::Class(key, slot) => {
+                        let actual = ctx.class_attribute(id, &mut b).unwrap().unwrap_or("");
+                        let mut proven = false;
+                        for token in classes(actual) {
+                            if token == key {
+                                proven = true;
+                                assert_eq!(
+                                    selector
+                                        .matches_indexed(
+                                            &ctx,
+                                            id,
+                                            Some(KeyProof::Class(slot)),
+                                            &mut b
+                                        )
+                                        .unwrap(),
+                                    expected,
+                                    "class proof {source} {id:?}"
+                                );
+                            }
+                        }
+                        proven.then_some(KeyProof::Class(slot))
+                    }
+                    Key::Id(key, slot) => {
+                        let NodeKind::Element { attributes, .. } = &node.kind else {
+                            unreachable!()
+                        };
+                        (attribute(attributes, "id", &mut b).unwrap() == Some(key.as_str()))
+                            .then_some(KeyProof::Id(slot))
+                    }
+                    Key::Tag(key) => {
+                        let NodeKind::Element { name, .. } = &node.kind else {
+                            unreachable!()
+                        };
+                        (name == &key).then_some(KeyProof::Tag)
+                    }
+                    Key::Universal => continue,
+                };
+                if let Some(proof) = proof {
+                    assert_eq!(
+                        selector
+                            .matches_indexed(&ctx, id, Some(proof), &mut b)
+                            .unwrap(),
+                        expected,
+                        "exact proof {source} {id:?}"
+                    );
+                } else {
+                    assert!(!expected, "mismatched key {source} {id:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_attribute_scan_matches_original_first_exact_values_and_limits() {
+        let doc = html::parse(
+            b"<p id=first style='color:red' class=a>Text</p>",
+            html::Limits::default(),
+            ScanMode::Auto,
+        )
+        .unwrap();
+        let NodeKind::Element { attributes, .. } =
+            &doc.node(doc.first_element("p").unwrap()).unwrap().kind
+        else {
+            panic!("element")
+        };
+        let mut attrs = attributes.clone();
+        let mut second = attrs[0].clone();
+        second.name = "id".into();
+        second.value = "second".into();
+        attrs.push(second.clone());
+        second.name = "style".into();
+        second.value = "color:blue".into();
+        attrs.push(second.clone());
+        second.name = "ID".into();
+        second.value = "upper".into();
+        attrs.insert(0, second);
+        for sequence in [&attrs[..], &attrs[2..], &attrs[0..1], &[][..]] {
+            let mut reference = Budget::new(super::super::Limits::default()).unwrap();
+            let expected = (
+                attribute(sequence, "id", &mut reference).unwrap(),
+                attribute(sequence, "style", &mut reference).unwrap(),
+            );
+            let mut optimized = Budget::new(super::super::Limits::default()).unwrap();
+            assert_eq!(
+                cascade_id_style(sequence, &mut optimized).unwrap(),
+                expected
+            );
+        }
+        let mut tiny = Budget::new(super::super::Limits {
+            max_match_work: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            cascade_id_style(&attrs, &mut tiny),
+            Err(Error::Limit("selector/cascade work"))
+        );
     }
 }

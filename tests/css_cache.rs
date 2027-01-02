@@ -489,3 +489,24 @@ fn viewport_cache_linked_miss_hit_bypass_and_work_caps_preserve_exact_results() 
     assert_eq!(tiny.stats().bypasses, 1);
     assert_eq!(tiny.stats().entries, 0);
 }
+
+#[test]
+fn flat_negation_cache_has_exact_inner_cost_and_fresh_document_context() {
+    let a = doc("<section><p class=skip>One</p><p>Two</p></section>");
+    let b = doc("<section><p>One</p><p class=skip>Two</p></section>");
+    let extras = ["p:not(.skip):not(:first-child){color:red}p:not([data-hidden]){padding:7px}"];
+    let lim = css::Limits::default();
+    let sc = scope(
+        "local:fixture",
+        "local:fixture",
+        "negative-selector-fixture",
+    );
+    let mut cache = AuthorSheetCache::default();
+    for d in [&a, &b, &a] {
+        let reference = css::compute(d, &extras, lim).unwrap();
+        let got = cache.compute(&sc, d, &extras, lim, None).unwrap();
+        same(d, &reference, &got);
+    }
+    assert_eq!(cache.stats().hits, 2);
+    assert!(cache.stats().retained_cost > cache.stats().retained_source_bytes);
+}
