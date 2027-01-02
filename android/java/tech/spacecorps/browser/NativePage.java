@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.LinearGradient;
@@ -62,7 +63,7 @@ final class NativePage {
             if (kind<1||kind>5||x< -MAX_EXTENT||x>MAX_EXTENT||y< -MAX_EXTENT||y>MAX_EXTENT||width<0||width>MAX_EXTENT||height<0||height>MAX_EXTENT||size<0||size>512||destination<0||destination>linkCount||length<0||length>(kind==5?GradientWire.MAX_DESCRIPTOR+GradientWire.MAX_TEXT:4096)||length>bytes.remaining()||((kind==2||kind==5)&&size==0)||(kind==5&&(width==0||height==0))||(kind==4&&(size!=0||width==0||height==0))) throw new IllegalArgumentException("Invalid paint command");
             int contentLength=length;
             imageFit=kind==4?PaintHeader.ImageFit.read(bytes,version,length,SafeHttps.MAX_URL):null;
-            if(kind==4&&version==PaintHeader.VERSION)contentLength-=PaintHeader.ImageFit.BYTES;
+            if(kind==4&&version>=PaintHeader.IMAGE_FIT_VERSION)contentLength-=PaintHeader.ImageFit.BYTES;
             LinearGradient shader=null;
             if(kind==5){
                 if(color!=0xffffffff)throw new IllegalArgumentException("Invalid gradient color");
@@ -119,7 +120,8 @@ final class NativePage {
         final List<Integer> imageIndices;
         final List<String> destinations;
         final boolean basicStyle,baseRestricted,positioningFallback,inlineFallback,gradientFallback;
-        final int linkedApplied;
+        final int linkedApplied,roundedCount;
+        private final Path[] rounded;
         Frame(byte[] packet, int expectedPage, int expectedWidth, int expectedHeight) {
             if(packet==null||packet.length<PaintHeader.BYTES||packet.length>MAX_PACKET) throw new IllegalArgumentException("No supported Rust page content or preview limit exceeded.");
             ByteBuffer bytes=ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
@@ -132,6 +134,22 @@ final class NativePage {
             ArrayList<Integer> imageIds=new ArrayList<>();int gradients=0;for(int i=0;i<count;i++) { if(bytes.remaining()<36) throw new IllegalArgumentException("Truncated paint packet"); if(bytes.getInt(bytes.position())==5&&gradients>=MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit"); Command c=new Command(bytes,linkCount,header.version);if(c.kind==4){if(page!=REMOTE||imageIds.size()>=MAX_IMAGES)throw new IllegalArgumentException("Invalid image candidate count");imageIds.add(i);}if(c.kind==5&&++gradients>MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit");list.add(c); }
             ArrayList<String> links=new ArrayList<>(linkCount);
             for(int i=0;i<linkCount;i++){if(bytes.remaining()<4)throw new IllegalArgumentException("Truncated link table");int n=bytes.getInt();if(n<1||n>SafeHttps.MAX_URL||n>bytes.remaining())throw new IllegalArgumentException("Invalid link length");byte[] data=new byte[n];bytes.get(data);links.add(new String(data,StandardCharsets.UTF_8));}
+            if(header.version==PaintHeader.VERSION){
+                roundedCount=PaintHeader.RoundedFill.count(bytes,count);
+                rounded=new Path[count];
+                int previous=-1;
+                for(int i=0;i<roundedCount;i++){
+                    int index=bytes.getInt();
+                    if(index<=previous||index>=count)throw new IllegalArgumentException("Invalid rounded index");
+                    Command c=list.get(index);
+                    if(c.kind!=1||c.size!=0||!c.text.isEmpty())throw new IllegalArgumentException("Invalid rounded fill command");
+                    float[] radii=PaintHeader.RoundedFill.radii(bytes,c.width,c.height);
+                    Path path=new Path();
+                    path.addRoundRect(new RectF(c.x,c.y,c.x+c.width,c.y+c.height),radii,Path.Direction.CW);
+                    rounded[index]=path;
+                    previous=index;
+                }
+            }else{roundedCount=0;rounded=null;}
             if(bytes.hasRemaining()) throw new IllegalArgumentException("Trailing paint data");
             // Rust emitted only proven eligible resources. Independently refuse
             // any later intersecting paint command before considering viewport
@@ -139,6 +157,12 @@ final class NativePage {
             ArrayList<Integer> unobscured=new ArrayList<>(imageIds.size());
             for(int index:imageIds){Command c=list.get(index);boolean clear=true;for(int j=index+1;j<list.size();j++){Command q=list.get(j);if(ImageRetention.overlaps(c.x,c.y,c.width,c.height,q.x,q.y,q.width,q.height)){clear=false;break;}}if(clear)unobscured.add(index);}
             commands=Collections.unmodifiableList(list);imageIndices=Collections.unmodifiableList(unobscured);destinations=Collections.unmodifiableList(links);
+        }
+        void drawSolid(int index,Canvas canvas,Paint paint){
+            Command c=commands.get(index);
+            Path path=rounded==null?null:rounded[index];
+            if(path==null){canvas.drawRect(c.x,c.y,c.x+c.width,c.y+c.height,paint);return;}
+            canvas.drawPath(path,paint);
         }
         String destination(int id){return id>=1&&id<=destinations.size()?destinations.get(id-1):null;}
     }

@@ -62,3 +62,20 @@ The shared comparison-length subset (`min/max/clamp`) feeds actual box dimension
 ### Preserved segment breaks with pre-line
 
 The existing author white-space:pre-line value now uses normal space/tab collapse and wrapping while preserving LF/CRLF segment breaks in the actual display list. Both scalar fallback and host-measured text use the same allocation-free segment iterator and existing page, text, draw and measurement limits. A blank intervening line consumes the actual line height; a trailing break does not invent an extra painted line. Single-line bounded inline atoms and intrinsic widths remain eligible; real preserved breaks refuse that single-line shortcut. Full CSS Text Unicode segment-break processing, complex line breaking and cross-node shaping are still outside this subset.
+
+### Bounded visual ASCII text casing
+
+The author cascade supports inherited `text-transform: uppercase`,
+`lowercase` and `none`. For example the company homepage author stylesheet
+([site.css exact source](https://github.com/SpaceCorps/spacecorps.github.io/blob/f02d14cbed4acf8aa2d9d3f05473d0366d3eb466/src/styles/site.css),
+reviewed blob `c1e4c397308a9e05793aec32fe4e8ff77f9332d1`) uses uppercase
+for eyebrow, tag and footer labels. The same byte-preserving ASCII projection
+feeds ordinary flow, host measurement, inline/flex intrinsic sizing and
+display strings. Original document text, URLs, input/control contents and
+the conservative contenteditable subtree are untouched. Non-ASCII bytes remain
+unchanged; no Unicode or language-specific casing, capitalize, full-width or
+other text-transform grammar is claimed. Text fragments above 4,096 bytes
+keep their original text; the layout also bounds cumulative copy/case work
+to 32 MiB and rejects exhausted work instead of measuring and painting
+different text. This is a static text-display improvement, not a live-site
+pixel-equivalence or performance claim.
