@@ -190,3 +190,69 @@ pub(crate) fn recognized_track_list(s: &str) -> bool {
             }
         })
 }
+
+// Sparse row-major auto-placement only: no explicit line positions, names,
+// row spanning, dense placement or implicit track creation. The cascade
+// already recognizes a wider grid-line grammar; unsupported winners stay
+// visible to this preflight rather than being silently reinterpreted.
+pub(crate) fn auto_column_span(
+    start: Option<&str>,
+    end: Option<&str>,
+    columns: usize,
+) -> Option<usize> {
+    if !(1..=MAX_COLUMNS).contains(&columns) {
+        return None;
+    }
+    let value = match (start.unwrap_or("auto"), end.unwrap_or("auto")) {
+        ("auto", "auto") => return Some(1),
+        (value, "auto") | ("auto", value) => value,
+        _ => return None,
+    };
+    if value.len() > 32 {
+        return None;
+    }
+    let mut parts = value.split_ascii_whitespace();
+    if parts.next()? != "span" {
+        return None;
+    }
+    let digits = parts.next()?;
+    if parts.next().is_some()
+        || digits.is_empty()
+        || digits.len() > 2
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let count = digits.parse::<usize>().ok()?;
+    (1..=columns).contains(&count).then_some(count)
+}
+
+#[cfg(test)]
+mod column_span_tests {
+    use super::*;
+
+    #[test]
+    fn only_bounded_auto_column_spans_are_admitted() {
+        assert_eq!(auto_column_span(None, None, 12), Some(1));
+        assert_eq!(auto_column_span(Some("span 7"), Some("auto"), 12), Some(7));
+        assert_eq!(auto_column_span(Some("auto"), Some("span 12"), 12), Some(12));
+        assert_eq!(auto_column_span(Some("span 16"), None, 16), Some(16));
+        for value in [
+            "span 0",
+            "span -1",
+            "span 17",
+            "span 999999999",
+            "span 12 named",
+            "span named",
+            "7",
+            "1 span",
+            "named",
+        ] {
+            assert_eq!(auto_column_span(Some(value), None, 16), None, "{value}");
+        }
+        assert_eq!(auto_column_span(Some("span 2"), None, 1), None);
+        assert_eq!(auto_column_span(Some("span 2"), Some("span 3"), 12), None);
+        assert_eq!(auto_column_span(None, None, 0), None);
+        assert_eq!(auto_column_span(None, None, 17), None);
+    }
+}
