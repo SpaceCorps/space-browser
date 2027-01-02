@@ -16,9 +16,21 @@ and negative values are not supported. Percentages resolve per box axis;
 normalized radii use 1/256 CSS pixels. Analytic ellipse membership and 4×4
 sample coverage are allocation-free bounded reference operations.
 
-This module is not integrated into author style, display commands, host paint,
-hit testing, clipping, resource eligibility or fetching. Actual host integration
-must preserve rectangular resource/hit authority until independently reviewed,
-charge all 16 sample evaluations per affected pixel (or prove an equivalent
-bounded native mask path), and test actual pixels against known geometry and
-the real matched viewport. No full-browser fidelity or throughput claim.
+The modeled cascade now accepts this flat shorthand as one noninherited
+property with the existing CSS-wide/deferred-variable behavior. Independent
+corner longhands and unsupported syntax/units remain outside this subset.
+Only emitted borderless static solid block/atomic-inline backgrounds (not
+root/body, nonvisible overflow, image backgrounds, nondefault clip/opacity or
+positioned boxes) may receive optional rounded metadata. At most 4,096
+nondefault candidate checks, 256 candidate owners and a final 200,000-command
+scan; ambiguous duplicate Fill owners are excluded. Normalization uses the
+actual final translated box after layout. The bounded metadata arena is charged
+to remaining retained capacity; absence or refusal leaves the original command,
+text and geometry unchanged.
+
+Hosts do not yet use this metadata for paint. Hit testing, clipping, resource
+eligibility and fetching remain unchanged. Actual host integration must preserve
+rectangular resource/hit authority until independently reviewed, charge all 16
+sample evaluations per affected pixel (or prove an equivalent bounded native
+mask path), and test actual pixels against known geometry and the real matched
+viewport. No full-browser fidelity or throughput claim.
