@@ -1,6 +1,10 @@
 package tech.spacecorps.browser;
 
 import android.app.Instrumentation;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.content.Context;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -22,6 +26,8 @@ import java.io.InputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Arrays;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.security.MessageDigest;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -75,6 +81,50 @@ public final class DecoderInstrumentation extends Instrumentation {
             if(output!=null)for(ParcelFileDescriptor fd:output)DecodeWire.close(fd);
             if(registered)c.unbindService(link);
         }
+    }
+    /** Host Canvas proof with a fixed synthetic bitmap; no resource access. */
+    private static NativePage.Command imageCommand(int version,int mode,int px,int py){
+        byte[] url=new byte[]{47,97};
+        int extra=version==6?12:0;
+        ByteBuffer packet=ByteBuffer.allocate(40+36+extra+url.length).order(ByteOrder.LITTLE_ENDIAN);
+        for(int word:new int[]{PaintHeader.MAGIC,version,4,411,587,587,1,0,0,411,
+                4,10,10,8,4,0xffcbd5e1,0,0,extra+url.length})packet.putInt(word);
+        if(version==6)packet.putInt(mode).putInt(px).putInt(py);
+        packet.put(url);
+        NativePage.Frame frame=new NativePage.Frame(packet.array(),4,411,587);
+        require(frame.imageIndices.size()==1&&frame.imageIndices.get(0)==0,"Image candidate changed");
+        NativePage.Command cmd=frame.commands.get(0);
+        require(cmd.text.equals("/a")&&cmd.width==8&&cmd.height==4,"Image payload changed");
+        return cmd;
+    }
+    private static void actualImageFit(){
+        Bitmap source=Bitmap.createBitmap(2,2,Bitmap.Config.ARGB_8888);
+        Bitmap target=Bitmap.createBitmap(32,32,Bitmap.Config.ARGB_8888);
+        try{
+            source.setPixels(new int[]{Color.RED,Color.RED,Color.BLUE,Color.BLUE},0,2,0,0,2,2);
+            Canvas canvas=new Canvas(target);Paint paint=new Paint();paint.setFilterBitmap(true);
+            for(int[] fixture:new int[][]{{5,0,0,0},{6,0,1000000,1000000},{6,1,500000,500000},{6,2,0,0},{6,2,0,1000000}}){
+                NativePage.Command cmd=imageCommand(fixture[0],fixture[1],fixture[2],fixture[3]);
+                NativePage.ImagePaint fitted=NativePage.ImagePaint.create(source,cmd.x,cmd.y,cmd.width,cmd.height,cmd.imageFit);
+                canvas.drawColor(Color.WHITE);fitted.draw(canvas,paint);
+                require(target.getPixel(9,10)==Color.WHITE&&target.getPixel(18,13)==Color.WHITE,"Fit escaped box");
+                if(fixture[1]==1){
+                    require(target.getPixel(11,10)==Color.WHITE&&target.getPixel(12,10)==Color.RED
+                            &&target.getPixel(15,13)==Color.BLUE&&target.getPixel(16,13)==Color.WHITE,"Contain did not preserve real letterbox");
+                }else if(fixture[1]==2){
+                    int y=fixture[3]==0?10:13;
+                    require(target.getPixel(10,y)==(fixture[3]==0?Color.RED:Color.BLUE),"Cover position did not select source");
+                }else{
+                    require(target.getPixel(10,10)==Color.RED&&target.getPixel(17,13)==Color.BLUE,"Legacy/default fill changed");
+                }
+            }
+            NativePage.Command cmd=imageCommand(6,2,0,0);
+            NativePage.ImagePaint fitted=NativePage.ImagePaint.create(source,cmd.x,cmd.y,cmd.width,cmd.height,cmd.imageFit);
+            canvas.drawColor(Color.WHITE);int save=canvas.save();canvas.clipRect(13,10,15,12);fitted.draw(canvas,paint);canvas.restoreToCount(save);
+            require(target.getPixel(13,10)==Color.RED&&target.getPixel(12,10)==Color.WHITE&&target.getPixel(15,10)==Color.WHITE,"Fit escaped caller clip");
+            try{imageCommand(6,3,0,0);throw new AssertionError("Invalid mode accepted");}catch(IllegalArgumentException expected){}
+            try{imageCommand(6,2,1000001,0);throw new AssertionError("Invalid position accepted");}catch(IllegalArgumentException expected){}
+        }finally{target.recycle();source.recycle();}
     }
     @Override public void onStart(){
         Bundle out=new Bundle(); File canary=null; boolean created=false;
@@ -130,7 +180,8 @@ public final class DecoderInstrumentation extends Instrumentation {
             require(again.workerUid!=Process.myUid()&&Arrays.equals(again.frame.rgba,first.frame.rgba),"Decoder recovery failed");
             require(canary.isFile()&&canary.length()==3,"Private canary changed");
             try(FileInputStream file=new FileInputStream(canary)){require(file.read()==1&&file.read()==2&&file.read()==3&&file.read()==-1,"Host fixture content changed");}
-            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", canary="+canaryOutcome+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs+", largeSource=1180x760, scaled=512x329, largeEncoded="+large.encodedBytes+
+            actualImageFit();
+            out.putString("stream","PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery; actual Android fitted Canvas v5/v6 pixels PASS; socketDenied="+((first.flags&DecodeWire.INET_SOCKET_DENIED)!=0)+", canary="+canaryOutcome+", encoded="+first.encodedBytes+", retainedRgba="+first.decodedBytes+", pipeBytes="+first.pipeBytes+", wallMs="+first.elapsedMs+", largeSource=1180x760, scaled=512x329, largeEncoded="+large.encodedBytes+
                 ", largeRetainedRgba="+large.decodedBytes+", largePipeBytes="+large.pipeBytes+", workerPeakBeforeKiB="+large.rssBeforeKiB+
                 ", workerPeakAfterKiB="+large.rssAfterKiB+", codecScaleNs="+large.decodeNs+", largeWallMs="+large.elapsedMs);
             finish(-1,out);

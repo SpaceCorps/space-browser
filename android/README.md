@@ -6,13 +6,20 @@ This remains a static developer preview, not a fully compatible or security-revi
 
 The Android host keeps the responsive CSS viewport equal to the outer measured
 window and separately accepts bounded actual page width/height from paint
-packet v5 (each at most 32,000 CSS pixels). Horizontal overflow is reachable
+packet v6 (v5 accepted as legacy Fill; each extent at most 32,000 CSS pixels).
+Horizontal overflow is reachable
 through native touch panning in addition to vertical scrolling; this is not
 zoom or wider CSS reflow. Back/Forward, local configuration state and resize
 restore/clamp both physical scroll offsets, and fresh navigation resets them.
 Link hit tests require the same positive topmost link at press and release, use page-local coordinates, and reject canceled or moved scroll
 gestures, any multi-touch or over-slop excursion (including batched samples), even if later coordinates return to the press point. Visible link and image eligibility is clipped against both live host
 scroll axes; the existing isolated image and HTTPS policies are unchanged.
+Only an already retained isolated bitmap can use typed fill/contain/cover and
+bounded keyword/percentage position. Packet v6 carries three validated words
+before the inert image URL; v5 keeps the legacy Fill path. Shared Rust geometry
+uses actual retained bitmap dimensions once at the generation-checked commit;
+Canvas clips the fitted destination without changing resource admission or
+the retained bitmap budget.
 The disposable emulator smoke verifies the offscreen wide-panel link is absent
 initially, appears after real touch panning, navigates only on tap, and is
 reachable again after Back restores the horizontal offset. The disposable emulator then rotates to landscape and back to portrait, checks actual screenshot orientation, a fresh Rust paint receipt, bounded viewport/page geometry and the still-visible restored link before continuing the original smoke.

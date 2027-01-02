@@ -13,6 +13,7 @@ extern size_t sb_android_render(uint32_t, uint32_t, uint32_t, measure_fn, void *
 extern size_t sb_android_stylesheet_plan(const uint8_t *, size_t, uint8_t *, size_t);
 extern size_t sb_android_render_remote_css(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, const uint8_t *, size_t, measure_fn, void *, uint8_t *, size_t);
 extern size_t sb_android_render_remote(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, measure_fn, void *, uint8_t *, size_t);
+extern size_t sb_android_image_mapping(uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, double *, size_t);
 struct measure_context { JNIEnv *env; jclass owner; jmethodID method; };
 static int32_t measure(void *opaque, const uint8_t *text, size_t length, uint32_t size) {
     struct measure_context *ctx = opaque;
@@ -83,6 +84,22 @@ JNIEXPORT jbyteArray JNICALL Java_tech_spacecorps_browser_NativePage_stylesheetP
     if (!written || written > MAX_PLAN || (*env)->ExceptionCheck(env)) return NULL;
     jbyteArray result = (*env)->NewByteArray(env, (jsize)written);
     if (result != NULL) (*env)->SetByteArrayRegion(env, result, 0, (jsize)written, (const jbyte *)buffer);
+    return result;
+}
+
+/* Fixed scalar-only mapping of an already retained bitmap; no resource access. */
+JNIEXPORT jdoubleArray JNICALL Java_tech_spacecorps_browser_NativePage_mapImage(
+    JNIEnv *env, jclass owner, jint sw, jint sh, jint x, jint y, jint width, jint height,
+    jint mode, jint px, jint py) {
+    (void)owner;
+    double edges[8];
+    if (sw < 1 || sw > 512 || sh < 1 || sh > 512 || x < -32000 || x > 32000 ||
+        y < -32000 || y > 32000 || width < 1 || width > 32000 || height < 1 || height > 32000 ||
+        mode < 0 || mode > 2 || px < 0 || px > 1000000 || py < 0 || py > 1000000) return NULL;
+    if (sb_android_image_mapping((uint32_t)sw, (uint32_t)sh, (int32_t)x, (int32_t)y,
+        (uint32_t)width, (uint32_t)height, (uint32_t)mode, (uint32_t)px, (uint32_t)py, edges, 8) != 8) return NULL;
+    jdoubleArray result = (*env)->NewDoubleArray(env, 8);
+    if (result != NULL) (*env)->SetDoubleArrayRegion(env, result, 0, 8, edges);
     return result;
 }
 

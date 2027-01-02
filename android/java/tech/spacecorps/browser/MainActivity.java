@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.graphics.Canvas;
 import android.graphics.Bitmap;
-import android.graphics.RectF;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -58,7 +57,7 @@ public final class MainActivity extends Activity {
     private Future<?> active;private SafeHttps.Cancel cancel;
     private static final int MAX_IMAGE_SLOTS=ImageRetention.MAX_SLOTS, MAX_RETAINED_IMAGE_BYTES=ImageRetention.MAX_BYTES;
     private final ThreadPoolExecutor imageWorker=new ThreadPoolExecutor(1,1,0,TimeUnit.MILLISECONDS,new ArrayBlockingQueue<Runnable>(1),r->{Thread t=new Thread(r,"SpaceBrowser-visible-image");t.setDaemon(true);return t;},new ThreadPoolExecutor.AbortPolicy());
-    private final HashMap<Integer,Bitmap> images=new HashMap<>();
+    private final HashMap<Integer,NativePage.ImagePaint> images=new HashMap<>();
     private final HashSet<Integer> attemptedImages=new HashSet<>(),paintedImages=new HashSet<>();
     private int retainedImageBytes,imageAttempts;
     private boolean imageInFlight;
@@ -68,7 +67,7 @@ public final class MainActivity extends Activity {
     private void clearImages(){
         if(imageCancel!=null)imageCancel.stop();if(imageTask!=null)imageTask.cancel(true);imageWorker.purge();
         imageCancel=null;imageTask=null;imageInFlight=false;imageAttempts=0;imageDeadline=0;attemptedImages.clear();paintedImages.clear();
-        for(Bitmap b:images.values())b.recycle();images.clear();retainedImageBytes=0;paintReceipt="";if(pageView!=null)pageView.invalidate();
+        for(NativePage.ImagePaint b:images.values())b.bitmap.recycle();images.clear();retainedImageBytes=0;paintReceipt="";if(pageView!=null)pageView.invalidate();
     }
     private boolean visiblePageRect(Rect visible){
         if(pageView==null||pan==null||scroll==null||!pageView.getLocalVisibleRect(visible))return false;
@@ -111,7 +110,20 @@ public final class MainActivity extends Activity {
                 runOnUiThread(()->{
                     if(destroyed||generation!=token||pageView.frame!=frame||imageCancel!=cancellation){if(finished!=null)finished.recycle();return;}
                     imageInFlight=false;imageTask=null;imageCancel=null;
-                    if(finished!=null){int bytes=finished.getAllocationByteCount();if(visibleImage(c)&&ImageRetention.admits(images.size(),retainedImageBytes,bytes)){images.put(command,finished);retainedImageBytes+=bytes;pageView.invalidate();String detail=" · "+images.size()+" image(s), "+retainedImageBytes+" RGBA bytes";receipt.setText(paintReceipt+detail);pageView.setContentDescription(paintReceipt+detail);android.util.Log.i("SpaceBrowserImage","committed isolated raster: encoded="+wire+" source="+sw+"x"+sh+" output="+finished.getWidth()+"x"+finished.getHeight()+" retained="+retainedImageBytes+" workerPeakKiB="+peek);}else finished.recycle();}
+                    if(finished!=null){
+                        int bytes=finished.getAllocationByteCount();
+                        NativePage.ImagePaint fitted=null;
+                        if(visibleImage(c)&&ImageRetention.admits(images.size(),retainedImageBytes,bytes)){
+                            try{fitted=NativePage.ImagePaint.create(finished,c.x,c.y,c.width,c.height,c.imageFit);}
+                            catch(RuntimeException|LinkageError|OutOfMemoryError failure){/* No retained mapping. */}
+                        }
+                        if(fitted!=null){
+                            images.put(command,fitted);retainedImageBytes+=bytes;pageView.invalidate();
+                            String detail=" · "+images.size()+" image(s), "+retainedImageBytes+" RGBA bytes";
+                            receipt.setText(paintReceipt+detail);pageView.setContentDescription(paintReceipt+detail);
+                            android.util.Log.i("SpaceBrowserImage","committed isolated raster: encoded="+wire+" source="+sw+"x"+sh+" output="+finished.getWidth()+"x"+finished.getHeight()+" retained="+retainedImageBytes+" workerPeakKiB="+peek);
+                        }else finished.recycle();
+                    }
                     queueVisibleImage();
                 });
             });}catch(RejectedExecutionException error){imageInFlight=false;imageCancel=null;}
@@ -191,7 +203,7 @@ public final class MainActivity extends Activity {
         void setFrame(NativePage.Frame f,int t){frame=f;token=t;tapGesture.cancel();announced=false;int height=f==null?dp(200):dp(f.pageHeight);setLayoutParams(new ScrollView.LayoutParams(-1,height));setContentDescription("Rust static page");requestLayout();scroll.requestLayout();pan.requestLayout();invalidate();}
         @Override protected void onMeasure(int widthSpec,int heightSpec){int desiredW=frame==null?dp(360):dp(frame.pageWidth),desiredH=frame==null?dp(200):dp(frame.pageHeight);setMeasuredDimension(resolveSize(desiredW,widthSpec),resolveSize(desiredH,heightSpec));}
         @Override protected void onDraw(Canvas canvas){super.onDraw(canvas);if(frame==null)return;canvas.save();canvas.scale(density,density);Rect clip=canvas.getClipBounds();int textPaints=0,gradientPaints=0;
-            for(int index=0;index<frame.commands.size();index++){NativePage.Command c=frame.commands.get(index);if(c.width<=0||c.height<=0||c.x+c.width<=clip.left||c.x>=clip.right||c.y+c.height<=clip.top||c.y>=clip.bottom)continue;paint.setShader(null);paint.setColor(c.color);if(c.kind==1||c.kind==3||c.kind==4){Bitmap b=c.kind==4?images.get(index):null;if(b!=null&&!b.isRecycled()){paint.setColor(Color.WHITE);paint.setFilterBitmap(true);canvas.drawBitmap(b,null,new RectF(c.x,c.y,c.x+c.width,c.y+c.height),paint);if(paintedImages.add(index))android.util.Log.i("SpaceBrowserImage","actual canvas raster paint: box="+c.width+"x"+c.height+" output="+b.getWidth()+"x"+b.getHeight()+" retained="+retainedImageBytes);}else canvas.drawRect(c.x,c.y,c.x+c.width,c.y+c.height,paint);}else{canvas.save();canvas.clipRect(c.x,c.y,c.x+c.width,c.y+c.height);paint.setTextSize(c.size);Paint.FontMetrics fm=paint.getFontMetrics();float baseline=c.y+(c.height-(fm.descent-fm.ascent))/2-fm.ascent;if(c.gradient!=null){paint.setShader(c.gradient);if(!c.text.trim().isEmpty())gradientPaints++;}canvas.drawText(c.text,c.x,baseline,paint);paint.setShader(null);canvas.restore();textPaints++;}}
+            for(int index=0;index<frame.commands.size();index++){NativePage.Command c=frame.commands.get(index);if(c.width<=0||c.height<=0||c.x+c.width<=clip.left||c.x>=clip.right||c.y+c.height<=clip.top||c.y>=clip.bottom)continue;paint.setShader(null);paint.setColor(c.color);if(c.kind==1||c.kind==3||c.kind==4){NativePage.ImagePaint b=c.kind==4?images.get(index):null;if(b!=null&&!b.bitmap.isRecycled()){paint.setColor(Color.WHITE);paint.setFilterBitmap(true);b.draw(canvas,paint);if(paintedImages.add(index))android.util.Log.i("SpaceBrowserImage","actual canvas raster paint: box="+c.width+"x"+c.height+" output="+b.bitmap.getWidth()+"x"+b.bitmap.getHeight()+" retained="+retainedImageBytes);}else canvas.drawRect(c.x,c.y,c.x+c.width,c.y+c.height,paint);}else{canvas.save();canvas.clipRect(c.x,c.y,c.x+c.width,c.y+c.height);paint.setTextSize(c.size);Paint.FontMetrics fm=paint.getFontMetrics();float baseline=c.y+(c.height-(fm.descent-fm.ascent))/2-fm.ascent;if(c.gradient!=null){paint.setShader(c.gradient);if(!c.text.trim().isEmpty())gradientPaints++;}canvas.drawText(c.text,c.x,baseline,paint);paint.setShader(null);canvas.restore();textPaints++;}}
             canvas.restore();if(!announced&&textPaints>0){announced=true;int count=frame.commands.size(),captured=token,actualGradientPaints=gradientPaints;boolean basic=frame.basicStyle,baseRestricted=frame.baseRestricted,positioningFallback=frame.positioningFallback,inlineFallback=frame.inlineFallback,gradientFallback=frame.gradientFallback;post(()->{if(generation==captured&&!loading){ready=true;String label="Rust rendered "+current.address()+" \u00b7 "+count+" commands"+(basic?" (basic styles)":"")+(baseRestricted?" (relative links disabled: base URL)":"")+(positioningFallback?" (unsupported positioning fallback)":"")+(inlineFallback?" (partial inline boxes)":"")+(gradientFallback?" (unsupported gradient text)":"")+(current.remote!=null&&current.remote.sheets.length>0?" \u00b7 "+(current.remote.sheets[0]&255)+" CSS fetched, "+frame.linkedApplied+" CSS applied":"");if(actualGradientPaints>0){label+=" · "+actualGradientPaints+" gradient text paint(s)";android.util.Log.i("SpaceBrowserGradient","actual canvas gradient text glyph paint: runs="+actualGradientPaints);}paintReceipt=label;receipt.setText(label);setContentDescription(label);if(frame.page==2&&current.remote==null)android.util.Log.i("SpaceBrowserPan","actual canvas local layout: viewport="+frame.width+"x"+frame.viewportHeight+" page="+frame.pageWidth+"x"+frame.pageHeight+" scrollPx="+pan.getScrollX()+","+scroll.getScrollY());queueVisibleImage();}});}}
         private int destinationAt(float x,float y){if(frame==null||token!=generation||loading||!ready||!Float.isFinite(x)||!Float.isFinite(y))return 0;Rect visible=new Rect();if(!visiblePageRect(visible)||!visible.contains((int)Math.floor(x*density),(int)Math.floor(y*density)))return 0;for(int i=frame.commands.size()-1;i>=0;i--){NativePage.Command c=frame.commands.get(i);if(c.contains(x,y))return c.destination;}return 0;}
         @Override public boolean onTouchEvent(MotionEvent event){
