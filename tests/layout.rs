@@ -1515,8 +1515,13 @@ fn direct_card_aspect_ratio_geometry_drives_existing_cover_mapping() {
             assert!((map.destination.width() - f64::from(width)).abs() < 0.001);
             assert!((map.destination.height() - f64::from(expected_height)).abs() < 0.001);
             if ratio == "16/7" {
-                assert!(map.source.top > 100.0 && map.source.bottom < 800.0);
-                assert!((map.source.top - (900.0 - map.source.bottom)).abs() < 0.001);
+                // Independent centered cover oracle for a 1600×900 source:
+                // destination width fixes the uniform scale in this wider box.
+                let expected_top = (900.0 - 1600.0 * f64::from(expected_height) / f64::from(width)) / 2.0;
+                assert!(map.source.left.abs() < 0.001);
+                assert!((map.source.right - 1600.0).abs() < 0.001);
+                assert!((map.source.top - expected_top).abs() < 0.001);
+                assert!((map.source.bottom - (900.0 - expected_top)).abs() < 0.001);
             }
             let after = out
                 .commands()

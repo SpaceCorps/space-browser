@@ -3592,7 +3592,10 @@ impl Engine<'_> {
         depth: usize,
         specified: Option<u32>,
     ) -> Result<Option<(NodeId, u32)>, Error> {
-        let Some(ratio) = self.get(id, "aspect-ratio").and_then(crate::css::aspect::parse) else {
+        let Some(ratio) = self
+            .get(id, "aspect-ratio")
+            .and_then(crate::css::aspect::parse)
+        else {
             return Ok(None);
         };
         if width == 0
