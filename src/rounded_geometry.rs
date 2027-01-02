@@ -99,9 +99,9 @@ impl Radii {
 
     /// All authored axes are zero at the supported reference precision.
     pub fn is_zero(self) -> bool {
-        self.0.iter().all(|radius| {
-            matches!(radius, Radius::Zero | Radius::Px(0) | Radius::Percent(0))
-        })
+        self.0
+            .iter()
+            .all(|radius| matches!(radius, Radius::Zero | Radius::Px(0) | Radius::Percent(0)))
     }
 
     /// Normalize all corner axes by one common rational factor, rounding
