@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # Disposable Android emulator only. Actual signed/test APK and explicit public HTTPS navigation.
 set -euo pipefail
+[[ "$#" == 2 || "$#" == 5 ]] || { echo 'Expected APK, evidence and optional exact preview SHA/run/attempt' >&2; exit 1; }
 APK="$(realpath "$1")"; EVIDENCE="$(realpath -m "$2")"
+preview_expected=false
+if [[ "$#" == 5 ]]; then
+    read -r preview_version _ < <(python3 "$(dirname "$0")/version.py")
+    preview_name="$(python3 "$(dirname "$0")/preview_identity.py" filename "$preview_version" "$3" "$4" "$5")"
+    [[ "$(basename "$APK")" == "$preview_name" ]]
+    preview_sha="$3"; preview_run="$4"; preview_attempt="$5"; preview_expected=true
+fi
 mkdir -p "$EVIDENCE"
 PACKAGE=tech.spacecorps.browser
 adb wait-for-device
@@ -48,6 +56,30 @@ PY
 ); adb shell input tap "$x" "$y"; }
 address(){ click_desc 'Page address'; adb shell input keycombination KEYCODE_CTRL_LEFT KEYCODE_A; adb shell input text "$1"; click_desc 'Go to page'; }
 await_receipt local:home home
+if [[ "$preview_expected" == true ]]; then
+    click_desc 'About preview build'
+    preview_observed=false
+    for _ in {1..10}; do
+        if dump && python3 - "$EVIDENCE/current.xml" "$preview_version" "${preview_sha:0:12}" "$preview_run" "$preview_attempt" <<'PYABOUT'
+import sys, xml.etree.ElementTree as ET
+root=ET.parse(sys.argv[1])
+texts=[node.get("text","") for node in root.iter("node") if node.get("package")=="tech.spacecorps.browser"]
+expected=[f"Space Browser {sys.argv[2]} · CI TEST ONLY", f"Build {sys.argv[3]}",
+          f"CI run {sys.argv[4]} attempt {sys.argv[5]}", "Temporary CI signing key."]
+raise SystemExit(0 if "About Space Browser" in texts and any(all(s in text for s in expected) for text in texts) else 1)
+PYABOUT
+        then
+            cp "$EVIDENCE/current.xml" "$EVIDENCE/preview-about.xml"
+            adb exec-out screencap -p > "$EVIDENCE/preview-about.png"
+            preview_observed=true;break
+        fi
+        sleep 1
+    done
+    [[ "$preview_observed" == true ]] || { diagnostic preview-about; exit 1; }
+    adb shell input keyevent KEYCODE_BACK
+    await_receipt local:home home-after-about
+    echo 'PASS: actual preview About identity, exact source/run/attempt and home receipt restored'
+fi
 click_desc 'Open layout laboratory'
 await_receipt local:layout layout
 # The wide local authored panel is wider than the mobile layout viewport.

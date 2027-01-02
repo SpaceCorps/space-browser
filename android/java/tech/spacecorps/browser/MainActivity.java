@@ -1,6 +1,7 @@
 package tech.spacecorps.browser;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.os.Bundle;
 import android.graphics.Canvas;
 import android.graphics.Bitmap;
@@ -23,6 +24,9 @@ import android.widget.HorizontalScrollView;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 import java.net.URI;
+import java.io.InputStream;
+import java.io.IOException;
+import java.util.Arrays;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -132,6 +136,18 @@ public final class MainActivity extends Activity {
     }
     private int dp(float value){return Math.round(value*density);}
     private Button button(String text,String label){Button b=new Button(this);b.setText(text);b.setContentDescription(label);b.setMinHeight(dp(48));b.setMinimumHeight(dp(48));b.setMinWidth(dp(48));b.setMinimumWidth(dp(48));b.setAllCaps(false);return b;}
+    private PreviewIdentity previewIdentity(){
+        try(InputStream input=getAssets().open("ci-preview.txt")){
+            byte[] data=new byte[PreviewIdentity.MAX_BYTES+1];int used=0;
+            while(used<data.length){
+                int n=input.read(data,used,data.length-used);
+                if(n<0)break;if(n==0)return null;used+=n;
+            }
+            if(used>PreviewIdentity.MAX_BYTES)return null;
+            String version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;
+            return PreviewIdentity.parse(Arrays.copyOf(data,used),version);
+        }catch(IOException|android.content.pm.PackageManager.NameNotFoundException error){return null;}
+    }
     @Override public void onCreate(Bundle state){
         super.onCreate(state);density=getResources().getDisplayMetrics().density;
         getWindow().getDecorView().setSystemUiVisibility(getWindow().getDecorView().getSystemUiVisibility()|View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
@@ -145,7 +161,18 @@ public final class MainActivity extends Activity {
         address=new EditText(this);address.setSingleLine(true);address.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(SafeHttps.MAX_URL)});address.setTextSize(14);address.setContentDescription("Page address");address.setText(current.address());address.setSelectAllOnFocus(true);address.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);address.setImeOptions(EditorInfo.IME_ACTION_GO);chrome.addView(address,new LinearLayout.LayoutParams(0,dp(48),1f));
         Button go=button("Go","Go to page");go.setOnClickListener(v->goAddress());chrome.addView(go,new LinearLayout.LayoutParams(dp(52),dp(48)));address.setOnEditorActionListener((v,action,event)->{if(action==EditorInfo.IME_ACTION_GO||(event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER&&event.getAction()==KeyEvent.ACTION_UP)){goAddress();return true;}return false;});
         root.addView(chrome,new LinearLayout.LayoutParams(-1,dp(52)));
-        receipt=new TextView(this);receipt.setTextSize(12);receipt.setSingleLine(false);receipt.setMaxLines(2);receipt.setEllipsize(android.text.TextUtils.TruncateAt.END);receipt.setTextColor(Color.rgb(35,55,80));receipt.setPadding(dp(12),dp(4),dp(12),dp(4));receipt.setText("Static HTTPS developer preview; JavaScript not supported.");root.addView(receipt,new LinearLayout.LayoutParams(-1,dp(44)));
+        receipt=new TextView(this);receipt.setTextSize(12);receipt.setSingleLine(false);receipt.setMaxLines(2);receipt.setEllipsize(android.text.TextUtils.TruncateAt.END);receipt.setTextColor(Color.rgb(35,55,80));receipt.setPadding(dp(12),dp(4),dp(12),dp(4));receipt.setText("Static HTTPS developer preview; JavaScript not supported.");
+        PreviewIdentity preview=previewIdentity();
+        if(preview==null)root.addView(receipt,new LinearLayout.LayoutParams(-1,dp(44)));
+        else{
+            // Same existing receipt height: no additional vertical chrome.
+            LinearLayout status=new LinearLayout(this);status.setGravity(Gravity.CENTER_VERTICAL);
+            status.addView(receipt,new LinearLayout.LayoutParams(0,dp(44),1f));
+            Button about=button("About","About preview build");about.setMinHeight(0);about.setMinimumHeight(0);about.setPadding(0,0,0,0);about.setTextSize(12);
+            about.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("About Space Browser").setMessage(preview.message()).setPositiveButton("OK",null).show());
+            status.addView(about,new LinearLayout.LayoutParams(dp(64),dp(44)));
+            root.addView(status,new LinearLayout.LayoutParams(-1,dp(44)));
+        }
         pan=new HorizontalScrollView(this);pan.setFillViewport(true);pan.setBackgroundColor(Color.WHITE);pan.setHorizontalScrollBarEnabled(true);
         // HorizontalScrollView measures its child with UNSPECIFIED width.
         // Use the packet's bounded page width when known; the outer viewport
