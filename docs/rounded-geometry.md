@@ -36,8 +36,24 @@ corner boxes. The frame has an independent 4 Mi-sample rounded-mask budget;
 every corner sample is charged, overlapping corner bounds may overcount, and
 budget or geometry refusal falls back to the original rectangle before any
 rounded pixels are painted. Partial alpha uses existing Canvas blending.
-Chrome and the separate trusted-fixture painter are unchanged. Android does
-not yet consume the rounded metadata.
+Chrome and the separate trusted-fixture painter are unchanged.
+
+Android can consume the same exact final Fill metadata as an optional v7
+tail after the complete v6 command and link tables. A row is the original
+command index and eight 1/256 CSS-pixel radius values; at most 256 rows and
+9,220 bytes fit within the existing 1 MiB packet bound. Optional painted
+boxes are limited to 2,048 CSS pixels per axis and 1,048,576 CSS square
+pixels; larger boxes retain their rectangle. If the optional
+metadata cannot fit, a valid original v6 rectangular packet is retained
+(partial admitted rows are permitted in v7). The bounded Java parser
+requires exact count/length, sorted unique Fill indices, positive box
+geometry, paired finite radius axes and the original normalization limits.
+v5/v6 packets retain their original rectangle behavior and v6/v7 image
+mapping remains identical. The adjusted Android Canvas uses a fixed
+four-corner anti-aliased Path for admitted fills only, respecting the
+existing caller clip. Its edge sampling is Android's native rasterization,
+not a claim of identical desktop 4×4 sample values or exact native Path
+allocation size. No new resource or hit-test policy is introduced.
 
 Hit testing, clipping, resource eligibility and fetching remain unchanged.
 The native subset requires actual pixel fixtures and matched viewport

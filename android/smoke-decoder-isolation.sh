@@ -49,4 +49,5 @@ if [[ "$witness_fresh" != true || ! -s "$evidence/decoder-process-uids.txt" ]]; 
 fi
 cat "$evidence/decoder-process-uids.txt"
 grep -Fq 'PASS: isolated UID, denied INTERNET/private fixture, exact Rust RGBA, malformed/MIME/limit/stale/deadline rejection, worker death and recovery' "$evidence/decoder-isolation.txt"
+grep -Fq 'v7 image fit parity and actual Android Rust rounded Canvas pixels PASS' "$evidence/decoder-isolation.txt"
 grep -Fq 'INSTRUMENTATION_CODE: -1' "$evidence/decoder-isolation.txt"
