@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'android/**'
+      - 'privacy/**'
       - 'src/**'
       - 'Cargo.toml'
       - 'data/**'
@@ -23,6 +24,8 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Check owned tracker policy parity offline
+        run: python3 -B privacy/check_tracker_hosts.py --check
       - name: Test actual Rust mobile layout and release version rules
         run: |
           rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy --target aarch64-linux-android --target x86_64-linux-android

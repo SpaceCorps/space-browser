@@ -310,26 +310,42 @@ fn validate_public_destination(url: &Url) -> Result<(), FetchError> {
         _ => Ok(()),
     }
 }
-// Independently selected measurement endpoints, not an imported tracker list.
+// BEGIN GENERATED TRACKER HOSTS (privacy/tracker-hosts.tsv)
+const TRACKER_EXACT: &[&str] = &[
+    "api-eu.mixpanel.com",
+    "api-in.mixpanel.com",
+    "api-js.mixpanel.com",
+    "api.eu.amplitude.com",
+    "api.mixpanel.com",
+    "api.segment.io",
+    "api2.amplitude.com",
+    "browser-intake-ap1-datadoghq.com",
+    "browser-intake-ap2-datadoghq.com",
+    "browser-intake-datadoghq.com",
+    "browser-intake-datadoghq.eu",
+    "browser-intake-uk1-datadoghq.com",
+    "browser-intake-us3-datadoghq.com",
+    "browser-intake-us5-datadoghq.com",
+    "events.eu1.segmentapis.com",
+];
+const TRACKER_SUFFIX: &[&str] = &["google-analytics.com"];
+// END GENERATED TRACKER HOSTS
 // The URL parser supplies the canonical HTTP(S) hostname. Trim DNS root dots
 // only for comparison; never rewrite the actual destination or grant.
 fn tracker_blocked(url: &Url) -> bool {
     let Some(Host::Domain(domain)) = url.host() else {
         return false;
     };
-    let host = domain.trim_end_matches('.');
-    let analytics = "google-analytics.com";
-    host == analytics
-        || host
-            .strip_suffix(analytics)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-        || matches!(
-            host,
-            "api.mixpanel.com"
-                | "api-js.mixpanel.com"
-                | "api-eu.mixpanel.com"
-                | "api-in.mixpanel.com"
-        )
+    tracker_host_blocked(domain.trim_end_matches('.'))
+}
+fn tracker_host_blocked(host: &str) -> bool {
+    TRACKER_EXACT.binary_search(&host).is_ok()
+        || TRACKER_SUFFIX.iter().any(|&suffix| {
+            host == suffix
+                || host
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
 }
 fn local_name(domain: &str) -> bool {
     let name = domain.trim_end_matches('.');
@@ -812,6 +828,18 @@ mod tracker_tests {
             "https://api-js.mixpanel.com/track",
             "https://api-eu.mixpanel.com/track",
             "https://api-in.mixpanel.com/track",
+            "https://api2.amplitude.com/2/httpapi",
+            "https://API2.AMPLITUDE.COM./2/httpapi",
+            "https://api.eu.amplitude.com/2/httpapi",
+            "https://api.segment.io/v1/track",
+            "https://events.eu1.segmentapis.com/v1/track",
+            "https://browser-intake-datadoghq.com/api/v2/rum",
+            "https://browser-intake-us3-datadoghq.com/api/v2/rum",
+            "https://browser-intake-us5-datadoghq.com/api/v2/rum",
+            "https://browser-intake-datadoghq.eu/api/v2/rum",
+            "https://browser-intake-ap1-datadoghq.com/api/v2/rum",
+            "https://browser-intake-ap2-datadoghq.com/api/v2/rum",
+            "https://browser-intake-uk1-datadoghq.com/api/v2/rum",
         ] {
             let url = parse_url(input).unwrap();
             let mut scope = Scope::new();
@@ -838,35 +866,48 @@ mod tracker_tests {
     async fn actual_fetch_loop_checks_redirects_and_allows_unlisted_assets() {
         let start = "https://example.com/start";
         let middle = "https://example.com/next";
-        let blocked = "https://google-analytics.com/pixel.png?client_id=synthetic-secret";
-        let mut scope = Scope::new();
-        scope.allow_public(start).unwrap();
-        scope.allow_public(blocked).unwrap();
-        for access in [Access::UserPublic, Access::Scoped(&scope)] {
-            let mut seen = Vec::new();
-            let result = fetch_inner_with(
-                access,
-                parse_url(start).unwrap(),
-                Limits::default(),
-                |url, _, _| {
-                    seen.push(url.to_string());
-                    ready(Ok(Hop::Redirect(Ok(if url.as_str() == start {
-                        middle
-                    } else {
-                        blocked
-                    }
-                    .into()))))
-                },
-            )
-            .await;
-            assert_eq!(result.unwrap_err(), FetchError::TrackerBlocked);
-            assert_eq!(seen, vec![start.to_owned(), middle.to_owned()]);
+        for blocked in [
+            "https://google-analytics.com/pixel.png?client_id=synthetic-secret",
+            "https://api2.amplitude.com/2/httpapi?client_id=synthetic-secret",
+            "https://browser-intake-datadoghq.eu/api/v2/rum",
+        ] {
+            let mut scope = Scope::new();
+            scope.allow_public(start).unwrap();
+            scope.allow_public(blocked).unwrap();
+            for access in [Access::UserPublic, Access::Scoped(&scope)] {
+                let mut seen = Vec::new();
+                let result = fetch_inner_with(
+                    access,
+                    parse_url(start).unwrap(),
+                    Limits::default(),
+                    |url, _, _| {
+                        seen.push(url.to_string());
+                        ready(Ok(Hop::Redirect(Ok(if url.as_str() == start {
+                            middle
+                        } else {
+                            blocked
+                        }
+                        .into()))))
+                    },
+                )
+                .await;
+                assert_eq!(result.unwrap_err(), FetchError::TrackerBlocked);
+                assert_eq!(seen, vec![start.to_owned(), middle.to_owned()]);
+            }
         }
         for input in [
             "https://google-analytics.com.example.com/style.css",
             "https://notgoogle-analytics.com/logo.png",
             "https://api.mixpanel.com.example.com/image.webp",
             "https://analytics.google.com/analytics/web/",
+            "https://analytics.amplitude.com/",
+            "https://api.amplitude.com/",
+            "https://cdn.amplitude.com/style.css",
+            "https://app.datadoghq.com/",
+            "https://cdn.segment.com/image.png",
+            "https://sdk-configuration.browser-intake-datadoghq.com/config",
+            "https://browser-intake-datadoghq.com.example.com/pixel.png",
+            "https://child.api2.amplitude.com/image.png",
             "https://fonts.gstatic.com/font.woff2",
             "https://example.com/google-analytics.com?client_id=synthetic",
         ] {
@@ -887,5 +928,64 @@ mod tracker_tests {
             assert_eq!(calls, 1);
             assert_eq!(resource.final_url.as_str(), input);
         }
+    }
+    #[test]
+    fn bounded_static_matcher_agrees_with_independent_linear_reference() {
+        // Fixed canonical strings only, no parser/network or user data.
+        assert_eq!(TRACKER_EXACT.len(), 15);
+        assert_eq!(TRACKER_SUFFIX, ["google-analytics.com"]);
+        assert!(TRACKER_EXACT.windows(2).all(|p| p[0] < p[1]));
+        let long = format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long.len(), 253);
+        let mut corpus = vec![
+            long,
+            "analytics.amplitude.com".to_owned(),
+            "fonts.gstatic.com".to_owned(),
+            "google-analytics.com".to_owned(),
+            "x.y.google-analytics.com".to_owned(),
+            "google-analytics.com.example.com".to_owned(),
+            "evilgoogle-analytics.com".to_owned(),
+        ];
+        for &host in TRACKER_EXACT {
+            corpus.extend([
+                host.to_owned(),
+                format!("x.{host}"),
+                format!("{host}.example.com"),
+            ]);
+        }
+        let reference = |host: &str| {
+            TRACKER_EXACT.contains(&host)
+                || TRACKER_SUFFIX.iter().any(|&zone| {
+                    let labels: Vec<_> = host.split('.').collect();
+                    let suffix: Vec<_> = zone.split('.').collect();
+                    labels.ends_with(&suffix)
+                })
+        };
+        let expected: Vec<_> = corpus.iter().map(|host| reference(host)).collect();
+        let start = std::time::Instant::now();
+        let mut denied = 0;
+        for i in 0..100_000 {
+            let at = i % corpus.len();
+            let blocked = tracker_host_blocked(&corpus[at]);
+            assert_eq!(blocked, expected[at]);
+            denied += blocked as usize;
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(denied, 32_692);
+        let static_bytes: usize = TRACKER_EXACT
+            .iter()
+            .chain(TRACKER_SUFFIX)
+            .map(|s| s.len())
+            .sum();
+        assert_eq!(static_bytes, 386);
+        eprintln!(
+            "synthetic tracker classifications=100000 denied={denied} host-string-bytes={static_bytes} elapsed={elapsed:?}"
+        );
     }
 }
