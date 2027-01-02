@@ -108,12 +108,20 @@ const CASES: &[Case] = &[
         Parent("x"),
         "body",
     ),
-    gap(
+    pass(
         "html.adoption-agency",
         "<p><b><i>One</b><span id=x>Two</span></i></p>",
         Parent("x"),
         "i",
-        "p",
+    ),
+    // A separate known gap keeps the actual unsupported furthest-block
+    // relocation visible; Phase A deliberately leaves the old tree intact.
+    gap(
+        "html.adoption-furthest-block",
+        "<b><p id=x>One</b>Two</p>",
+        Parent("x"),
+        "body",
+        "b",
     ),
     // Current WHATWG HTML parsing preserves customizable select content;
     // the historical in-select removal expectation was stale, not a bug fix.
