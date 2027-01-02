@@ -1,10 +1,12 @@
-# Signed desktop release process (developer preview)
+# Signed release process (developer preview)
 
-**First supported lane: Windows x64 only, and only after the actual build, native application tests, code signing, packaged install/entrypoint/uninstall and independent draft verification pass.** Public source availability is not a binary release or an open-source license declaration. Do not advertise web security, benchmark superiority, or unsupported OS installers. Do not use this preview for personal logins, financial accounts or hostile/general browsing until OS-level isolation, origin policy and credential separation are verified end to end. Code signing confirms publisher and integrity, not browser security. The agent client remains opt-in local stdio, not a public HTTP service.
+**The current public release lane is Windows x64: signed NSIS Setup.exe and signed portable ZIP.** Android has a separate protected signing lane; it is not an official download until the designated company signing key, same-tag Windows seal, actual Android smoke, and all independent release reviews are complete. Public source availability is not a binary release or an open-source license declaration. Do not advertise web security, benchmark superiority, or unsupported OS installers. Do not use this preview for personal logins, financial accounts or hostile/general browsing until OS-level isolation, origin policy and credential separation are verified end to end. Code signing confirms publisher and integrity, not browser security. The agent client remains opt-in local stdio, not a public HTTP service.
+
+The public [GitHub Releases](https://github.com/SpaceCorps/space-browser/releases) inventory is the source of truth for downloadable artifacts, not branch source or CI artifacts. At the 2027-01-02 documentation review, v0.1.1 and v0.1.0 were public Windows developer previews, each with a Setup.exe, a portable ZIP and four checksum/provenance files. No official Android APK was listed. Version 0.1.2 preparation and later source-only changes do not establish publication.
 
 ## 1. Build on a selected immutable tag
 
-A release operator first reviews the exact merged commit and third-party dependency/data notices (`THIRD_PARTY_NOTICES.md`, `data/NOTICE.md`, `data/BSD-3-Clause.txt`). Keep first-party licensing a separate owner decision. Reject an absent/outdated notice file and lockfile. Native shell and root Cargo versions must match the stable `vMAJOR.MINOR.PATCH` tag; the MSIX identity uses `SpaceCorps.SpaceBrowser`, `MAJOR.MINOR.PATCH.0`, x64. Do not reuse the same version for different builds.
+A release operator first reviews the exact merged commit and third-party dependency/data notices (`THIRD_PARTY_NOTICES.md`, `data/NOTICE.md`, `data/BSD-3-Clause.txt`). Keep first-party licensing a separate owner decision. Reject an absent/outdated notice file and lockfile. Native shell and root Cargo versions must match the stable `vMAJOR.MINOR.PATCH` tag. Do not reuse the same version for different builds.
 
 Only after authorization, create an exact release tag at the reviewed commit and explicitly dispatch **Build desktop release candidate** on that tag with `expected_commit=<full 40-hex commit>` (`gh workflow run release-build.yml --ref $tag -f expected_commit=$commit`). The standard hosted Windows runner pins Rust 1.101.0, checks the exact resolved Windows x64 dependency/stdlib notices against the reviewed file, stages the compiler's actual standard-library copyright report, builds `native_shell` with `--locked`, embeds the exact source commit, verifies `--version` and actual headless CPU framebuffer export, and stores a single unsigned build archive. A separate non-executing hosted job with minimal OIDC/attestation permission checks the exact archive checksum and attests it. The workflow never creates or uploads a GitHub Release. It stores `space-browser-unsigned-windows-x64` for 14 days. Download the particular successful workflow artifact by run ID, not a floating branch:
 
@@ -16,6 +18,93 @@ gh run download $run --repo SpaceCorps/space-browser --name space-browser-unsign
 ```
 
 The numbered build run, `space-browser-$tag-windows-x64-unsigned.zip`, SHA-256 sidecar and official `release-build.yml@refs/tags/$tag` attestation bind it to the native source. The build archive is not a public download. On the approved signing host, verify with `gh attestation verify` and exact source digest before extraction or signing; the signing script enforces this, and also checks the actual unsigned executable and build/document manifest. Never sign a build merely because it has the correct file name.
+
+
+## 2. Current Windows package assembly and external signing
+
+The supported public Windows x64 preview uses a real per-user Setup.exe. NSIS 3.13 is pinned to the official publisher's
+portable ZIP digest `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`
+(see https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download).
+The compiler is unpacked in a fresh staging directory, not installed.
+NSIS license terms permit commercial use (https://nsis.sourceforge.io/License);
+the official distribution COPYING is bundled and verified. No paid compiler,
+bundled offers, elevation, web downloads, or unrelated registry changes.
+
+Use `Prepare-SetupRelease.ps1` with the separately approved clean recipe
+commit and immutable release tag/source checkout, exact official attested
+unsigned build, already signed canonical portable archive, expected public
+publisher, and pinned compiler ZIP. First export the unsigned uninstaller
+(`-Phase ExportUninstaller`); never run or publish the outer export. Use
+the separately approved existing trusted PE signing procedure on a copy
+of that exact uninstaller. Check public signature, publisher and timestamp.
+Then `-Phase AssembleSetup` imports the exact independently signed
+uninstaller after canonical PE continuity verification and assembles an
+unsigned Setup.exe from the signed browser payload. Sign the exact Setup
+through the same approved trusted PE signer; require exact native signature,
+public publisher and timestamp. Never publish an unsigned executable or
+rename an unsigned MSIX. Do not modify the source tag.
+
+The separate reviewed `release-seal-setup.yml` workflow takes the exact
+immutable browser source commit and exact packaging recipe commit. It verifies
+the original official build attestation, final draft asset hashes, both
+signed browser and Setup identities, installs on a clean disposable Windows
+runner, verifies exact files, registry registration and Start menu shortcut,
+launches the installed application, verifies the exact signed uninstaller,
+and removes the installation. It never uses the actual signing profile.
+A separate non-executing seal job signs the checksum and source/recipe
+provenance records and attests the independently verified final files.
+The installer was built and signed externally; this is a verification
+attestation, not a claim that the hosted runner compiled the installer.
+Publication still requires an independent final sealed-draft review.
+
+For every subsequent signed Setup release, the hosted seal must install the exact
+prior official signed Setup on its disposable Windows runner before attempting
+an in-place upgrade. The reviewed `Get-PreviousSetupFixture` pins the prior tag,
+source commit, Setup checksum and installed executable checksum. A new release
+without an explicitly reviewed prior fixture fails before candidate execution.
+The v0.1.2 readiness gate uses the official v0.1.1 predecessor, including the
+prior updater-enabled preview identity and existing empty running-lock file;
+unknown-file and held-lock refusal, profile preservation, successful normal
+upgrade, registration, native launch and exact uninstall remain mandatory.
+No installer is run on the signing workstation or a personal device.
+
+The existing trusted Windows PE signing profile is used only by the separately authorized release operator. Bind the exact reviewed source/recipe, signed publisher and timestamp, file continuity, and actual uninstaller inputs to that release. A signer lease must be coordinated before signing; no signer credentials are transferred to GitHub. Missing trust, failed verification or unavailable approved signing leaves the candidate unpublished. The historical MSIX package instructions below are not the current release path.
+
+## 3. Current Windows draft-only seal and user download verification
+
+An independently approved Windows release begins as a draft containing exactly these two signed candidate assets:
+
+- `space-browser-$tag-windows-x64-setup.exe`
+- `space-browser-$tag-windows-x64.zip`
+
+The current workflow is [`release-seal-setup.yml`](../.github/workflows/release-seal-setup.yml), **Seal signed Windows Setup draft**. It requires the exact release tag, source commit, reviewed packaging recipe commit, seal commit, original successful build run ID, unsigned archive SHA-256, expected manifest SHA-256, signed uninstaller SHA-256 and expected public publisher. Use the reviewed immutable workflow and exact inputs; never substitute a moving branch or silently skip a predecessor check. The workflow's credential-separated encrypted handoff keeps the private per-run decryption key local to the read-only Windows verification job; the separate sealing job does not execute candidate code. Candidate execution is on the disposable verification runner only, without the signing profile or release-write credentials. This is not a browser sandbox.
+
+After all mandatory Windows checks, the non-executing seal produces the four verification assets alongside the Setup and ZIP: `SHA256SUMS`, `SHA256SUMS.sigstore.json`, `RELEASE-PROVENANCE.json`, and `RELEASE-PROVENANCE.json.sigstore.json`. Check the exact release tag, source/recipe/seal provenance, both signed native files, actual SHA-256 values, required build and final verification attestations, both signed checksum/provenance bundles, and the clean predecessor upgrade/native install/launch/uninstall result. Independently download and verify the exact sealed draft before separate explicit publication approval. The workflow never publishes. No unsigned fallback, draft overwrite, tag mutation or replacement of already published assets is allowed. No installer is run on a personal device or signing workstation by this process.
+
+To download, choose the actual signed Setup.exe or portable ZIP in an officially published tag. Verify the checksum/provenance records and their Sigstore signatures against the exact approved seal workflow identity/source, official attestations and exact asset digest, then verify the Windows Authenticode publisher and trusted timestamp on the executable/installer. Never bypass Windows trust warnings. Use Windows Settings → Apps to remove the per-user Setup installation. Installed preview builds opt into bounded verified update discovery; portable copies do not install automatically. Stable builds do not opt into previews. The installed updater validates the official SHA-256 manifest and trusted native installer signature/product/version; it does not implement its own Sigstore verification.
+
+## 4. Android official release prerequisites and verification
+
+The protected Android process is defined by [`android-release.yml`](../.github/workflows/android-release.yml) (**Android signed release candidate**), not the ordinary [`android-ci.yml`](../.github/workflows/android-ci.yml) emulator test workflow. Ordinary CI uses a fresh ephemeral test certificate and must not be published as an official release or claimed to update a prior differently signed installation.
+
+The remaining key-custodian handoff is tracked in [issue #67](https://github.com/SpaceCorps/space-browser/issues/67). Use the existing company-managed Android app-signing key designated for `tech.spacecorps.browser`. The authorized custodian must verify recoverable backups, the exact alias and the independently verified public certificate SHA-256 fingerprint. Do not substitute Windows signing, another application's Google Play upload key, an ephemeral test key or a replacement certificate without a separate explicit owner decision. Never put key material or passwords in chats, issues, source, artifacts or logs.
+
+The existing [owner-only provisioning helper](../android/provision-owner-key.sh) requires an existing protected `android-release` environment with a nonempty required-reviewer rule, no administrator bypass and only the `v*` tag deployment rule. Independent review is an operator requirement: the current helper/workflow check a nonempty reviewer list but do not themselves verify the environment's prevent-self-review setting. It rejects repository-wide signing credential fallback, verifies the existing key/certificate and provisions only the protected environment's four signer-secret entries plus the public certificate fingerprint. Use that reviewed helper only from the authorized custodian's approved interactive terminal; do not generate or copy a new signing key, edit repository permissions, or manually upload secrets as an alternative. An unavailable or unverified environment or key blocks release; the issue is not proof that provisioning is complete.
+
+The reviewed workflow requires an explicitly authorized exact version tag/source commit and public signer certificate SHA-256. It tests and builds the actual two-ABI unsigned candidate without signing credentials, checks certificate continuity with any previous official APK, verifies the exact candidate before exposing the scoped signing credentials in the protected approval job, and then performs ZIP alignment, `apksigner` certificate verification, native launch/render and security/lifecycle tests on a disposable Android emulator without signer credentials. The separate attestation job binds the exact signed APK and its checksum. Package ID, certificate continuity and monotonically increasing versionCode are mandatory for future in-place upgrades; v0.1.2's versionCode is 1002.
+
+Publication is not automatic. An explicitly approved attachment requires the same-tag already sealed Windows prerelease: exact existing Setup/ZIP and all four checksum/provenance assets, both Sigstore signatures, exact official Windows attestations and unchanged asset ledger. The Android attachment gate additionally requires Windows provenance release_source_commit, setup_recipe_commit and seal_workflow_commit all equal the exact Android EXPECTED tag commit, plus the exact tag workflow certificate identity and expected source digest. A Windows-only seal using a distinct approved recipe/seal commit is not eligible for this Android attachment lane. The Android workflow then attaches only `space-browser-$tag-android.apk` and its `.sha256` sidecar, never replaces the Windows verification records or publishes an Android-only tag. Verify the actual resulting asset identities, APK signature/certificate, checksum, attestation and native test evidence. No official Android download is available until these exact gates pass.
+
+## Deferred platforms and verification limits
+
+Linux and macOS binaries are not release assets in this lane. macOS distribution requires a real tested GUI `.app` bundle, verified Developer ID Application signature with hardened runtime and secure timestamp, successful notarization and stapling where supported, verification on a clean compatible macOS device, and a separately reviewed release manifest. No macOS signing or notarization credentials are requested or copied. See [Apple notarization guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/). Linux requires native functional window/backend tests and reviewed packaging. Do not signal these lanes as supported just because Rust libraries can build on other OSes.
+
+Run `python -m unittest discover -s scripts/release -p 'test_*.py' -v` to exercise the exact release helpers using synthetic fixtures. These tests are not evidence of real code-signing or installation; the actual sealing workflow and user-approved interactive native smoke are required. No paid runners or credential grants are requested by this design.
+
+
+## Historical MSIX lane (not the current public release path)
+
+The earlier MSIX packaging and seal workflow are retained below as historical release engineering context. These instructions describe the distinct MSIX artifact contract, not the current signed Setup.exe route. Do not run these commands or choose MSIX artifacts for a current Setup release; any future revival of the MSIX lane requires separate owner authorization and fresh review of its exact source, packaging and verification gates. The current Android Windows-seal prerequisite is the Setup/ZIP contract above, not the historical MSIX contract.
 
 ## 2. External native signing and package assembly
 
@@ -71,57 +160,3 @@ gh attestation verify "$file" --repo SpaceCorps/space-browser --cert-identity "$
 
 After successful verification, double-click MSIX to install from supported Windows and open Space Browser from Start, or extract the portable ZIP and run the verified `space-browser.exe`. Uninstall the MSIX using Settings → Apps. On an OS not supported by this preview, do not install an alternative unsigned artifact. No published version should reuse a tag or package identity for a different build.
 
-## Deferred platforms and verification limits
-
-Linux and macOS binaries are not release assets in this lane. macOS distribution requires a real tested GUI `.app` bundle, verified Developer ID Application signature with hardened runtime and secure timestamp, successful notarization and stapling where supported, verification on a clean compatible macOS device, and a separately reviewed release manifest. No macOS signing or notarization credentials are requested or copied. See [Apple notarization guidance](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/). Linux requires native functional window/backend tests and reviewed packaging. Do not signal these lanes as supported just because Rust libraries can build on other OSes.
-
-Run `python -m unittest discover -s scripts/release -p 'test_*.py' -v` to exercise the exact release helpers using synthetic fixtures. These tests are not evidence of real code-signing or installation; the actual sealing workflow and user-approved interactive native smoke are required. No paid runners or credential grants are requested by this design.
-
-### Optional signed PE installer lane (NSIS, no MSIX substitution)
-
-If the MSIX signing tooling is unavailable, an installer alternative is a
-real per-user Setup.exe. NSIS 3.13 is pinned to the official publisher's
-portable ZIP digest `ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8`
-(see https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download).
-The compiler is unpacked in a fresh staging directory, not installed.
-NSIS license terms permit commercial use (https://nsis.sourceforge.io/License);
-the official distribution COPYING is bundled and verified. No paid compiler,
-bundled offers, elevation, web downloads, or unrelated registry changes.
-
-Use `Prepare-SetupRelease.ps1` with the separately approved clean recipe
-commit and immutable release tag/source checkout, exact official attested
-unsigned build, already signed canonical portable archive, expected public
-publisher, and pinned compiler ZIP. First export the unsigned uninstaller
-(`-Phase ExportUninstaller`); never run or publish the outer export. Use
-the separately approved existing trusted PE signing procedure on a copy
-of that exact uninstaller. Check public signature, publisher and timestamp.
-Then `-Phase AssembleSetup` imports the exact independently signed
-uninstaller after canonical PE continuity verification and assembles an
-unsigned Setup.exe from the signed browser payload. Sign the exact Setup
-through the same approved trusted PE signer; require exact native signature,
-public publisher and timestamp. Never publish an unsigned executable or
-rename an unsigned MSIX. Do not modify the source tag.
-
-The separate reviewed `release-seal-setup.yml` workflow takes the exact
-immutable browser source commit and exact packaging recipe commit. It verifies
-the original official build attestation, final draft asset hashes, both
-signed browser and Setup identities, installs on a clean disposable Windows
-runner, verifies exact files, registry registration and Start menu shortcut,
-launches the installed application, verifies the exact signed uninstaller,
-and removes the installation. It never uses the actual signing profile.
-A separate non-executing seal job signs the checksum and source/recipe
-provenance records and attests the independently verified final files.
-The installer was built and signed externally; this is a verification
-attestation, not a claim that the hosted runner compiled the installer.
-Publication still requires an independent final sealed-draft review.
-
-For every subsequent signed Setup release, the hosted seal must install the exact
-prior official signed Setup on its disposable Windows runner before attempting
-an in-place upgrade. The reviewed `Get-PreviousSetupFixture` pins the prior tag,
-source commit, Setup checksum and installed executable checksum. A new release
-without an explicitly reviewed prior fixture fails before candidate execution.
-The v0.1.2 readiness gate uses the official v0.1.1 predecessor, including the
-prior updater-enabled preview identity and existing empty running-lock file;
-unknown-file and held-lock refusal, profile preservation, successful normal
-upgrade, registration, native launch and exact uninstall remain mandatory.
-No installer is run on the signing workstation or a personal device.
