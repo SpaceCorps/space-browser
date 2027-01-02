@@ -101,6 +101,8 @@ properties! {
     AlignSelf:"align-self","auto",false;
 
     Cursor:"cursor","auto",true;
+    ObjectFit:"object-fit","fill",false;
+    ObjectPosition:"object-position","50% 50%",false;
 }
 const COUNT: usize = Property::ALL.len();
 type Style = [u32; COUNT];
@@ -443,6 +445,8 @@ fn allowed(p: Property, s: &str) -> bool {
             number(s, 0.0, 1.0) || s.strip_suffix('%').is_some_and(|v| number(v, 0.0, 100.0))
         }
         AspectRatio => s == "auto" || super::aspect::parse(s).is_some(),
+        ObjectFit => crate::image_fit::Fit::parse(s).is_some(),
+        ObjectPosition => crate::image_fit::Position::parse(s).is_some(),
         Width | Height | MinWidth | MinHeight => {
             matches!(s, "min-content" | "max-content" | "fit-content")
                 || length(s, false, true, true)
@@ -1227,6 +1231,9 @@ fn segment(
     let unresolved_font_math = p == FontSize
         && b.viewport.is_none()
         && super::math::parse(output).is_some_and(super::math::Math::needs_viewport);
+    if matches!(p, ObjectFit | ObjectPosition) {
+        b.work(output.len())?;
+    }
     if !allowed(p, output)
         || unresolved_font_math
         || (p == FontFamily && !wide(&lower) && !font_family(value))
@@ -2274,6 +2281,9 @@ fn finish(
                             && b.viewport.is_none()
                             && super::math::parse(&value)
                                 .is_some_and(super::math::Math::needs_viewport);
+                        if matches!(p, Property::ObjectFit | Property::ObjectPosition) {
+                            b.work(value.len())?;
+                        }
                         if allowed(p, &value) && family_ok && !unresolved_font_math {
                             Some(pool.intern(&value, &b)?)
                         } else {

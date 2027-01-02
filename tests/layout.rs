@@ -259,6 +259,117 @@ fn hidden_elements_and_non_rendered_script_do_not_paint() {
     assert_eq!(out.text(alt), Some("local"));
 }
 #[test]
+fn raster_mapping_metadata_follows_cascade_without_changing_layout() {
+    use space_browser::image_fit::{Fit, Position};
+    let markup = concat!(
+        "<style>body{object-fit:contain;object-position:top left}",
+        "img.cover{object-fit:cover;object-position:30% 45%}",
+        "img.cover{object-fit:unknown;object-position:1px 2px}",
+        "img.inherit{object-fit:inherit;object-position:inherit}",
+        "img.var{--fit:cover;object-fit:var(--fit);object-position:var(--missing,center 25%)}",
+        "img.invalid{object-fit:cover;object-fit:var(--missing);object-position:var(--missing)}",
+        "img.hidden{display:none}</style>",
+        "<img width=40 height=25 alt='default'>",
+        "<img class=cover width=40 height=25 alt='cover'>",
+        "<img class=inherit width=40 height=25 alt='inherit'>",
+        "<img class=var width=40 height=25 alt='var'>",
+        "<img class=invalid width=40 height=25 alt='invalid'>",
+        "<img class=hidden width=40 height=25 alt='hidden'>",
+    );
+    let doc = parse(markup);
+    let styles =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout(&doc, &styles, vp(220, 100), Limits::default()).unwrap();
+    let found = out
+        .commands()
+        .iter()
+        .filter_map(|command| {
+            if let DrawKind::ImagePlaceholder {
+                alt,
+                fit,
+                position,
+                clip_proven,
+            } = command.kind
+            {
+                Some((
+                    out.text(alt).unwrap(),
+                    fit,
+                    position,
+                    command.rect,
+                    clip_proven,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 5);
+    for ((name, fit, position, rect, clip_proven), (expected_name, expected_fit, expected_position)) in
+        found.iter().zip([
+            ("default", Fit::Fill, "50% 50%"),
+            ("cover", Fit::Cover, "30% 45%"),
+            ("inherit", Fit::Contain, "top left"),
+            ("var", Fit::Cover, "center 25%"),
+            ("invalid", Fit::Fill, "50% 50%"),
+        ])
+    {
+        assert_eq!(
+            (*name, *fit, *position),
+            (expected_name, expected_fit, Position::parse(expected_position).unwrap())
+        );
+        assert_eq!((rect.width, rect.height, *clip_proven), (40, 25, true));
+    }
+    // Same geometry as the same authored dimensions and visibility without
+    // object mapping declarations. Neither mapping grants a real resource.
+    let control = parse(concat!(
+        "<style>img.hidden{display:none}</style>",
+        "<img width=40 height=25 alt='default'>",
+        "<img class=cover width=40 height=25 alt='cover'>",
+        "<img class=inherit width=40 height=25 alt='inherit'>",
+        "<img class=var width=40 height=25 alt='var'>",
+        "<img class=invalid width=40 height=25 alt='invalid'>",
+        "<img class=hidden width=40 height=25 alt='hidden'>",
+    ));
+    let control_styles =
+        space_browser::css::compute(&control, &[], space_browser::css::Limits::default()).unwrap();
+    let control_out =
+        layout::layout(&control, &control_styles, vp(220, 100), Limits::default()).unwrap();
+    let control_boxes = control_out
+        .commands()
+        .iter()
+        .filter_map(|command| {
+            if let DrawKind::ImagePlaceholder { clip_proven, .. } = command.kind {
+                Some((command.rect, clip_proven))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found
+            .iter()
+            .map(|(_, _, _, rect, clip)| (*rect, *clip))
+            .collect::<Vec<_>>(),
+        control_boxes
+    );
+
+    // Each box center must still hit the same actual placeholder in both
+    // display lists, independent of the mapping metadata.
+    for (name, _, _, rect, _) in &found {
+        let x = rect.x + rect.width as i32 / 2;
+        let y = rect.y + rect.height as i32 / 2;
+        for page in [&out, &control_out] {
+            let hit = page.hit_test(Scroll::default(), x, y).unwrap();
+            let DrawKind::ImagePlaceholder { alt, .. } = hit.command.kind else {
+                panic!("image center did not hit an image placeholder");
+            };
+            assert_eq!(hit.command.rect, *rect);
+            assert_eq!(page.text(alt), Some(*name));
+        }
+    }
+}
+
+#[test]
 fn inline_spaces_collapse_across_distinct_text_nodes() {
     let doc = parse("<p>a   <span> b </span> c</p>");
     let out = layout::layout(&doc, &Unstyled, vp(200, 100), Limits::default()).unwrap();

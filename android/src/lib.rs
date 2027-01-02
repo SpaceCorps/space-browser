@@ -514,7 +514,9 @@ fn render_document(
                 font_px,
                 list.text(content).ok_or("gradient text range")?,
             ),
-            layout::DrawKind::ImagePlaceholder { alt, clip_proven } => {
+            layout::DrawKind::ImagePlaceholder {
+                alt, clip_proven, ..
+            } => {
                 let candidate = (image_policy
                     && clip_proven
                     && image_count < MAX_IMAGE_CANDIDATES
