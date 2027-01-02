@@ -3,6 +3,7 @@
 use crate::{
     css::gradient::{self, GradientLine, LinearGradient},
     html::{Document, NodeId, NodeKind},
+    image_fit::{Fit, Position},
 };
 use std::{
     fmt,
@@ -102,6 +103,9 @@ pub enum DrawKind {
     },
     ImagePlaceholder {
         alt: TextRange,
+        /// Authored raster mapping, not a resource or paint authority.
+        fit: Fit,
+        position: Position,
         /// True only when every normal-flow clipping block observed by this
         /// layout pass contains the placeholder on the clipped axes.
         clip_proven: bool,
@@ -1698,11 +1702,21 @@ impl Engine<'_> {
                 .unwrap_or(0);
             let alt = if alt.len() <= 256 { alt } else { &alt[..end] };
             let range = self.text_range(alt)?;
+            let fit = self
+                .get(id, "object-fit")
+                .and_then(Fit::parse)
+                .unwrap_or_default();
+            let position = self
+                .get(id, "object-position")
+                .and_then(Position::parse)
+                .unwrap_or_default();
             self.push(DrawCommand {
                 node: id,
                 rect: r,
                 kind: DrawKind::ImagePlaceholder {
                     alt: range,
+                    fit,
+                    position,
                     clip_proven: true,
                 },
             })?;
