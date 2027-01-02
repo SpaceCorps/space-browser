@@ -487,6 +487,152 @@ fn actual_semantic_mcp_opt_in_pages_real_roles_and_revokes_old_contexts() {
     assert!(!fresh.to_string().contains("Semantic overview"));
 }
 
+
+#[test]
+fn semantic_node_uses_exact_existing_opt_in_projection_and_current_view() {
+    let mut unapproved = Pipe::new(false);
+    let unapproved_context = unapproved.info()["context"].clone();
+    assert!(
+        !unapproved
+            .rpc("tools/list", json!({}))
+            .to_string()
+            .contains("browser.semantic_node")
+    );
+    assert_eq!(
+        unapproved.call(
+            "browser.semantic_node",
+            json!({"context":unapproved_context,"id":0})
+        )["isError"],
+        true
+    );
+
+    let mut p = Pipe::with_options(true, false, true);
+    let context = p.info()["context"].clone();
+    let tools = p.rpc("tools/list", json!({}));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "browser.semantic_node")
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+
+    fn query(p: &mut Pipe, context: &Value, selector: &str) -> u64 {
+        let response = p.call(
+            "browser.query_selector",
+            json!({"context":context,"selector":selector,"limit":1}),
+        );
+        assert_eq!(response["isError"], false);
+        response["structuredContent"]["ids"][0].as_u64().unwrap()
+    }
+    fn lookup(p: &mut Pipe, context: &Value, id: u64) -> Value {
+        let response = p.call("browser.semantic_node", json!({"context":context,"id":id}));
+        assert_eq!(response["isError"], false);
+        let data = &response["structuredContent"];
+        assert_eq!(data["context"], *context);
+        assert_eq!(data["untrusted_document_data"], true);
+        assert_eq!(data["bounds_are_activation_authority"], false);
+        assert!(!data.to_string().contains("SECRET_"));
+        assert!(!data.to_string().contains("https://hidden.example"));
+        data["row"].clone()
+    }
+    fn page(p: &mut Pipe, context: &Value) -> Vec<Value> {
+        let response = p.call(
+            "browser.semantic_tree",
+            json!({"context":context,"offset":0,"limit":128}),
+        );
+        assert_eq!(response["isError"], false);
+        assert!(response["structuredContent"]["next"].is_null());
+        response["structuredContent"]["rows"].as_array().unwrap().clone()
+    }
+
+    let heading = query(&mut p, &context, "h1");
+    let protected = query(&mut p, &context, "#secret");
+    let concealed = query(&mut p, &context, "#concealed");
+    let hidden = query(&mut p, &context, ".hidden");
+    let rows = page(&mut p, &context);
+    for id in [heading, protected] {
+        let row = lookup(&mut p, &context, id);
+        assert_eq!(row, *rows.iter().find(|r| r["id"] == id).unwrap());
+    }
+    assert_eq!(lookup(&mut p, &context, heading)["name"], "Semantic overview");
+    assert_eq!(
+        lookup(&mut p, &context, protected)["states"]["protected"],
+        true
+    );
+    assert!(lookup(&mut p, &context, concealed).is_null());
+    assert!(lookup(&mut p, &context, hidden).is_null());
+    assert!(lookup(&mut p, &context, 39_999).is_null());
+    for invalid in [
+        json!({"context":context,"id":40000}),
+        json!({"context":context,"id":-1}),
+        json!({"context":context,"id":"1"}),
+        json!({"context":context,"id":1.5}),
+        json!({"context":context,"id":heading,"url":"https://example.test/"}),
+        json!({"context":context}),
+    ] {
+        assert_eq!(p.call("browser.semantic_node", invalid)["isError"], true);
+    }
+    let mut foreign = Pipe::with_options(false, false, true);
+    assert_eq!(
+        foreign.call(
+            "browser.semantic_node",
+            json!({"context":context,"id":heading})
+        )["isError"],
+        true
+    );
+
+    let moved = p.call(
+        "browser.scroll",
+        json!({"context":context,"x":0,"y":1000000}),
+    )["structuredContent"]["context"]
+        .clone();
+    assert_ne!(context, moved);
+    assert_eq!(
+        p.call("browser.semantic_node", json!({"context":context,"id":heading}))["isError"],
+        true
+    );
+    let moved_row = lookup(&mut p, &moved, heading);
+    assert!(moved_row["bounds"].is_null());
+    assert_eq!(
+        moved_row,
+        *page(&mut p, &moved).iter().find(|r| r["id"] == heading).unwrap()
+    );
+    let resized = p.call(
+        "browser.set_viewport",
+        json!({"context":moved,"width":320,"height":180}),
+    )["structuredContent"]["context"]
+        .clone();
+    assert_eq!(
+        p.call("browser.semantic_node", json!({"context":moved,"id":heading}))["isError"],
+        true
+    );
+    let resized_row = lookup(&mut p, &resized, heading);
+    assert_eq!(
+        resized_row,
+        *page(&mut p, &resized).iter().find(|r| r["id"] == heading).unwrap()
+    );
+    let next = p.call(
+        "browser.navigate",
+        json!({"context":resized,"page":"second"}),
+    )["structuredContent"]["context"]
+        .clone();
+    assert_eq!(
+        p.call("browser.semantic_node", json!({"context":resized,"id":heading}))["isError"],
+        true
+    );
+    let fresh = page(&mut p, &next);
+    let fresh_heading = fresh
+        .iter()
+        .find(|row| row["name"] == "Second fixture")
+        .unwrap();
+    assert_eq!(
+        lookup(&mut p, &next, fresh_heading["id"].as_u64().unwrap()),
+        *fresh_heading
+    );
+    assert_eq!(p.info()["context"], next);
+}
+
 #[test]
 fn actual_responsive_viewport_recomputes_paint_and_semantics_atomically() {
     let mut p = Pipe::spawn(true, false, true, "responsive.html", "411x587");
