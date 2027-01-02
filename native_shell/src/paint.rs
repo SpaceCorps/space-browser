@@ -640,10 +640,7 @@ impl Painter {
                     }
                 }
                 DrawKind::ImagePlaceholder {
-                    alt,
-                    fit,
-                    position,
-                    ..
+                    alt, fit, position, ..
                 } => {
                     if let Some(image) = shell.image(v.command.node)
                         && canvas.raster_image(rect, clip, image, fit, position, &mut image_budget)
