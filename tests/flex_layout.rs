@@ -718,8 +718,7 @@ fn rounded_metadata_uses_final_shifted_flex_and_stretched_grid_boxes() {
             .commands()
             .iter()
             .find(|cmd| {
-                cmd.node == id(&doc, name)
-                    && cmd.kind == DrawKind::Fill(Color(170, 187, 204, 255))
+                cmd.node == id(&doc, name) && cmd.kind == DrawKind::Fill(Color(170, 187, 204, 255))
             })
             .unwrap();
         assert_eq!(command.rect, expected);
