@@ -353,3 +353,112 @@ fn class_attribute_index_preserves_exact_compounds_ancestry_and_duplicates() {
     assert_eq!(queried.len(), 4);
     assert!(!queried.contains(&by_id(&d, "prefix")));
 }
+
+#[test]
+fn flat_negation_restores_real_static_selector_patterns() {
+    let d = doc(
+        "<body><div class=help><details open><summary id=summary>Summary</summary><p id=answer>Answer</p></details></div><div class=pilot-dialog><label id=visible>Visible</label><label id=hidden hidden>Hidden</label></div><div id=pilot><button id=first>First</button><button id=second>Second</button></div><div id=panel><input id=text type=text><input id=check type=checkbox><textarea id=area>Text</textarea><select id=select><option>One</option></select></div></body>",
+    );
+    // These are small original declarations exercising selector shapes observed
+    // in the actual captured SpaceCorps Mods stylesheets.
+    let sheet = ".help details > :not(summary){margin-left:42px;color:navy}.pilot-dialog label:not([hidden]){display:block;margin-top:12px}body:not(.workshop) #pilot{min-width:54px}body:not(.workshop) #pilot button+button{display:none}#panel input:not([type=checkbox]),#panel textarea,#panel select{width:100%;display:block}";
+    let s = css::compute(&d, &[sheet], css::Limits::default()).unwrap();
+    assert_eq!(value(&s, &d, "answer", Property::MarginLeft), "42px");
+    assert_ne!(value(&s, &d, "summary", Property::MarginLeft), "42px");
+    assert_eq!(value(&s, &d, "answer", Property::Color), "navy");
+    assert_eq!(value(&s, &d, "visible", Property::MarginTop), "12px");
+    assert_eq!(value(&s, &d, "hidden", Property::Display), "none");
+    assert_eq!(value(&s, &d, "pilot", Property::MinWidth), "54px");
+    assert_ne!(value(&s, &d, "first", Property::Display), "none");
+    assert_eq!(value(&s, &d, "second", Property::Display), "none");
+    for id in ["text", "area", "select"] {
+        assert_eq!(value(&s, &d, id, Property::Width), "100%");
+    }
+    assert_ne!(value(&s, &d, "check", Property::Width), "100%");
+    let out = space_browser::layout::layout(
+        &d,
+        &s,
+        space_browser::layout::Viewport {
+            width: 411,
+            height: 587,
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let text: Vec<_> = out
+        .commands()
+        .iter()
+        .filter_map(|c| match c.kind {
+            space_browser::layout::DrawKind::Text { content, .. } => out.text(content),
+            _ => None,
+        })
+        .collect();
+    assert!(text.contains(&"Answer"));
+    assert!(text.contains(&"First"));
+    assert!(!text.contains(&"Second"));
+}
+
+#[test]
+fn negation_compound_specificity_and_sibling_context() {
+    let d = doc(
+        "<section><p id=first class='x y skip' data-state=ON>First</p><!--gap--><p id=second class='x y skip' data-state=off>Second</p><p id=third class='x y'>Third</p></section><div id=other class='x y'>Other</div>",
+    );
+    let sheet = "p:not(.skip[data-state=on i]){padding-left:12px}p:not(:first-child){margin-left:9px}.x:not(#missing){color:red}.x.y{color:blue}.x:not(p){font-size:21px}.x.y{font-size:18px}:not(*){width:99px}";
+    let s = css::compute(&d, &[sheet], css::Limits::default()).unwrap();
+    assert_ne!(value(&s, &d, "first", Property::PaddingLeft), "12px");
+    assert_eq!(value(&s, &d, "second", Property::PaddingLeft), "12px");
+    assert_eq!(value(&s, &d, "third", Property::PaddingLeft), "12px");
+    assert_ne!(value(&s, &d, "first", Property::MarginLeft), "9px");
+    assert_eq!(value(&s, &d, "second", Property::MarginLeft), "9px");
+    assert_eq!(value(&s, &d, "other", Property::Color), "red");
+    assert_eq!(value(&s, &d, "other", Property::FontSize), "18px");
+    assert_ne!(value(&s, &d, "other", Property::Width), "99px");
+    assert_eq!(css::query_basic(&d, "p:not(.skip)", 32).unwrap(), None);
+}
+
+#[test]
+fn unsupported_negation_invalidates_entire_list_and_bounds_inner_work() {
+    let d = doc("<p id=x class=a>Text</p>");
+    for invalid in [
+        "p:not()",
+        "p:not(.a,.b)",
+        "p:not(.a .b)",
+        "p:not(.a>.b)",
+        "p:not(:not(.a))",
+        "p:not(:hover)",
+        "p:not (.a)",
+        "p:not/**/(.a)",
+        "p:not([class])junk",
+        "p:not(::before)",
+    ] {
+        let sheet = format!("p{{color:green}} #x,{invalid}{{color:red!important}}");
+        let s = css::compute(&d, &[&sheet], css::Limits::default()).unwrap();
+        assert_eq!(value(&s, &d, "x", Property::Color), "green", "{invalid}");
+    }
+    assert_eq!(
+        css::compute(
+            &d,
+            &[".a:not(.b.c){color:red}"],
+            css::Limits {
+                max_simple_selectors: 3,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        css::Error::Limit("simple selectors")
+    );
+    let sheet = "p:not([class*=unmatched]){color:red}";
+    let baseline = css::compute(&d, &[sheet], css::Limits::default()).unwrap();
+    assert_eq!(
+        css::compute(
+            &d,
+            &[sheet],
+            css::Limits {
+                max_match_work: baseline.stats().match_work - 1,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        css::Error::Limit("selector/cascade work")
+    );
+}

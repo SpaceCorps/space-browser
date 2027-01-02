@@ -29,6 +29,7 @@ enum Simple {
     FirstChild,
     LastChild,
     OnlyChild,
+    Not(Box<Compound>),
     Id(String),
     Class(String),
     Attribute {
@@ -63,24 +64,49 @@ impl Selector {
                     .saturating_mul(std::mem::size_of::<Combinator>()),
             );
         for part in &self.parts {
-            bytes = bytes
-                .saturating_add(part.tag.as_ref().map_or(0, String::capacity))
-                .saturating_add(
-                    part.simples
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Simple>()),
-                );
-            for simple in &part.simples {
-                bytes = bytes.saturating_add(match simple {
-                    Simple::Root | Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => 0,
-                    Simple::Id(s) | Simple::Class(s) => s.capacity(),
-                    Simple::Attribute { name, value, .. } => {
-                        name.capacity().saturating_add(value.capacity())
-                    }
-                });
-            }
+            bytes = bytes.saturating_add(part.retained_dynamic_bytes());
         }
         bytes
+    }
+}
+impl Compound {
+    fn retained_dynamic_bytes(&self) -> usize {
+        let mut bytes = self
+            .tag
+            .as_ref()
+            .map_or(0, String::capacity)
+            .saturating_add(
+                self.simples
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Simple>()),
+            );
+        for simple in &self.simples {
+            bytes = bytes.saturating_add(match simple {
+                Simple::Root | Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => 0,
+                Simple::Id(s) | Simple::Class(s) => s.capacity(),
+                Simple::Attribute { name, value, .. } => {
+                    name.capacity().saturating_add(value.capacity())
+                }
+                Simple::Not(inner) => {
+                    std::mem::size_of::<Compound>().saturating_add(inner.retained_dynamic_bytes())
+                }
+            });
+        }
+        bytes
+    }
+    fn needs_class_attributes(&self) -> bool {
+        self.simples.iter().any(|simple| match simple {
+            Simple::Class(_) => true,
+            Simple::Not(inner) => inner.needs_class_attributes(),
+            _ => false,
+        })
+    }
+    fn needs_siblings(&self) -> bool {
+        self.simples.iter().any(|simple| match simple {
+            Simple::FirstChild | Simple::LastChild | Simple::OnlyChild => true,
+            Simple::Not(inner) => inner.needs_siblings(),
+            _ => false,
+        })
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -186,43 +212,71 @@ impl<'a> Cursor<'a> {
         })
     }
 }
-fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
-    let mut c = Cursor { t: trim(t), i: 0 };
-    let mut parts = Vec::new();
-    let mut combinators = Vec::new();
-    let mut specificity = Specificity::default();
-    let mut simple_count = 0usize;
-    loop {
-        let mut compound = Compound::default();
-        let mut valid = false;
-        if let Some(tag) = c.ident() {
-            compound.tag = Some(tag.to_ascii_lowercase());
-            specificity.2 = specificity.2.saturating_add(1);
-            valid = true;
-        } else if c.delim('*') {
-            valid = true;
+// Only the outer compound permits :not; recursive parsing is at most one level.
+fn compound_selector(
+    c: &mut Cursor<'_>,
+    b: &Budget,
+    specificity: &mut Specificity,
+    simple_count: &mut usize,
+    allow_not: bool,
+) -> Result<Option<Compound>, Error> {
+    let mut compound = Compound::default();
+    let mut valid = false;
+    if let Some(tag) = c.ident() {
+        compound.tag = Some(tag.to_ascii_lowercase());
+        specificity.2 = specificity.2.saturating_add(1);
+        valid = true;
+    } else if c.delim('*') {
+        valid = true;
+    }
+    if valid && !allow_not {
+        *simple_count += 1;
+        if *simple_count > b.limits.max_simple_selectors {
+            return Err(Error::Limit("simple selectors"));
         }
-        loop {
-            let simple = match c.peek().map(|t| &t.kind) {
-                Some(Kind::Hash(s, true)) => {
-                    let s = s.clone();
-                    c.next();
-                    specificity.0 = specificity.0.saturating_add(1);
-                    Simple::Id(s)
-                }
-                Some(Kind::Delim('.')) => {
-                    c.next();
-                    let Some(name) = c.ident() else {
+    }
+    loop {
+        let simple = match c.peek().map(|t| &t.kind) {
+            Some(Kind::Hash(s, true)) => {
+                let s = s.clone();
+                c.next();
+                specificity.0 = specificity.0.saturating_add(1);
+                Simple::Id(s)
+            }
+            Some(Kind::Delim('.')) => {
+                c.next();
+                let Some(name) = c.ident() else {
+                    return Ok(None);
+                };
+                specificity.1 = specificity.1.saturating_add(1);
+                Simple::Class(name)
+            }
+            Some(Kind::Colon) => {
+                c.next();
+                let Some(name) = c.ident() else {
+                    return Ok(None);
+                };
+                if name.eq_ignore_ascii_case("not") {
+                    // A functional pseudo must have its opening parenthesis immediately
+                    // after the name. Restrict its argument to exactly one compound.
+                    if !allow_not
+                        || c.peek().is_none_or(|t| t.start != c.t[c.i - 1].end)
+                        || !c.kind(&Kind::Lparen)
+                    {
+                        return Ok(None);
+                    }
+                    c.ws();
+                    let Some(inner) = compound_selector(c, b, specificity, simple_count, false)?
+                    else {
                         return Ok(None);
                     };
-                    specificity.1 = specificity.1.saturating_add(1);
-                    Simple::Class(name)
-                }
-                Some(Kind::Colon) => {
-                    c.next();
-                    let Some(name) = c.ident() else {
+                    c.ws();
+                    if !c.kind(&Kind::Rparen) {
                         return Ok(None);
-                    };
+                    }
+                    // :not contributes its argument's specificity only.
+                    Simple::Not(Box::new(inner))
+                } else {
                     specificity.1 = specificity.1.saturating_add(1);
                     match name.to_ascii_lowercase().as_str() {
                         "root" => Simple::Root,
@@ -232,26 +286,41 @@ fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
                         _ => return Ok(None),
                     }
                 }
-                Some(Kind::Lbracket) => {
-                    c.next();
-                    let Some(a) = c.attribute() else {
-                        return Ok(None);
-                    };
-                    specificity.1 = specificity.1.saturating_add(1);
-                    a
-                }
-                _ => break,
-            };
-            valid = true;
-            compound.simples.push(simple);
-            simple_count += 1;
-            if simple_count > b.limits.max_simple_selectors {
-                return Err(Error::Limit("simple selectors"));
             }
+            Some(Kind::Lbracket) => {
+                c.next();
+                let Some(a) = c.attribute() else {
+                    return Ok(None);
+                };
+                specificity.1 = specificity.1.saturating_add(1);
+                a
+            }
+            _ => break,
+        };
+        valid = true;
+        compound.simples.push(simple);
+        *simple_count += 1;
+        if *simple_count > b.limits.max_simple_selectors {
+            return Err(Error::Limit("simple selectors"));
         }
-        if !valid {
+    }
+    if !valid {
+        return Ok(None);
+    }
+    Ok(Some(compound))
+}
+fn one(t: &[Token], b: &Budget) -> Result<Option<Selector>, Error> {
+    let mut c = Cursor { t: trim(t), i: 0 };
+    let mut parts = Vec::new();
+    let mut combinators = Vec::new();
+    let mut specificity = Specificity::default();
+    let mut simple_count = 0usize;
+    loop {
+        let Some(compound) =
+            compound_selector(&mut c, b, &mut specificity, &mut simple_count, true)?
+        else {
             return Ok(None);
-        }
+        };
         parts.push(compound);
         if parts.len() > b.limits.max_selector_parts {
             return Err(Error::Limit("selector parts"));
@@ -575,6 +644,13 @@ impl Compound {
                         return Ok(false);
                     }
                 }
+                Simple::Not(inner) => {
+                    // The inner match charges the ordinary compound, attribute and
+                    // sibling work; errors must propagate, never become a negated match.
+                    if inner.matches(ctx, id, b)? {
+                        return Ok(false);
+                    }
+                }
                 Simple::Class(value) => {
                     let Some(a) = ctx.class_attribute(id, b)? else {
                         return Ok(false);
@@ -618,22 +694,13 @@ fn parent(doc: &Document, id: NodeId) -> Option<NodeId> {
 }
 impl Selector {
     pub(crate) fn needs_class_attributes(&self) -> bool {
-        self.parts
-            .iter()
-            .any(|part| part.simples.iter().any(|s| matches!(s, Simple::Class(_))))
+        self.parts.iter().any(Compound::needs_class_attributes)
     }
     pub(crate) fn needs_siblings(&self) -> bool {
         self.combinators
             .iter()
             .any(|c| matches!(c, Combinator::Adjacent | Combinator::Subsequent))
-            || self.parts.iter().any(|part| {
-                part.simples.iter().any(|s| {
-                    matches!(
-                        s,
-                        Simple::FirstChild | Simple::LastChild | Simple::OnlyChild
-                    )
-                })
-            })
+            || self.parts.iter().any(Compound::needs_siblings)
     }
     pub(crate) fn key(&self) -> Key {
         let c = self.parts.last().unwrap();
