@@ -34,10 +34,15 @@ jobs:
       - name: Test Java HTTPS policy and bounded response parser
         run: |
           mkdir -p "$RUNNER_TEMP/space-browser-java-tests"
-          javac --release 8 -Xlint:all -Werror -d "$RUNNER_TEMP/space-browser-java-tests" android/java/tech/spacecorps/browser/SafeHttps.java android/java/tech/spacecorps/browser/ImageRetention.java android/java/tech/spacecorps/browser/GradientWire.java android/tests/tech/spacecorps/browser/SafeHttpsTest.java android/java/tech/spacecorps/browser/PaintHeader.java android/java/tech/spacecorps/browser/PanPosition.java android/java/tech/spacecorps/browser/TapGesture.java android/tests/tech/spacecorps/browser/PanGeometryTest.java
+          javac --release 8 -Xlint:all -Werror -d "$RUNNER_TEMP/space-browser-java-tests" android/java/tech/spacecorps/browser/SafeHttps.java android/java/tech/spacecorps/browser/ImageRetention.java android/java/tech/spacecorps/browser/GradientWire.java android/tests/tech/spacecorps/browser/SafeHttpsTest.java android/java/tech/spacecorps/browser/PaintHeader.java android/java/tech/spacecorps/browser/PanPosition.java android/java/tech/spacecorps/browser/TapGesture.java android/tests/tech/spacecorps/browser/PanGeometryTest.java android/java/tech/spacecorps/browser/PreviewIdentity.java android/tests/tech/spacecorps/browser/PreviewIdentityTest.java
           java -cp "$RUNNER_TEMP/space-browser-java-tests" tech.spacecorps.browser.SafeHttpsTest
           java -cp "$RUNNER_TEMP/space-browser-java-tests" tech.spacecorps.browser.PanGeometryTest
+          java -cp "$RUNNER_TEMP/space-browser-java-tests" tech.spacecorps.browser.PreviewIdentityTest
       - name: Build actual two-ABI unsigned APK
+        env:
+          SPACE_BROWSER_PREVIEW_SHA: ${{ github.sha }}
+          SPACE_BROWSER_PREVIEW_RUN: ${{ github.run_id }}
+          SPACE_BROWSER_PREVIEW_ATTEMPT: ${{ github.run_attempt }}
         run: |
           source android/sdk-env.sh
           sdkmanager --install 'platforms;android-35' 'build-tools;35.0.0' 'ndk;29.0.14206865'
@@ -54,7 +59,7 @@ jobs:
           trap 'rm -f -- "$RUNNER_TEMP/emulator-test.jks"' EXIT
           dir="$RUNNER_TEMP/android-test-only"
           mkdir "$dir"
-          file="space-browser-v$version-android-ci-test.apk"
+          file="$(python3 android/preview_identity.py filename "$version" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT")"
           "$bt/apksigner" sign --ks "$RUNNER_TEMP/emulator-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias emulator-test --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$dir/$file" "android/out/space-browser-v$version-android-unsigned.apk"
           "$bt/apksigner" sign --ks "$RUNNER_TEMP/emulator-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias emulator-test --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --v4-signing-enabled false --out "$RUNNER_TEMP/decoder-fixture/decoder-fixture-test.apk" "$RUNNER_TEMP/decoder-fixture/decoder-fixture-unsigned.apk"
           "$bt/apksigner" verify --verbose "$RUNNER_TEMP/decoder-fixture/decoder-fixture-test.apk"
@@ -63,7 +68,7 @@ jobs:
           grep -Fq 'Verified using v2 scheme (APK Signature Scheme v2): true' "$dir/signature.txt"
           (cd "$dir" && sha256sum "$file" > "$file.sha256")
           cp android/out/badging.txt android/out/permissions.txt "$dir/"
-          printf 'TEST APK ONLY. Static public HTTPS developer preview, ephemeral CI signing certificate. Uninstall before official release or another CI-test build. Not distributed via GitHub Releases. Check the terminal emulator smoke evidence for this exact run; this candidate artifact alone does not prove installation.\nExact source: %s\nCI run: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$dir/README.txt"
+          printf 'TEST APK ONLY. Static public HTTPS developer preview, ephemeral CI signing certificate. Uninstall before official release or another CI-test build. Not distributed via GitHub Releases. Check the terminal emulator smoke evidence for this exact run; this candidate artifact alone does not prove installation.\nExact source: %s\nCI run: %s\nCI attempt: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$dir/README.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: success() && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
         with:
@@ -77,10 +82,10 @@ jobs:
           bash android/start-emulator.sh
           read -r version _ < <(python3 android/version.py)
           dir="$RUNNER_TEMP/android-test-only"
-          file="space-browser-v$version-android-ci-test.apk"
+          file="$(python3 android/preview_identity.py filename "$version" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT")"
           (cd "$dir" && sha256sum "$file" | cmp - "$file.sha256")
           bash android/smoke-decoder-isolation.sh "$dir/$file" "$RUNNER_TEMP/decoder-fixture/decoder-fixture-test.apk" "$RUNNER_TEMP/space-browser-android-smoke"
-          bash android/smoke-apk.sh "$dir/$file" "$RUNNER_TEMP/space-browser-android-smoke"
+          bash android/smoke-apk.sh "$dir/$file" "$RUNNER_TEMP/space-browser-android-smoke" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
           (cd "$dir" && sha256sum "$file" | cmp - "$file.sha256")
           cp "$dir/$file.sha256" "$RUNNER_TEMP/space-browser-android-smoke/tested-apk.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

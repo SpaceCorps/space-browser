@@ -22,6 +22,13 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf -- "$STAGE"' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$STAGE/target}"
 mkdir -p "$STAGE/lib/arm64-v8a" "$STAGE/lib/x86_64" "$STAGE/classes" "$STAGE/dex" "$STAGE/assets/notices"
+# Preview metadata is explicit opt-in, never inferred from ambient GitHub
+# environment. The tagged release lane refuses any preview request.
+preview_checked=""
+if [[ -v SPACE_BROWSER_PREVIEW_SHA || -v SPACE_BROWSER_PREVIEW_RUN || -v SPACE_BROWSER_PREVIEW_ATTEMPT ]]; then
+  preview_checked="$(git rev-parse HEAD)"
+fi
+python3 android/preview_identity.py stage "$VERSION" "$#" "$preview_checked" "$STAGE/assets/ci-preview.txt"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${MIN_API}-clang"
 export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android${MIN_API}-clang"
 for config in 'aarch64-linux-android arm64-v8a aarch64-linux-android' 'x86_64-linux-android x86_64 x86_64-linux-android'; do
@@ -42,6 +49,7 @@ cp "$STAGE/dex/classes.dex" "$STAGE/classes.dex"
 FILE="space-browser-v$VERSION-android-unsigned.apk"
 "$BT/zipalign" -f -P 16 4 "$STAGE/unaligned.apk" "$OUT/$FILE"
 "$BT/zipalign" -c -P 16 4 "$OUT/$FILE"
+python3 android/preview_identity.py verify "$OUT/$FILE" "$VERSION" "$#" "$preview_checked"
 "$BT/aapt2" dump badging "$OUT/$FILE" | tee "$OUT/badging.txt"
 grep -Fq "package: name='tech.spacecorps.browser' versionCode='$CODE' versionName='$VERSION'" "$OUT/badging.txt"
 grep -Fq "launchable-activity: name='tech.spacecorps.browser.MainActivity'" "$OUT/badging.txt"
