@@ -1,0 +1,28 @@
+name: Local semantic MCP
+on:
+  pull_request:
+    paths:
+      - 'agent_control/**'
+      - 'accessibility/**'
+      - '.github/workflows/agent-semantic.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  semantic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.semantic-target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+      - run: cargo +1.101.0 fetch --locked --manifest-path agent_control/Cargo.toml
+      - run: cargo +1.101.0 fmt --manifest-path accessibility/Cargo.toml --check
+      - run: cargo +1.101.0 fmt --manifest-path agent_control/Cargo.toml --check
+      - run: cargo +1.101.0 test --locked --offline --manifest-path accessibility/Cargo.toml -j 2
+      - run: cargo +1.101.0 test --locked --offline --manifest-path agent_control/Cargo.toml -j 2
+      - run: cargo +1.101.0 clippy --locked --offline --manifest-path accessibility/Cargo.toml --all-targets -j 2 -- -D warnings
+      - run: cargo +1.101.0 clippy --locked --offline --manifest-path agent_control/Cargo.toml --all-targets -j 2 -- -D warnings

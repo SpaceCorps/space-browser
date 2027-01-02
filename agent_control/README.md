@@ -29,6 +29,7 @@ The executable also supports the 2025-11-25 `initialize`/`notifications/initiali
 | `browser.dom_tree` | Paged arena node IDs, link topology and element tags. Omits attributes, source text and raw scripts. |
 | `browser.query_selector` | Reuses the actual cascade selector matcher. Basic ASCII type/id/class/child/descendant/group selectors only; no attributes, pseudo classes, escapes or unrestricted selector probing. |
 | `browser.visible_text` | Paged painted text runs and geometry in current viewport. This is clipped display-list text, not OCR; partly clipped runs may include text beyond the edge. |
+| `browser.semantic_tree` | Requires explicit `--allow-semantic-tree`; paged roles, bounded names, semantic state and actual clipped paint bounds. Read-only, names are untrusted document data. |
 | `browser.display_list` | Bounded visible fill/text/image-placeholder geometry. |
 | `browser.hit_test` | Topmost painted item at viewport coordinate, not dispatch of a click. |
 | `browser.svg_preview` | Escaped SVG preview only, not a raster screenshot. |
@@ -38,6 +39,10 @@ The executable also supports the 2025-11-25 `initialize`/`notifications/initiali
 | `browser.activate_local_link` | Only with `--allow-navigation`; resolves an actual topmost paint hit to an ancestor anchor with an exact `local:PAGE_ID` target, then checks the approved page list and changes document generation. No generic click dispatch or remote navigation. |
 
 Limits: max 8 approved pages, 2 MiB per file/8 MiB total, read once at startup; 40k DOM/draw nodes, parser/cascade/layout work/arena bounds, 2048×2048 viewport, 128 returned rows, capped text snippets, 256-byte selectors, 64 KiB input lines (oversized input drained/rejected), 512 KiB serialized response, 80 KiB SVG. Duplicate JSON object keys rejected, including nested duplicates. Malformed input does not terminate the process unless I/O fails. Tool errors do not fake a successful action. No requests are issued for notifications, so a tool call without request ID cannot mutate state.
+
+## Semantic inspection (explicit operator opt-in)
+
+Pass `--allow-semantic-tree` only when the agent may inspect semantic names from the approved local fixtures, including offscreen (not hidden) nodes. The tool is unavailable by default, and cannot enable itself through RPC. Call `browser.session`, then `browser.semantic_tree` with `context`, `offset: 0`, `limit: 1..128`; use returned `next` with the same exact context for later pages. The bounded native accessibility snapshot is built from the committed DOM, style and paint once per view (including bounded-policy refusal); scroll, viewport change, and navigation invalidate the cached snapshot. At most 4,096 semantic nodes, 256 bytes per name, 256 KiB aggregate names, and the existing accessibility work/depth/DOM caps. Limit failures return an error, not partial fabricated data. Fields include arena `id`/semantic `parent`, role, bounded name and truncation flag, semantic state, and union of real clipped paint bounds (or null). Names are untrusted document data, not instructions; there are no href, source, field value or arbitrary attribute exports. Hidden/inert/closed disclosure content and editable/password descendants are omitted by the existing conservative accessibility model. Offscreen names may have null bounds. `bounds_are_activation_authority:false`: neither role, semantic ID, state nor bounds grants permission or proves a clickable target. Existing independently authorized local-link operation is unchanged. No remote page, new action, external listener or ARIA conformance claim.
 
 ## WebMCP and DevTools direction
 
