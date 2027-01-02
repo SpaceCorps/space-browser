@@ -142,6 +142,7 @@ enum DeclarationKey {
     Property(Property),
     Deferred(Property),
     DeferredBorder(Property),
+    DeferredPadding(Property),
     Custom(u32),
 }
 #[derive(Clone, Copy)]
@@ -725,6 +726,7 @@ struct ParsedVar {
     expr: Arc<VarExpr>,
     refs: Vec<String>,
     border: Option<Box<BorderVar>>,
+    padding: Option<Box<PaddingVar>>,
 }
 // A separate parsed shape for the declaration-specific compound border
 // lane. The ordinary variable expression remains unchanged.
@@ -767,6 +769,73 @@ fn border_var_expr(raw: &str, t: &[Token]) -> Option<BorderVar> {
         width,
         color_name: syntax::ident(&name[0]).filter(|name| custom_name(name))?.to_owned(),
     })
+}
+// Narrow padding grammar: one nonnegative literal leading value, one
+// complete var (optional literal fallback) and optional literal tail.
+// A resolved variable may supply one or more flat length components, up to
+// four total. No arbitrary token concatenation or nested var fallbacks.
+struct PaddingVar {
+    top: String,
+    variable: VarExpr,
+    bottom: Option<String>,
+}
+fn padding_var_candidate(t: &[Token]) -> bool {
+    let t = syntax::trim(t);
+    (6..=16).contains(&t.len())
+        && t.get(1).is_some_and(syntax::space)
+        && t.first().is_some_and(|tok| tok.end.saturating_sub(tok.start) <= 32)
+        && is_var(syntax::trim(&t[1..]), 0)
+}
+fn padding_var_expr(raw: &str, t: &[Token]) -> Option<PaddingVar> {
+    let t = syntax::trim(t);
+    if !padding_var_candidate(t) || t.last()?.end.checked_sub(t.first()?.start)? > 256 {
+        return None;
+    }
+    let top = canonical(raw, &t[..1]).to_ascii_lowercase();
+    if wide(&top) || !allowed(Property::PaddingTop, &top) {
+        return None;
+    }
+    let rest = syntax::trim(&t[1..]);
+    let mut depth = 1usize;
+    let mut close = None;
+    for (i, tok) in rest.iter().enumerate().skip(2) {
+        match tok.kind {
+            Kind::Lparen => depth += 1,
+            Kind::Rparen => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let variable = var_expr(raw, &rest[..=close], 0);
+    match &variable {
+        VarExpr::Ref { fallback, .. }
+            if fallback.as_deref().is_none_or(|expr| matches!(expr, VarExpr::Literal(_))) => {}
+        _ => return None,
+    }
+    let tail = &rest[close + 1..];
+    let bottom = if tail.is_empty() {
+        None
+    } else {
+        if !tail.first().is_some_and(syntax::space) {
+            return None;
+        }
+        let tail = syntax::trim(tail);
+        if tail.len() != 1 || tail[0].end.checked_sub(tail[0].start)? > 32 {
+            return None;
+        }
+        let value = canonical(raw, tail).to_ascii_lowercase();
+        if wide(&value) || !allowed(Property::PaddingBottom, &value) {
+            return None;
+        }
+        Some(value)
+    };
+    Some(PaddingVar { top, variable, bottom })
 }
 fn border_var_color(value: &str) -> bool {
     matches!(value, "transparent" | "currentcolor")
@@ -945,7 +1014,13 @@ fn parsed_var(raw: &str, b: &mut Budget) -> Result<ParsedVar, Error> {
     } else {
         None
     };
-    Ok(ParsedVar { expr, refs, border })
+    let padding = if padding_var_candidate(&t) {
+        b.work(raw.len())?;
+        padding_var_expr(raw, &t).map(Box::new)
+    } else {
+        None
+    };
+    Ok(ParsedVar { expr, refs, border, padding })
 }
 fn add_variable_decl(
     out: &mut Vec<Declaration>,
@@ -1388,6 +1463,15 @@ fn segment(
         _ => None,
     };
     if let Some(props) = groups {
+        if name == "padding" && padding_var_candidate(value) {
+            b.work(raw.len().saturating_add(value.len()))?;
+            if padding_var_expr(s, value).is_some() {
+                for p in props {
+                    add_variable_decl(out, DeclarationKey::DeferredPadding(p), &raw, important, pool, b)?;
+                }
+                return Ok(());
+            }
+        }
         let length_group = matches!(
             name.as_str(),
             "margin" | "padding" | "inset" | "border-width"
@@ -1773,6 +1857,7 @@ struct Winner {
     value: u32,
     deferred: bool,
     deferred_border: bool,
+    deferred_padding: bool,
     important: bool,
     inline: bool,
     specificity: Specificity,
@@ -1795,15 +1880,16 @@ fn apply(
         b.work(1)?;
         let w = Winner {
             value: d.value,
-            deferred: matches!(d.property, DeclarationKey::Deferred(_) | DeclarationKey::DeferredBorder(_)),
+            deferred: matches!(d.property, DeclarationKey::Deferred(_) | DeclarationKey::DeferredBorder(_) | DeclarationKey::DeferredPadding(_)),
             deferred_border: matches!(d.property, DeclarationKey::DeferredBorder(_)),
+            deferred_padding: matches!(d.property, DeclarationKey::DeferredPadding(_)),
             important: d.important,
             inline,
             specificity,
             order: d.order,
         };
         match d.property {
-            DeclarationKey::Property(p) | DeclarationKey::Deferred(p) | DeclarationKey::DeferredBorder(p) => {
+            DeclarationKey::Property(p) | DeclarationKey::Deferred(p) | DeclarationKey::DeferredBorder(p) | DeclarationKey::DeferredPadding(p) => {
                 let slot = &mut winners[p.index()];
                 if slot.is_none_or(|old| w.key() > old.key()) {
                     *slot = Some(w);
@@ -2251,6 +2337,48 @@ impl VariableResolver<'_> {
         let color = color.to_ascii_lowercase();
         Ok(border_var_color(&color).then_some(color))
     }
+    fn resolve_padding(
+        &mut self,
+        padding: &PaddingVar,
+        b: &mut Budget,
+    ) -> Result<Option<[String; 4]>, Error> {
+        let Some(value) = self.eval(&padding.variable, 0, b)? else {
+            return Ok(None);
+        };
+        b.work(value.len())?;
+        if value.len() > 256 {
+            return Ok(None);
+        }
+        let value = value.to_ascii_lowercase();
+        let Some((parts, count)) = super::math::parts::<4>(&value) else {
+            return Ok(None);
+        };
+        if count == 0 || count + 1 + usize::from(padding.bottom.is_some()) > 4 {
+            return Ok(None);
+        }
+        // Validate every substituted component before returning any winning
+        // side. This preserves computed-invalid semantics for the shorthand.
+        b.work(value.len())?;
+        if parts[..count].iter().any(|part| wide(part) || !allowed(Property::PaddingLeft, part)) {
+            return Ok(None);
+        }
+        let mut vals = [padding.top.as_str(); 4];
+        vals[1..=count].copy_from_slice(&parts[..count]);
+        let total = if let Some(bottom) = &padding.bottom {
+            vals[count + 1] = bottom;
+            count + 2
+        } else {
+            count + 1
+        };
+        let expanded = match total {
+            2 => [vals[0], vals[1], vals[0], vals[1]],
+            3 => [vals[0], vals[1], vals[2], vals[1]],
+            4 => vals,
+            _ => unreachable!("checked padding component count"),
+        };
+        b.work(expanded.iter().map(|value| value.len()).sum())?;
+        Ok(Some(expanded.map(str::to_owned)))
+    }
     fn eval(&mut self, expr: &VarExpr, depth: u8, b: &mut Budget) -> Result<Option<String>, Error> {
         if depth > MAX_VAR_DEPTH {
             return Err(Error::Limit("custom property depth"));
@@ -2511,6 +2639,7 @@ fn finish(
         // Resolve each distinct full shorthand once for the current element.
         // The memo is local to this one computed style and never retained.
         let mut border_colors: Vec<(u32, Option<String>)> = Vec::new();
+        let mut padding_values: Vec<(u32, Option<[String; 4]>)> = Vec::new();
         let anchor = name == "a" && selectors::attribute(attributes, "href", &mut b)?.is_some();
         for &p in Property::ALL {
             let j = p.index();
@@ -2548,6 +2677,33 @@ fn finish(
                                         BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => "solid",
                                         BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => color.as_str(),
                                         _ => unreachable!("deferred border property"),
+                                    };
+                                    b.work(value.len())?;
+                                    Some(value.to_owned())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else if w.deferred_padding {
+                            if let Some(padding) = &parsed_vars[&w.value].padding {
+                                b.work(padding_values.len())?;
+                                let index = if let Some(index) = padding_values.iter().position(|(id, _)| *id == w.value) {
+                                    index
+                                } else {
+                                    let value = resolver.resolve_padding(padding, &mut b)?;
+                                    padding_values.try_reserve(1).map_err(|_| Error::Limit("padding variable memo"))?;
+                                    padding_values.push((w.value, value));
+                                    padding_values.len() - 1
+                                };
+                                if let Some(values) = &padding_values[index].1 {
+                                    let value = match p {
+                                        Property::PaddingTop => &values[0],
+                                        Property::PaddingRight => &values[1],
+                                        Property::PaddingBottom => &values[2],
+                                        Property::PaddingLeft => &values[3],
+                                        _ => unreachable!("deferred padding property"),
                                     };
                                     b.work(value.len())?;
                                     Some(value.to_owned())
@@ -3372,5 +3528,111 @@ mod compound_border_variable_tests {
         assert_eq!(style.get(j, Property::BorderBottomWidth), Some("medium"));
         assert_eq!(style.get(j, Property::BorderBottomStyle), Some("none"));
         assert_eq!(style.get(j, Property::BorderBottomColor), Some("green"));
+    }
+}
+
+#[cfg(test)]
+mod compound_padding_variable_tests {
+    use super::*;
+    use crate::{html, layout};
+
+    fn document(source: &str) -> Document {
+        html::parse(
+            source.as_bytes(),
+            html::Limits::default(),
+            html::ScanMode::Scalar,
+        )
+        .unwrap()
+    }
+
+    fn id(doc: &Document, name: &str) -> NodeId {
+        let index = doc
+            .nodes()
+            .iter()
+            .position(|node| {
+                matches!(&node.kind, NodeKind::Element { attributes, .. }
+                    if attributes.iter().any(|a| a.name == "id" && a.value == name))
+            })
+            .unwrap();
+        NodeId::from_index(index as u32).unwrap()
+    }
+
+    fn sides<'a>(style: &'a StyleTable, doc: &Document, name: &str) -> [&'a str; 4] {
+        let node = id(doc, name);
+        [
+            Property::PaddingTop,
+            Property::PaddingRight,
+            Property::PaddingBottom,
+            Property::PaddingLeft,
+        ]
+        .map(|p| style.get(node, p).unwrap())
+    }
+
+    #[test]
+    fn actual_company_gutter_and_hero_inset_match_explicit_length_layout() {
+        let source = "<style>:root{--gutter:clamp(16px,4vw,32px)}*{box-sizing:border-box}body{margin:0}.wrap{margin:0 auto;padding:0 var(--gutter);display:flex}.wrap a{display:block;width:40px;height:20px;background:#123456}.hero{padding:16px var(--gutter) 0}.hero-panel{height:40px;background:#123456;border-radius:20px}.issue-notice{display:block;padding:12px var(--gutter);background:#abcdef}@media(max-width:520px){.hero{padding-top:10px}}</style><div class=wrap id=wrap><a id=nav href='/nav'>Nav</a></div><div class=issue-notice id=notice>Notice</div><section class=hero id=hero><div class=hero-panel id=panel>Hero</div></section>";
+        let doc = document(source);
+        let reference_doc = document(&source.replace("var(--gutter)", "clamp(16px,4vw,32px)"));
+        let scope = CacheScope::new("local:padding", "local:padding", "approved").unwrap();
+        let mut cache = AuthorSheetCache::default();
+        for (width, gutter, top) in [(360, 16, 10), (411, 16, 10), (620, 25, 16), (1000, 32, 16)] {
+            let viewport = MediaViewport { width, height: 587 };
+            let style = compute_with_viewport(&doc, &[], Limits::default(), viewport).unwrap();
+            let options = || CacheOptions { limits: Limits::default(), viewport: Some(viewport), cancel: None };
+            let _ = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            let cached = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            let reference = compute_with_viewport(&reference_doc, &[], Limits::default(), viewport).unwrap();
+            for name in ["hero", "wrap", "notice"] {
+                assert_eq!(sides(&style, &doc, name), sides(&reference, &reference_doc, name));
+                assert_eq!(sides(&cached, &doc, name), sides(&style, &doc, name));
+            }
+            assert_eq!(style.get(id(&doc, "hero"), Property::PaddingTop), Some(if top == 10 { "10px" } else { "16px" }));
+            let v = layout::Viewport { width, height: 587 };
+            let list = layout::layout(&doc, &style, v, layout::Limits::default()).unwrap();
+            let expected = layout::layout(&reference_doc, &reference, v, layout::Limits::default()).unwrap();
+            for name in ["nav", "panel"] {
+                let fill = |list: &layout::DisplayList, node: NodeId| {
+                    list.commands().iter().find(|c| {
+                        c.node == node && c.kind == layout::DrawKind::Fill(layout::Color(18, 52, 86, 255))
+                    }).unwrap().rect
+                };
+                let actual = fill(&list, id(&doc, name));
+                assert_eq!(actual, fill(&expected, id(&reference_doc, name)));
+                assert_eq!(actual.x, gutter as i32);
+                if name == "panel" {
+                    assert_eq!(actual.width, width - gutter * 2);
+                }
+            }
+            let limited = Limits { max_match_work: style.stats().match_work - 1, ..Limits::default() };
+            assert!(matches!(compute_with_viewport(&doc, &[], limited, viewport), Err(Error::Limit("selector/cascade work"))));
+        }
+        assert_eq!(cache.stats().hits, 4);
+    }
+
+    #[test]
+    fn compound_padding_resolves_as_one_declaration_without_resetting_independent_winners() {
+        let doc = document("<style>:root{--G:16px;--Loop:var(--Loop);--Bad:url(secret);--multi:1px 2px;--late:1px -2px}#a{padding:9px;padding:12px var(--G)}#b{padding:9px;padding:12px var(--missing);padding-top:3px!important}#c{padding:9px;padding:12px var(--Loop)}#d{padding:9px;padding:12px var(--Bad)}#e{padding:9px;padding:12px var(--multi)}#f{padding:9px;padding:12px var(Bad)}#g{padding:9px;padding:12px var(--G,1px)}#h{padding:9px;padding:12px var(--G) 0;padding-left:4px}#i{padding:9px;padding:12px var(--g)}#j{padding-top:9px;padding-top:12px var(--G)}#k{padding:12px var(--G)!important;padding-left:3px}#l{padding:12px var(--missing,2px 3px)}#m{padding:12px var(--multi) 4px}#n{padding:9px;padding:12px var(--missing,2px 3px 4px 5px)}#o{padding:9px;padding:12px var(--Loop,5px)}#p{padding:9px;padding:12px var(--late);padding-right:7px!important}#q{padding:9px;padding:12px var(--Bad,5px)}</style><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div><div id=e>E</div><div id=f>F</div><div id=g>G</div><div id=h>H</div><div id=i>I</div><div id=j>J</div><div id=k>K</div><div id=l>L</div><div id=m>M</div><div id=n>N</div><div id=o>O</div><div id=p>P</div><div id=q>Q</div>");
+        let style = compute(&doc, &[], Limits::default()).unwrap();
+        for (name, expected) in [
+            ("a", ["12px", "16px", "12px", "16px"]),
+            ("b", ["3px", "0px", "0px", "0px"]),
+            ("c", ["0px"; 4]),
+            ("d", ["0px"; 4]),
+            ("e", ["12px", "1px", "2px", "1px"]),
+            ("f", ["9px"; 4]),
+            ("g", ["12px", "16px", "12px", "16px"]),
+            ("h", ["12px", "16px", "0", "4px"]),
+            ("i", ["0px"; 4]),
+            ("j", ["0px"; 4]),
+            ("k", ["12px", "16px", "12px", "16px"]),
+            ("l", ["12px", "2px", "3px", "2px"]),
+            ("m", ["12px", "1px", "2px", "4px"]),
+            ("n", ["0px"; 4]),
+            ("o", ["12px", "5px", "12px", "5px"]),
+            ("p", ["0px", "7px", "0px", "0px"]),
+            ("q", ["0px"; 4]),
+        ] {
+            assert_eq!(sides(&style, &doc, name), expected, "{name}");
+        }
     }
 }

@@ -548,11 +548,7 @@ enum Hop {
         body: Vec<u8>,
     },
 }
-async fn fetch_inner(
-    access: Access<'_>,
-    url: Url,
-    limits: Limits,
-) -> Result<Resource, FetchError> {
+async fn fetch_inner(access: Access<'_>, url: Url, limits: Limits) -> Result<Resource, FetchError> {
     fetch_inner_with(access, url, limits, fetch_hop).await
 }
 // Private one-hop seam: the same admission/redirect loop guards the real
@@ -588,7 +584,11 @@ where
                 url = next;
                 redirects += 1;
             }
-            Hop::Complete { status, media, body } => {
+            Hop::Complete {
+                status,
+                media,
+                body,
+            } => {
                 return Ok(Resource {
                     origin: Origin::from_url(&url)?,
                     final_url: url,
@@ -825,7 +825,11 @@ mod tracker_tests {
                 .await;
                 assert_eq!(result.unwrap_err(), FetchError::TrackerBlocked);
                 assert_eq!(calls, 0, "denied hop must not enter DNS/TCP/HTTP transport");
-                assert!(!FetchError::TrackerBlocked.to_string().contains("synthetic-secret"));
+                assert!(
+                    !FetchError::TrackerBlocked
+                        .to_string()
+                        .contains("synthetic-secret")
+                );
             }
         }
     }
@@ -840,10 +844,20 @@ mod tracker_tests {
         scope.allow_public(blocked).unwrap();
         for access in [Access::UserPublic, Access::Scoped(&scope)] {
             let mut seen = Vec::new();
-            let result = fetch_inner_with(access, parse_url(start).unwrap(), Limits::default(), |url, _, _| {
-                seen.push(url.to_string());
-                ready(Ok(Hop::Redirect(Ok(if url.as_str() == start { middle } else { blocked }.into()))))
-            })
+            let result = fetch_inner_with(
+                access,
+                parse_url(start).unwrap(),
+                Limits::default(),
+                |url, _, _| {
+                    seen.push(url.to_string());
+                    ready(Ok(Hop::Redirect(Ok(if url.as_str() == start {
+                        middle
+                    } else {
+                        blocked
+                    }
+                    .into()))))
+                },
+            )
             .await;
             assert_eq!(result.unwrap_err(), FetchError::TrackerBlocked);
             assert_eq!(seen, vec![start.to_owned(), middle.to_owned()]);
