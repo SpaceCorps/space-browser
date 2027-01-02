@@ -10,12 +10,12 @@ packet v5 (each at most 32,000 CSS pixels). Horizontal overflow is reachable
 through native touch panning in addition to vertical scrolling; this is not
 zoom or wider CSS reflow. Back/Forward, local configuration state and resize
 restore/clamp both physical scroll offsets, and fresh navigation resets them.
-Link hit tests use page-local coordinates and reject canceled or moved scroll
-gestures. Visible link and image eligibility is clipped against both live host
+Link hit tests require the same positive topmost link at press and release, use page-local coordinates, and reject canceled or moved scroll
+gestures, any multi-touch or over-slop excursion (including batched samples), even if later coordinates return to the press point. Visible link and image eligibility is clipped against both live host
 scroll axes; the existing isolated image and HTTPS policies are unchanged.
 The disposable emulator smoke verifies the offscreen wide-panel link is absent
 initially, appears after real touch panning, navigates only on tap, and is
-reachable again after Back restores the horizontal offset.
+reachable again after Back restores the horizontal offset. The disposable emulator then rotates to landscape and back to portrait, checks actual screenshot orientation, a fresh Rust paint receipt, bounded viewport/page geometry and the still-visible restored link before continuing the original smoke.
 
 ## Build and smoke
 

@@ -14,11 +14,23 @@ impl Pipe {
         Self::with_fixture(writes, false)
     }
     fn with_fixture(writes: bool, fixture_tools: bool) -> Self {
+        Self::with_options(writes, fixture_tools, false)
+    }
+    fn with_options(writes: bool, fixture_tools: bool, semantic: bool) -> Self {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
         let mut command = Command::new(env!("CARGO_BIN_EXE_space-browser-agent-control"));
         command
             .arg("--page")
-            .arg(format!("first={}", fixture.join("first.html").display()))
+            .arg(format!(
+                "first={}",
+                fixture
+                    .join(if semantic {
+                        "semantic.html"
+                    } else {
+                        "first.html"
+                    })
+                    .display()
+            ))
             .arg("--page")
             .arg(format!("second={}", fixture.join("second.html").display()))
             .args(["--start", "first", "--viewport", "160x90"]);
@@ -27,6 +39,9 @@ impl Pipe {
         }
         if fixture_tools {
             command.args(["--webmcp-fixture", "first"]);
+        }
+        if semantic {
+            command.arg("--allow-semantic-tree");
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -291,4 +306,173 @@ fn actual_painted_local_anchor_activates_only_under_navigation_scope() {
         )["isError"],
         true
     );
+}
+
+#[test]
+fn actual_semantic_mcp_opt_in_pages_real_roles_and_revokes_old_contexts() {
+    let mut unapproved = Pipe::new(false);
+    let old = unapproved.info();
+    assert_eq!(old["scopes"]["semantic_tree"], false);
+    assert!(
+        !unapproved
+            .rpc("tools/list", json!({}))
+            .to_string()
+            .contains("browser.semantic_tree")
+    );
+    assert_eq!(
+        unapproved.call(
+            "browser.semantic_tree",
+            json!({"context":old["context"],"offset":0,"limit":3})
+        )["isError"],
+        true
+    );
+
+    let mut p = Pipe::with_options(true, false, true);
+    let info = p.info();
+    let context = info["context"].clone();
+    assert_eq!(info["scopes"]["semantic_tree"], true);
+    let tools = p.rpc("tools/list", json!({}));
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "browser.semantic_tree")
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    let mut rows = Vec::new();
+    let mut offset = 0;
+    loop {
+        let response = p.call(
+            "browser.semantic_tree",
+            json!({"context":context,"offset":offset,"limit":3}),
+        );
+        assert_eq!(response["isError"], false);
+        let data = &response["structuredContent"];
+        assert_eq!(data["context"], context);
+        assert_eq!(data["untrusted_document_data"], true);
+        assert_eq!(data["bounds_are_activation_authority"], false);
+        let part = data["rows"].as_array().unwrap();
+        assert!(part.len() <= 3);
+        rows.extend(part.iter().cloned());
+        if let Some(next) = data["next"].as_u64() {
+            assert!(next > offset);
+            offset = next;
+        } else {
+            break;
+        }
+        assert!(rows.len() <= 4096);
+    }
+    let report = json!(rows);
+    assert!(!report.to_string().contains("SECRET_"));
+    assert!(!report.to_string().contains("https://hidden.example"));
+    let nodes = report.as_array().unwrap();
+    let ids: std::collections::BTreeSet<_> =
+        nodes.iter().map(|n| n["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), nodes.len());
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n["parent"].is_null() || ids.contains(&n["parent"].as_u64().unwrap()))
+    );
+    let find = |name: &str, role: &str| {
+        nodes
+            .iter()
+            .find(|n| n["name"] == name && n["role"] == role)
+            .unwrap()
+    };
+    assert_eq!(find("Semantic overview", "heading")["states"]["level"], 1);
+    assert!(find("Visible link", "link")["bounds"].is_object());
+    assert_eq!(find("Passphrase", "textbox")["states"]["protected"], true);
+    assert_eq!(
+        find("Checked fixture", "checkbox")["states"]["checked"],
+        "true"
+    );
+    assert_eq!(
+        find("Checked fixture", "checkbox")["states"]["disabled"],
+        true
+    );
+    assert!(find("Lower button", "button")["bounds"].is_null());
+    assert!(find("Public summary", "summary")["id"].is_u64());
+    assert!(find("Public fallback", "button")["id"].is_u64());
+    let repeated = p.call(
+        "browser.semantic_tree",
+        json!({"context":context,"offset":0,"limit":3}),
+    );
+    assert_eq!(repeated["structuredContent"]["rows"], json!(&nodes[..3]));
+    for invalid in [
+        json!({"context":context,"offset":4097,"limit":1}),
+        json!({"context":context,"offset":0,"limit":129}),
+        json!({"context":context,"offset":0,"limit":1,"url":"https://example.com"}),
+    ] {
+        assert_eq!(p.call("browser.semantic_tree", invalid)["isError"], true);
+    }
+    let mut foreign = Pipe::with_options(false, false, true);
+    assert_eq!(
+        foreign.call(
+            "browser.semantic_tree",
+            json!({"context":context,"offset":0,"limit":3})
+        )["isError"],
+        true
+    );
+    let scrolled = p.call(
+        "browser.scroll",
+        json!({"context":context,"x":0,"y":1000000}),
+    );
+    let moved = scrolled["structuredContent"]["context"].clone();
+    assert_ne!(context, moved);
+    assert_eq!(
+        p.call(
+            "browser.semantic_tree",
+            json!({"context":context,"offset":0,"limit":3})
+        )["isError"],
+        true
+    );
+    let actual = p.call(
+        "browser.semantic_tree",
+        json!({"context":moved,"offset":0,"limit":128}),
+    );
+    let lower = actual["structuredContent"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "Lower button" && n["role"] == "button")
+        .unwrap();
+    assert!(lower["bounds"].is_object());
+    let resized = p.call(
+        "browser.set_viewport",
+        json!({"context":moved,"width":320,"height":180}),
+    )["structuredContent"]["context"]
+        .clone();
+    assert_eq!(
+        p.call(
+            "browser.semantic_tree",
+            json!({"context":moved,"offset":0,"limit":3})
+        )["isError"],
+        true
+    );
+    assert_eq!(
+        p.call(
+            "browser.semantic_tree",
+            json!({"context":resized,"offset":0,"limit":3})
+        )["isError"],
+        false
+    );
+    let next = p.call(
+        "browser.navigate",
+        json!({"context":resized,"page":"second"}),
+    )["structuredContent"]["context"]
+        .clone();
+    assert_eq!(
+        p.call(
+            "browser.semantic_tree",
+            json!({"context":resized,"offset":0,"limit":3})
+        )["isError"],
+        true
+    );
+    let fresh = p.call(
+        "browser.semantic_tree",
+        json!({"context":next,"offset":0,"limit":128}),
+    );
+    assert!(fresh.to_string().contains("Second fixture"));
+    assert!(!fresh.to_string().contains("Semantic overview"));
 }

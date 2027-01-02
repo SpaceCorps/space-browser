@@ -235,6 +235,8 @@ impl Limits {
 #[derive(Clone, Copy, Default)]
 struct Meta {
     hidden: bool,
+    // Some(None) is a closed disclosure with no direct summary.
+    closed_summary: Option<Option<NodeId>>,
     disabled: bool,
     protected: bool,
     depth: usize,
@@ -737,8 +739,30 @@ pub fn snapshot(
         if depth > limits.max_depth {
             return Err(Error::Limit("depth"));
         }
+        // A closed details element exposes at most its first direct summary.
+        // Scan actual sibling links once per disclosure and charge every visit.
+        let closed_summary = if tag(n) == "details" && !has(n, "open") {
+            let mut child = n.first_child;
+            let mut summary = None;
+            while let Some(cid) = child {
+                budget.charge(1)?;
+                let c = doc.node(cid).ok_or(Error::InvalidTree)?;
+                if tag(c) == "summary" {
+                    summary = Some(cid);
+                    break;
+                }
+                child = c.next_sibling;
+            }
+            Some(summary)
+        } else {
+            None
+        };
+        let excluded = inherited
+            .closed_summary
+            .is_some_and(|summary| summary != Some(id));
         let m = Meta {
-            hidden: inherited.hidden || hidden(n, style, id),
+            hidden: inherited.hidden || excluded || hidden(n, style, id),
+            closed_summary,
             disabled: inherited.disabled || has(n, "disabled") || flag(n, "aria-disabled"),
             protected: inherited.protected || is_password(n) || editable(n),
             depth,
@@ -913,6 +937,23 @@ mod tests {
             assert!(!data.contains(forbidden), "leaked {forbidden}")
         }
     }
+    #[test]
+    fn closed_disclosures_never_export_hidden_names_or_references() {
+        let src = "<details>SECRET_TEXT<div id='private'>SECRET_REFERENCE</div><summary>Public summary</summary><summary>SECRET_SECOND_SUMMARY</summary><a href='local:guide'>SECRET_LINK</a></details><button aria-labelledby='private' aria-label='Public fallback'>Visible</button><details><div>SECRET_NO_SUMMARY</div></details><details open='false'><summary>Open summary</summary><p>Open contents</p></details>";
+        let (d, c, l) = engine(
+            src,
+            Viewport {
+                width: 320,
+                height: 320,
+            },
+        );
+        let s = snapshot(scope(), &d, &c, &l, Scroll::default(), Limits::default()).unwrap();
+        find(&s, "Public summary", Role::Summary);
+        find(&s, "Public fallback", Role::Button);
+        find(&s, "Open contents", Role::Text);
+        assert!(!format!("{s:?}").contains("SECRET_"));
+    }
+
     #[test]
     fn exact_visible_clipped_geometry_and_offscreen_nodes() {
         let src = "<html><body><a href='local:about'>Visible link</a><div style='height:700px'>Spacer</div><button>Lower button</button></body></html>";
