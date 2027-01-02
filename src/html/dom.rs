@@ -304,6 +304,8 @@ struct Builder {
     doctype_seen: bool,
     strip_initial_lf: Option<NodeId>,
     open_tables: Vec<OpenTable>,
+    active_formatting: Vec<NodeId>,
+    formatting_work: usize,
     table_text: String,
     fostered: bool,
     payload: usize,
@@ -328,6 +330,8 @@ impl Builder {
             doctype_seen: false,
             strip_initial_lf: None,
             open_tables: vec![],
+            active_formatting: vec![],
+            formatting_work: 0,
             table_text: String::new(),
             fostered: false,
             payload: 0,
@@ -641,6 +645,8 @@ impl Builder {
         self.element(name.into(), vec![], true)
     }
     fn merge_attrs(&mut self, id: NodeId, attrs: Vec<Attribute>) -> Result<(), Error> {
+        // Repeated html/body starts can mutate an already-open protected ancestor.
+        self.active_formatting.clear();
         for a in attrs {
             let NodeKind::Element { attributes, .. } = &self.nodes[id.index() as usize].kind else {
                 unreachable!()
@@ -718,12 +724,267 @@ impl Builder {
     fn current_name(&self) -> &str {
         self.name(self.current()).unwrap_or("")
     }
+    // Phase A: only ordinary body formatting with no furthest special block.
+    // The active list stores arena IDs, not copied attributes or detached nodes.
+    fn formatting_charge(&mut self, amount: usize) -> Result<(), Error> {
+        let cap = self
+            .limits
+            .max_input_bytes
+            .saturating_mul(64)
+            .min(8 * 1024 * 1024);
+        self.formatting_work = self
+            .formatting_work
+            .checked_add(amount)
+            .filter(|&n| n <= cap)
+            .ok_or(Error::Limit("active formatting work"))?;
+        Ok(())
+    }
+    fn formatting_scope(&mut self) -> Result<bool, Error> {
+        // No stack walk occurs for ordinary text without active formatting.
+        for i in 0..self.stack.len() {
+            let id = self.stack[i];
+            let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind
+            else {
+                return Err(Error::Poisoned);
+            };
+            let cost = formatting_cost(name, attributes);
+            self.formatting_charge(cost)?;
+            let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind
+            else {
+                return Err(Error::Poisoned);
+            };
+            if !formatting_context(name) || !formatting_attrs(attributes) {
+                return Ok(false);
+            }
+        }
+        Ok(self.body.is_some() && self.stack.get(1) == self.body.as_ref())
+    }
+    fn formatting_stack_position(&mut self, id: NodeId) -> Result<Option<usize>, Error> {
+        // Precharge the conservative maximum number of inspected entries.
+        self.formatting_charge(self.stack.len())?;
+        Ok(self.stack.iter().rposition(|&n| n == id))
+    }
+    fn remove_formatting(&mut self, at: usize) -> Result<(), Error> {
+        self.formatting_charge(self.active_formatting.len() - at)?;
+        self.active_formatting.remove(at);
+        Ok(())
+    }
+    fn remember_formatting(&mut self, id: NodeId) -> Result<(), Error> {
+        // The tokenizer keeps the first attribute of each name, so equality
+        // of the complete small allowed attribute set is independent of order.
+        let mut oldest = None;
+        let mut equal = 0usize;
+        for i in 0..self.active_formatting.len() {
+            let old = self.active_formatting[i];
+            let NodeKind::Element {
+                name: old_name,
+                attributes: old_attrs,
+            } = &self.nodes[old.index() as usize].kind
+            else {
+                return Err(Error::Poisoned);
+            };
+            let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind
+            else {
+                return Err(Error::Poisoned);
+            };
+            let cost = 1usize
+                .saturating_add(name.len())
+                .saturating_add(old_name.len());
+            let attr_work = attributes
+                .len()
+                .saturating_mul(formatting_attribute_cost(old_attrs))
+                .saturating_add(
+                    old_attrs
+                        .len()
+                        .saturating_mul(formatting_attribute_cost(attributes)),
+                );
+            // Precharge the complete bounded Cartesian comparison before any
+            // string equality, including both attribute name and value bytes.
+            // Both actual sets have at most five first-wins entries.
+            self.formatting_charge(cost.saturating_add(attr_work))?;
+            let NodeKind::Element {
+                name: old_name,
+                attributes: old_attrs,
+            } = &self.nodes[old.index() as usize].kind
+            else {
+                return Err(Error::Poisoned);
+            };
+            let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind
+            else {
+                return Err(Error::Poisoned);
+            };
+            let same = old_name == name
+                && old_attrs.len() == attributes.len()
+                && attributes
+                    .iter()
+                    .all(|attr| old_attrs.iter().any(|old| old == attr));
+            if same {
+                oldest = oldest.or(Some(i));
+                equal += 1;
+            }
+        }
+        // Noah's Ark: remove only the oldest active-list entry, not its open node.
+        if equal >= 3 {
+            self.remove_formatting(oldest.ok_or(Error::Poisoned)?)?;
+        }
+        if self.active_formatting.len() >= self.limits.max_depth.min(128) {
+            return Err(Error::Limit("active formatting entries"));
+        }
+        self.active_formatting
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("active formatting allocation"))?;
+        self.active_formatting.push(id);
+        Ok(())
+    }
+    fn clone_formatting(&mut self, id: NodeId) -> Result<NodeId, Error> {
+        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind else {
+            return Err(Error::Poisoned);
+        };
+        let cost = formatting_cost(name, attributes);
+        self.formatting_charge(cost)?;
+        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind else {
+            return Err(Error::Poisoned);
+        };
+        if !formatting_name(name) || !formatting_attrs(attributes) {
+            return Err(Error::Poisoned);
+        }
+        let payload = attributes.iter().fold(name.len(), |n, a| {
+            n.saturating_add(a.name.len()).saturating_add(a.value.len())
+        });
+        if self.nodes.len() >= self.limits.max_nodes {
+            return Err(Error::Limit("DOM nodes"));
+        }
+        if self.stack.len() >= self.limits.max_depth {
+            return Err(Error::Limit("open element depth"));
+        }
+        if self
+            .payload
+            .checked_add(payload)
+            .is_none_or(|n| n > self.limits.max_dom_bytes)
+        {
+            return Err(Error::Limit("DOM payload bytes"));
+        }
+        // Charge before copying. The ordinary element insertion charges actual
+        // additional retained DOM payload a second time in its own budget.
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("DOM allocation"))?;
+        self.stack
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("open element allocation"))?;
+        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind else {
+            return Err(Error::Poisoned);
+        };
+        let name = formatting_copy(name)?;
+        let mut copied = Vec::new();
+        copied
+            .try_reserve_exact(attributes.len())
+            .map_err(|_| Error::Limit("formatting attribute allocation"))?;
+        for attr in attributes {
+            copied.push(Attribute {
+                name: formatting_copy(&attr.name)?,
+                value: formatting_copy(&attr.value)?,
+            });
+        }
+        self.element(name, copied, true)
+    }
+    fn reconstruct_formatting(&mut self) -> Result<(), Error> {
+        let Some(last) = self.active_formatting.last().copied() else {
+            return Ok(());
+        };
+        self.formatting_charge(1)?;
+        if self.current() == last || self.formatting_stack_position(last)?.is_some() {
+            return Ok(());
+        }
+        if !self.formatting_scope()? {
+            self.active_formatting.clear();
+            return Ok(());
+        }
+        let mut first = self.active_formatting.len() - 1;
+        while first > 0 {
+            let previous = self.active_formatting[first - 1];
+            if self.formatting_stack_position(previous)?.is_some() {
+                break;
+            }
+            first -= 1;
+        }
+        for i in first..self.active_formatting.len() {
+            let original = self.active_formatting[i];
+            let cloned = self.clone_formatting(original)?;
+            self.active_formatting[i] = cloned;
+        }
+        Ok(())
+    }
+    // Return true only if this scoped end tag was handled. No furthest-block
+    // adoption, node relocation, or table foster metadata is implemented here.
+    fn close_formatting(&mut self, name: &str) -> Result<bool, Error> {
+        if self.active_formatting.is_empty() || !formatting_name(name) {
+            return Ok(false);
+        }
+        let mut target = None;
+        for i in (0..self.active_formatting.len()).rev() {
+            let id = self.active_formatting[i];
+            let candidate = self.name(id).ok_or(Error::Poisoned)?;
+            let cost = 1usize
+                .saturating_add(candidate.len())
+                .saturating_add(name.len());
+            self.formatting_charge(cost)?;
+            if self.name(id) == Some(name) {
+                target = Some(i);
+                break;
+            }
+        }
+        let Some(at) = target else {
+            return Ok(false);
+        };
+        if !self.formatting_scope()? {
+            self.active_formatting.clear();
+            return Ok(false);
+        }
+        let id = self.active_formatting[at];
+        let Some(position) = self.formatting_stack_position(id)? else {
+            self.error();
+            self.remove_formatting(at)?;
+            return Ok(true);
+        };
+        if position < 2 {
+            return Err(Error::Poisoned);
+        }
+        // Only ordinary inline suffixes are eligible. Any block or supported
+        // parser context outside the subset keeps the previous close behavior.
+        for i in position + 1..self.stack.len() {
+            let id = self.stack[i];
+            let suffix = self.name(id).ok_or(Error::Poisoned)?;
+            self.formatting_charge(suffix.len().saturating_add(1))?;
+            let suffix = self.name(id).ok_or(Error::Poisoned)?;
+            if !formatting_name(suffix) && suffix != "span" {
+                self.active_formatting.clear();
+                return Ok(false);
+            }
+        }
+        if position + 1 != self.stack.len() {
+            self.error();
+        }
+        self.stack.truncate(position);
+        self.remove_formatting(at)?;
+        Ok(true)
+    }
     fn insert_body_start(
         &mut self,
         name: String,
         attrs: Vec<Attribute>,
         slash: bool,
     ) -> Result<(), Error> {
+        // Classify incoming protection before any reconstruction or implicit pop.
+        let formatting_candidate = formatting_name(&name);
+        let mut formatting_allowed = false;
+        if formatting_candidate || !self.active_formatting.is_empty() {
+            self.formatting_charge(formatting_cost(&name, &attrs))?;
+            formatting_allowed = formatting_context(&name) && formatting_attrs(&attrs);
+            if !formatting_allowed {
+                self.active_formatting.clear();
+            }
+        }
         if name == "html" {
             self.error();
             return self.merge_attrs(self.html.unwrap(), attrs);
@@ -849,7 +1110,24 @@ impl Builder {
         if foster {
             self.error();
         }
+        let mut remember = false;
+        if foster {
+            self.active_formatting.clear();
+        } else if formatting_allowed {
+            if formatting_candidate || matches!(name.as_str(), "span" | "br" | "wbr") {
+                self.reconstruct_formatting()?;
+            }
+            if formatting_candidate {
+                remember = self.formatting_scope()?;
+                if !remember {
+                    self.active_formatting.clear();
+                }
+            }
+        }
         let id = self.element_adjusted(name, attrs, !void, foster)?;
+        if remember {
+            self.remember_formatting(id)?;
+        }
         if strip {
             self.strip_initial_lf = Some(id);
         }
@@ -1047,7 +1325,10 @@ impl Builder {
                     }
                 },
                 Mode::InBody => match token {
-                    Token::Text(s) => return self.text(self.current(), s),
+                    Token::Text(s) => {
+                        self.reconstruct_formatting()?;
+                        return self.text(self.current(), s);
+                    }
                     Token::Comment(s) => {
                         self.add(self.current(), NodeKind::Comment(s))?;
                         return Ok(());
@@ -1062,6 +1343,12 @@ impl Builder {
                         self_closing,
                     } => return self.insert_body_start(name, attributes, self_closing),
                     Token::EndTag { name } => {
+                        if !formatting_context(&name) || matches!(name.as_str(), "body" | "html") {
+                            self.active_formatting.clear();
+                        }
+                        if self.close_formatting(&name)? {
+                            return Ok(());
+                        }
                         if name == "body" || name == "html" {
                             self.stack.truncate(2);
                             self.mode = Mode::AfterBody;
@@ -1128,6 +1415,89 @@ impl Builder {
         debug_assert!(doc.validate_links());
         Ok(doc)
     }
+}
+// Deliberately excludes anchors/nobr, controls, resource and foreign/raw
+// elements, tables, templates, unknown contexts and protected attribute sets.
+fn formatting_name(name: &str) -> bool {
+    matches!(
+        name,
+        "b" | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
+    )
+}
+fn formatting_context(name: &str) -> bool {
+    formatting_name(name)
+        || matches!(
+            name,
+            "html"
+                | "body"
+                | "p"
+                | "div"
+                | "span"
+                | "br"
+                | "wbr"
+                | "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "dl"
+                | "dt"
+                | "dd"
+                | "footer"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "header"
+                | "hgroup"
+                | "main"
+                | "menu"
+                | "nav"
+                | "ol"
+                | "ul"
+                | "li"
+                | "section"
+        )
+}
+fn formatting_attrs(attributes: &[Attribute]) -> bool {
+    attributes.len() <= 5
+        && attributes
+            .iter()
+            .all(|a| matches!(a.name.as_str(), "class" | "id" | "lang" | "dir" | "title"))
+}
+fn attribute_cost(a: &Attribute) -> usize {
+    1usize
+        .saturating_add(a.name.len())
+        .saturating_add(a.value.len())
+}
+fn formatting_attribute_cost(attributes: &[Attribute]) -> usize {
+    attributes
+        .iter()
+        .fold(0usize, |cost, a| cost.saturating_add(attribute_cost(a)))
+}
+fn formatting_cost(name: &str, attributes: &[Attribute]) -> usize {
+    1usize
+        .saturating_add(name.len())
+        .saturating_add(formatting_attribute_cost(attributes))
+}
+fn formatting_copy(text: &str) -> Result<String, Error> {
+    let mut copied = String::new();
+    copied
+        .try_reserve_exact(text.len())
+        .map_err(|_| Error::Limit("formatting string allocation"))?;
+    copied.push_str(text);
+    Ok(copied)
 }
 fn html_space(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
