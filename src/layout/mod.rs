@@ -423,6 +423,7 @@ enum WhiteSpace {
     Normal,
     Pre,
     PreWrap,
+    PreLine,
     NoWrap,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -542,6 +543,22 @@ fn block_tag(tag: &str) -> bool {
 }
 fn css_space(c: char) -> bool {
     matches!(c, ' ' | '\n' | '\r' | '\t' | '\u{c}')
+}
+// One linear pass over existing text without allocating segments.
+// HTML input normally has normalized newlines; a literal CRLF (e.g.
+// character references) is still one break within a text node.
+fn collapsed_segments(mut text: &str, pre_line: bool) -> impl Iterator<Item = (&str, bool)> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        if pre_line && let Some(i) = text.find(['\r', '\n']) {
+            let (segment, rest) = text.split_at(i);
+            text = &rest[if rest.starts_with("\r\n") { 2 } else { 1 }..];
+            return Some((segment, true));
+        }
+        Some((std::mem::take(&mut text), false))
+    })
 }
 fn number(s: &str) -> Option<f64> {
     if s.len() > 32 {
@@ -1027,7 +1044,8 @@ impl Engine<'_> {
                 "pre" => WhiteSpace::Pre,
                 "pre-wrap" => WhiteSpace::PreWrap,
                 "nowrap" => WhiteSpace::NoWrap,
-                "normal" | "pre-line" => WhiteSpace::Normal,
+                "normal" => WhiteSpace::Normal,
+                "pre-line" => WhiteSpace::PreLine,
                 _ => s.whitespace,
             };
         }
@@ -1417,33 +1435,55 @@ impl Engine<'_> {
         let mut line = String::new();
         let mut width = 0;
         match s.whitespace {
-            WhiteSpace::Normal | WhiteSpace::NoWrap => {
-                let wrap = s.whitespace == WhiteSpace::Normal;
-                let mut start = None;
-                for (i, c) in t.char_indices() {
-                    if css_space(c) {
-                        if let Some(a) = start.take() {
-                            let leading = f.pending_space && (f.used > 0 || !line.is_empty());
-                            self.measured_piece(
-                                id,
-                                &t[a..i],
-                                leading,
-                                wrap,
-                                s,
-                                f,
-                                &mut line,
-                                &mut width,
-                            )?;
+            WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine => {
+                let wrap = s.whitespace != WhiteSpace::NoWrap;
+                for (segment, break_after) in
+                    collapsed_segments(t, s.whitespace == WhiteSpace::PreLine)
+                {
+                    let mut start = None;
+                    for (i, c) in segment.char_indices() {
+                        if css_space(c) {
+                            if let Some(a) = start.take() {
+                                let leading = f.pending_space && (f.used > 0 || !line.is_empty());
+                                self.measured_piece(
+                                    id,
+                                    &segment[a..i],
+                                    leading,
+                                    wrap,
+                                    s,
+                                    f,
+                                    &mut line,
+                                    &mut width,
+                                )?;
+                            }
+                            f.pending_space = true;
+                        } else if start.is_none() {
+                            start = Some(i);
                         }
-                        f.pending_space = true;
-                    } else if start.is_none() {
-                        start = Some(i);
                     }
-                }
-                if let Some(a) = start {
-                    let leading = f.pending_space && (f.used > 0 || !line.is_empty());
-                    self.measured_piece(id, &t[a..], leading, wrap, s, f, &mut line, &mut width)?;
-                    f.pending_space = false;
+                    if let Some(a) = start {
+                        let leading = f.pending_space && (f.used > 0 || !line.is_empty());
+                        self.measured_piece(
+                            id,
+                            &segment[a..],
+                            leading,
+                            wrap,
+                            s,
+                            f,
+                            &mut line,
+                            &mut width,
+                        )?;
+                        f.pending_space = false;
+                    }
+                    if break_after {
+                        if !line.is_empty() {
+                            self.emit_text(id, &line, width, s, f)?;
+                        }
+                        line.clear();
+                        width = 0;
+                        f.line_height = f.line_height.max(s.line);
+                        self.flush(f, true)?;
+                    }
                 }
             }
             WhiteSpace::Pre | WhiteSpace::PreWrap => {
@@ -1507,21 +1547,29 @@ impl Engine<'_> {
         }
         let advance = (s.font * 3).div_ceil(5).max(1);
         match s.whitespace {
-            WhiteSpace::Normal | WhiteSpace::NoWrap => {
-                let wrap = s.whitespace == WhiteSpace::Normal;
-                let mut start = None;
-                for (i, c) in t.char_indices() {
-                    if css_space(c) {
-                        if let Some(a) = start.take() {
-                            self.word(id, &t[a..i], s, f, wrap, advance)?;
+            WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine => {
+                let wrap = s.whitespace != WhiteSpace::NoWrap;
+                for (segment, break_after) in
+                    collapsed_segments(t, s.whitespace == WhiteSpace::PreLine)
+                {
+                    let mut start = None;
+                    for (i, c) in segment.char_indices() {
+                        if css_space(c) {
+                            if let Some(a) = start.take() {
+                                self.word(id, &segment[a..i], s, f, wrap, advance)?;
+                            }
+                            f.pending_space = true;
+                        } else if start.is_none() {
+                            start = Some(i);
                         }
-                        f.pending_space = true;
-                    } else if start.is_none() {
-                        start = Some(i);
                     }
-                }
-                if let Some(a) = start {
-                    self.word(id, &t[a..], s, f, wrap, advance)?;
+                    if let Some(a) = start {
+                        self.word(id, &segment[a..], s, f, wrap, advance)?;
+                    }
+                    if break_after {
+                        f.line_height = f.line_height.max(s.line);
+                        self.flush(f, true)?;
+                    }
                 }
             }
             WhiteSpace::Pre | WhiteSpace::PreWrap => {
@@ -1884,7 +1932,10 @@ impl Engine<'_> {
         }
         if self.closed_details(id)
             || !matches!(self.get(id, "position"), None | Some("static"))
-            || !matches!(s.whitespace, WhiteSpace::Normal | WhiteSpace::NoWrap)
+            || !matches!(
+                s.whitespace,
+                WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
+            )
             || s.font == 0
         {
             return Ok(false);
@@ -1932,6 +1983,11 @@ impl Engine<'_> {
             }
             self.visit(depth + 1)?;
             match &doc.node(child).ok_or(Error::InvalidDom)?.kind {
+                NodeKind::Text(t)
+                    if s.whitespace == WhiteSpace::PreLine && t.contains(['\r', '\n']) =>
+                {
+                    return Ok(false);
+                }
                 NodeKind::Text(t) if t.chars().all(css_space) => {}
                 NodeKind::Comment(_) => {}
                 NodeKind::Element { name, attributes }
@@ -2091,8 +2147,10 @@ impl Engine<'_> {
         } else {
             0
         };
-        if matches!(parent.whitespace, WhiteSpace::Normal | WhiteSpace::PreWrap)
-            && f.used > 0
+        if matches!(
+            parent.whitespace,
+            WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine
+        ) && f.used > 0
             && u64::from(f.used) + u64::from(a) + u64::from(total_width) > u64::from(f.width)
         {
             self.flush(f, false)?;
@@ -2208,8 +2266,11 @@ impl Engine<'_> {
     // Complex auto-sized subtrees fall back to normal flow rather than inventing
     // an equal distribution and calling it Flexbox.
     fn simple_intrinsic(&mut self, text: &str, style: TextStyle) -> Result<Option<u32>, Error> {
-        if !matches!(style.whitespace, WhiteSpace::Normal | WhiteSpace::NoWrap)
-            || text.len() > MAX_FLEX_INTRINSIC_BYTES
+        if !matches!(
+            style.whitespace,
+            WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
+        ) || text.len() > MAX_FLEX_INTRINSIC_BYTES
+            || (style.whitespace == WhiteSpace::PreLine && text.contains(['\r', '\n']))
             || (text.chars().count() as u64) * u64::from(style.font) > 12_000
         {
             return Ok(None);
