@@ -46,6 +46,7 @@ pub struct Session {
     revision: u64,
     doc: Document,
     style: css::StyleTable,
+    author_cache: css::AuthorSheetCache,
     paint: DisplayList,
     scroll: Scroll,
     scopes: Scopes,
@@ -66,7 +67,9 @@ fn valid_view(v: Viewport) -> bool {
 }
 fn build(
     bytes: &[u8],
+    page: &str,
     v: Viewport,
+    cache: &mut css::AuthorSheetCache,
 ) -> Result<(Document, css::StyleTable, DisplayList), &'static str> {
     if !valid_view(v) || bytes.len() > PAGE_CAP {
         return Err("page or viewport limit");
@@ -83,19 +86,52 @@ fn build(
         html::ScanMode::Auto,
     )
     .map_err(|_| "document parse refused")?;
-    let style = css::compute(
-        &doc,
-        &[],
-        css::Limits {
-            max_source_bytes: PAGE_CAP,
-            max_match_work: 8_000_000,
-            max_styles: 40_000,
-            ..Default::default()
-        },
-    )
-    .map_err(|_| "cascade refused")?;
+    let style = compute_style(&doc, page, v, cache)?;
     let paint = paint(&doc, &style, v)?;
     Ok((doc, style, paint))
+}
+fn author_cache() -> Result<css::AuthorSheetCache, &'static str> {
+    // Per-session/current-document cache, with a tighter independent memory
+    // admission cap. Refusal to cache falls back to original bounded cascade.
+    css::AuthorSheetCache::new(css::CacheLimits {
+        entries: 2,
+        max_retained_cost: 2 * 1024 * 1024,
+        ..Default::default()
+    })
+    .map_err(|_| "cache limits")
+}
+fn compute_style(
+    doc: &Document,
+    page: &str,
+    v: Viewport,
+    cache: &mut css::AuthorSheetCache,
+) -> Result<css::StyleTable, &'static str> {
+    if !valid_view(v) {
+        return Err("viewport limit");
+    }
+    let origin = format!("local:{page}");
+    let scope = css::CacheScope::new(&origin, &origin, "approved-local-mcp-author-v1")
+        .map_err(|_| "cache scope")?;
+    cache
+        .compute_with_options(
+            &scope,
+            doc,
+            &[],
+            css::CacheOptions {
+                limits: css::Limits {
+                    max_source_bytes: PAGE_CAP,
+                    max_match_work: 8_000_000,
+                    max_styles: 40_000,
+                    ..Default::default()
+                },
+                viewport: Some(css::MediaViewport {
+                    width: v.width,
+                    height: v.height,
+                }),
+                cancel: None,
+            },
+        )
+        .map_err(|_| "cascade refused")
 }
 fn paint(doc: &Document, s: &css::StyleTable, v: Viewport) -> Result<DisplayList, &'static str> {
     if !valid_view(v) {
@@ -172,7 +208,13 @@ impl Session {
         {
             return Err("approved page limit");
         }
-        let (doc, style, paint) = build(pages.get(start).ok_or("start page not approved")?, v)?;
+        let mut author_cache = author_cache()?;
+        let (doc, style, paint) = build(
+            pages.get(start).ok_or("start page not approved")?,
+            start,
+            v,
+            &mut author_cache,
+        )?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "invalid clock")?
@@ -185,6 +227,7 @@ impl Session {
             revision: 1,
             doc,
             style,
+            author_cache,
             paint,
             scroll: Scroll::default(),
             scopes,
@@ -343,7 +386,7 @@ impl Session {
         if self.scopes.viewport {
             tools.push(tool(
                 "browser.set_viewport",
-                "Relayout real document at requested viewport size.",
+                "Recompute responsive author style and relayout real document at requested CSS viewport size.",
                 vec![
                     ("width", num(1, MAX_VIEW.into())),
                     ("height", num(1, MAX_VIEW.into())),
@@ -390,7 +433,8 @@ impl Session {
             return Err("page not approved");
         }
         let bytes = self.pages.get(page).ok_or("page not approved")?;
-        let (doc, style, paint) = build(bytes, self.paint.viewport())?;
+        let mut author_cache = author_cache()?;
+        let (doc, style, paint) = build(bytes, page, self.paint.viewport(), &mut author_cache)?;
         let generation = self.generation.checked_add(1).ok_or("generation limit")?;
         let bridge = self
             .webmcp_pages
@@ -402,6 +446,7 @@ impl Session {
         self.page = page.into();
         self.doc = doc;
         self.style = style;
+        self.author_cache = author_cache;
         self.paint = paint;
         self.scroll = Scroll::default();
         self.generation = generation;
@@ -587,10 +632,15 @@ impl Session {
                     height: uint(a, "height", 1, MAX_VIEW.into())? as u32,
                 };
                 if v != self.paint.viewport() {
-                    let p = paint(&self.doc, &self.style, v)?;
-                    self.revision = self.revision.checked_add(1).ok_or("revision limit")?;
+                    let revision = self.revision.checked_add(1).ok_or("revision limit")?;
+                    // Stage both new cascade and layout; neither an invalid
+                    // viewport nor a refused cascade/layout changes view state.
+                    let style = compute_style(&self.doc, &self.page, v, &mut self.author_cache)?;
+                    let p = paint(&self.doc, &style, v)?;
                     self.scroll = p.clamp_scroll(self.scroll);
+                    self.style = style;
                     self.paint = p;
+                    self.revision = revision;
                     self.semantic.clear();
                 }
                 Ok(self.viewport())
@@ -625,4 +675,76 @@ fn tool(name: &str, description: &str, fields: Vec<(&str, Value)>, context: bool
     }
     let required = props.keys().cloned().collect::<Vec<_>>();
     json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
+}
+
+#[cfg(test)]
+mod viewport_tests {
+    use super::*;
+
+    #[test]
+    fn current_document_cache_reuses_exact_view_only_and_noop_is_free() {
+        let pages = BTreeMap::from([
+            (
+                "first".into(),
+                include_bytes!("../fixtures/responsive.html").to_vec(),
+            ),
+            (
+                "second".into(),
+                include_bytes!("../fixtures/second.html").to_vec(),
+            ),
+        ]);
+        let mut session = Session::new(
+            pages,
+            "first",
+            Viewport {
+                width: 411,
+                height: 587,
+            },
+            Scopes {
+                scroll: false,
+                viewport: true,
+                navigate: true,
+            },
+        )
+        .unwrap();
+        let first = session.context();
+        let stats = session.author_cache.stats();
+        assert_eq!(stats.misses, 1);
+        session
+            .call(
+                "browser.set_viewport",
+                &json!({"context":first,"width":411,"height":587}),
+            )
+            .unwrap();
+        assert_eq!(session.author_cache.stats(), stats);
+        assert_eq!(session.context(), first);
+        session
+            .call(
+                "browser.set_viewport",
+                &json!({"context":first,"width":731,"height":587}),
+            )
+            .unwrap();
+        assert_eq!(session.author_cache.stats().misses, 2);
+        let wide = session.context();
+        session
+            .call(
+                "browser.set_viewport",
+                &json!({"context":wide,"width":411,"height":587}),
+            )
+            .unwrap();
+        assert_eq!(session.author_cache.stats().hits, 1);
+        assert_eq!(session.author_cache.stats().entries, 2);
+        assert!(session.author_cache.stats().retained_cost <= 2 * 1024 * 1024);
+        let revisit = session.context();
+        session
+            .call(
+                "browser.navigate",
+                &json!({"context":revisit,"page":"first"}),
+            )
+            .unwrap();
+        assert_eq!(session.author_cache.stats().misses, 1);
+        assert_eq!(session.author_cache.stats().hits, 0);
+        assert_eq!(session.author_cache.stats().entries, 1);
+        assert_ne!(session.context(), revisit);
+    }
 }

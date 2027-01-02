@@ -1,5 +1,8 @@
 use space_browser::{
-    css::{self, AuthorSheetCache, CacheLimits, CacheScope, CancelToken, Property},
+    css::{
+        self, AuthorSheetCache, CacheLimits, CacheOptions, CacheScope, CancelToken, MediaViewport,
+        Property,
+    },
     html::{self, Document, NodeId, ScanMode},
 };
 fn doc(s: &str) -> Document {
@@ -305,4 +308,184 @@ fn cached_author_sheet_never_retains_class_attribute_slots_from_another_document
         );
     }
     assert_eq!(cache.stats().hits, 2);
+}
+
+#[test]
+fn cached_viewport_identity_and_budget_match_reference_even_across_height_and_none() {
+    let d = doc(
+        "<style>p{color:navy;font-size:12px} @media (width <= 500px){p{color:red;font-size:clamp(16px,5vw,40px)}} @media (width > 500px){p{color:blue;font-size:min(40px,5vw)}} @media (height >= 600px){p{background-color:green}}</style><p>Responsive <span>inherited</span></p>",
+    );
+    let scope = scope("local:responsive", "local:responsive", "local-author-v1");
+    let limits = css::Limits::default();
+    let small = MediaViewport {
+        width: 411,
+        height: 587,
+    };
+    let wide = MediaViewport {
+        width: 731,
+        height: 587,
+    };
+    let tall = MediaViewport {
+        width: 731,
+        height: 600,
+    };
+    let mut cache = AuthorSheetCache::default();
+    for (view, color, background) in [
+        (None, "navy", "transparent"),
+        (Some(small), "red", "transparent"),
+        (Some(wide), "blue", "transparent"),
+        (Some(tall), "blue", "green"),
+        (Some(small), "red", "transparent"),
+        (Some(wide), "blue", "transparent"),
+        (None, "navy", "transparent"),
+    ] {
+        let direct = if let Some(v) = view {
+            css::compute_with_viewport(&d, &[], limits, v)
+        } else {
+            css::compute(&d, &[], limits)
+        }
+        .unwrap();
+        let cached = cache
+            .compute_with_options(
+                &scope,
+                &d,
+                &[],
+                CacheOptions {
+                    limits,
+                    viewport: view,
+                    cancel: None,
+                },
+            )
+            .unwrap();
+        same(&d, &direct, &cached);
+        let id = d.first_element("p").unwrap();
+        assert_eq!(cached.get(id, Property::Color), Some(color));
+        assert_eq!(cached.get(id, Property::BackgroundColor), Some(background));
+        assert_eq!(
+            cached.get(id, Property::FontSize),
+            cached.get(d.first_element("span").unwrap(), Property::FontSize)
+        );
+    }
+    assert_eq!(cache.stats().misses, 4);
+    assert_eq!(cache.stats().hits, 3);
+    let before = cache.stats();
+    for viewport in [
+        MediaViewport {
+            width: 0,
+            height: 587,
+        },
+        MediaViewport {
+            width: 411,
+            height: 16_000_001,
+        },
+    ] {
+        assert_eq!(
+            cache
+                .compute_with_options(
+                    &scope,
+                    &d,
+                    &[],
+                    CacheOptions {
+                        limits,
+                        viewport: Some(viewport),
+                        cancel: None
+                    }
+                )
+                .unwrap_err(),
+            css::Error::InvalidLimits
+        );
+    }
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert_eq!(
+        cache
+            .compute_with_options(
+                &scope,
+                &d,
+                &[],
+                CacheOptions {
+                    limits,
+                    viewport: Some(small),
+                    cancel: Some(&cancel)
+                }
+            )
+            .unwrap_err(),
+        css::Error::Cancelled
+    );
+    assert_eq!(cache.stats(), before);
+    // Legacy context-free API remains exactly the same cache entry and result.
+    same(
+        &d,
+        &css::compute(&d, &[], limits).unwrap(),
+        &cache.compute(&scope, &d, &[], limits, None).unwrap(),
+    );
+    assert_eq!(cache.stats().hits, before.hits + 1);
+}
+
+#[test]
+fn viewport_cache_linked_miss_hit_bypass_and_work_caps_preserve_exact_results() {
+    let small = doc("<link rel=stylesheet href='/test.css'><p class=x>One</p>");
+    let big = doc(&format!(
+        "<link rel=stylesheet href='/test.css'>{}",
+        "<p class=x>One</p>".repeat(60)
+    ));
+    let sheet = ".x{color:navy;font-size:12px}@media (width <= 500px){.x{color:red;font-size:clamp(16px,5vw,40px)}}";
+    let links = |d: &Document| {
+        [css::LinkedStylesheet {
+            node: d.first_element("link").unwrap(),
+            text: sheet,
+        }]
+    };
+    let scope = scope("local:linked", "local:linked", "local-author-v1");
+    let view = MediaViewport {
+        width: 411,
+        height: 587,
+    };
+    let baseline =
+        css::compute_linked_with_viewport(&small, &links(&small), css::Limits::default(), view)
+            .unwrap();
+    let limits = css::Limits {
+        max_match_work: baseline.stats().match_work + 100,
+        ..Default::default()
+    };
+    let options = CacheOptions {
+        limits,
+        viewport: Some(view),
+        cancel: None,
+    };
+    let mut cache = AuthorSheetCache::default();
+    for _ in 0..2 {
+        same(
+            &small,
+            &css::compute_linked_with_viewport(&small, &links(&small), limits, view).unwrap(),
+            &cache
+                .compute_linked_with_options(&scope, &small, &links(&small), &[], options)
+                .unwrap(),
+        );
+    }
+    let reference =
+        css::compute_linked_with_viewport(&big, &links(&big), limits, view).unwrap_err();
+    assert_eq!(
+        cache
+            .compute_linked_with_options(&scope, &big, &links(&big), &[], options)
+            .unwrap_err(),
+        reference
+    );
+    assert_eq!(cache.stats().hits, 2);
+    let mut tiny = AuthorSheetCache::new(CacheLimits {
+        entries: 1,
+        max_source_bytes: 1,
+        max_sources: 1,
+        max_retained_cost: 128,
+    })
+    .unwrap();
+    same(
+        &small,
+        &css::compute_linked_with_viewport(&small, &links(&small), limits, view).unwrap(),
+        &tiny
+            .compute_linked_with_options(&scope, &small, &links(&small), &[], options)
+            .unwrap(),
+    );
+    assert_eq!(tiny.stats().bypasses, 1);
+    assert_eq!(tiny.stats().entries, 0);
 }

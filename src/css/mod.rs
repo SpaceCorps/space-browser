@@ -8,8 +8,8 @@ mod selectors;
 mod syntax;
 
 pub use cascade::{
-    AuthorSheetCache, CacheLimits, CacheScope, CacheStats, LinkedStylesheet, MediaViewport,
-    Property, StyleTable, compute, compute_cancellable, compute_linked,
+    AuthorSheetCache, CacheLimits, CacheOptions, CacheScope, CacheStats, LinkedStylesheet,
+    MediaViewport, Property, StyleTable, compute, compute_cancellable, compute_linked,
     compute_linked_with_viewport, compute_with_viewport,
 };
 pub use selectors::Specificity;
