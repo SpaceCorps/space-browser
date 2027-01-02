@@ -1,0 +1,3 @@
+# Bounded raster fit geometry
+
+Pure core object-fit fill/contain/cover and a narrow object-position percentage/keyword parser. Existing captured SpaceCorps Mods CSS contains actual cover/contain and 30% 45%, 46% 50%, center 25% author values. Mapping uses the already-decoded pixel dimensions, exact current content box and caller clip, returns continuous source/destination edges, and never expands the existing box. It allocates no image and grants no fetch, decoding, visibility or sampling authority. The current Android/Desktop paint paths are unchanged and do not yet invoke this helper. Full CSS position grammar, lengths, out-of-range values and none/scale-down are unsupported. Native integration will require separate actual packet/paint/clip verification.

@@ -131,5 +131,6 @@ pub mod html;
 
 pub mod css;
 
+pub mod image_fit;
 /// Deterministic bounded normal-flow layout and local display list.
 pub mod layout;
