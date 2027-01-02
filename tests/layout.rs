@@ -1457,3 +1457,114 @@ fn suppressed_list_markers_keep_ordinals_and_nested_author_overrides() {
     let joined = text_runs(&out).iter().map(|(text, _)| *text).collect::<String>();
     assert!(joined.contains("1. One") && joined.contains("2. Two"));
 }
+
+#[test]
+fn direct_card_aspect_ratio_geometry_drives_existing_cover_mapping() {
+    use space_browser::image_fit::{self, Fit};
+    struct Measure;
+    impl layout::TextMeasure for Measure {
+        fn width(&self, text: &str, _: u32) -> Result<u32, Error> {
+            Ok(text.chars().count() as u32 * 7)
+        }
+    }
+    for (width, ratio, expected_height) in [
+        (320, "16/9", 180),
+        (320, "16/7", 140),
+        (411, "16/9", 231),
+        (411, "16/7", 180),
+    ] {
+        let source = format!(
+            "<style>body{{margin:0}}.shot{{width:100%;aspect-ratio:{ratio};background:#abc;overflow:hidden;position:relative}}.shot img{{display:block;width:100%;max-width:100%;height:100%;object-fit:cover}}</style><div class=shot><img width=1600 height=900 alt=Card></div><a style='display:block' href='/next'>After</a>"
+        );
+        let doc = parse(&source);
+        let style =
+            space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+        let fallback = layout::layout(&doc, &style, vp(width, 587), Limits::default()).unwrap();
+        let measured = layout::layout_with_measurer(&doc, &style, vp(width, 587), Limits::default(), &Measure).unwrap();
+        for out in [&fallback, &measured] {
+            let expected = Rect {
+                x: 0,
+                y: 0,
+                width,
+                height: expected_height,
+            };
+            let wrapper = doc.first_element("div").unwrap();
+            assert!(out.commands().iter().any(|c| {
+                c.node == wrapper && c.rect == expected && matches!(c.kind, DrawKind::Fill(_))
+            }));
+            let command = out
+                .commands()
+                .iter()
+                .find(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
+                .unwrap();
+            assert_eq!(command.rect, expected);
+            let DrawKind::ImagePlaceholder {
+                fit,
+                position,
+                clip_proven,
+                ..
+            } = command.kind else {
+                unreachable!()
+            };
+            assert_eq!(fit, Fit::Cover);
+            // The new geometry does not itself authorize a remote image fetch.
+            assert!(!clip_proven);
+            let map = image_fit::map(1600, 900, expected, expected, fit, position)
+                .unwrap()
+                .unwrap();
+            assert!((map.destination.width() - f64::from(width)).abs() < 0.001);
+            assert!((map.destination.height() - f64::from(expected_height)).abs() < 0.001);
+            if ratio == "16/7" {
+                assert!(map.source.top > 100.0 && map.source.bottom < 800.0);
+                assert!((map.source.top - (900.0 - map.source.bottom)).abs() < 0.001);
+            }
+            let after = out
+                .commands()
+                .iter()
+                .find(|c| matches!(c.kind, DrawKind::Text {content, ..} if out.text(content) == Some("After")))
+                .unwrap();
+            assert_eq!(after.rect.y, expected_height as i32);
+            let hit = out.hit_test(Scroll::default(), after.rect.x + 1, after.rect.y + 1).unwrap();
+            assert_eq!(hit.command.node, after.node);
+        }
+    }
+}
+
+#[test]
+fn card_aspect_explicit_height_and_indefinite_or_unsupported_fallback() {
+    for (parent, extra, expected, proven) in [
+        ("width:320px;aspect-ratio:16/9;height:120px", "", 120, false),
+        ("width:320px", "", 320, true),
+        ("width:320px;aspect-ratio:16/9;height:50%", "", 320, true),
+        ("width:320px;aspect-ratio:16/9", "<p>Other content</p>", 320, true),
+    ] {
+        let source = format!(
+            "<body style='margin:0'><div style='{parent}'><img style='display:block;width:100%;height:100%;object-fit:cover' width=1600 height=900 alt=Card>{extra}</div></body>"
+        );
+        let (_, out) = styled_layout(&source);
+        let cmd = out.commands().iter().find(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. })).unwrap();
+        assert_eq!((cmd.rect.width, cmd.rect.height), (320, expected), "{parent}");
+        assert!(matches!(cmd.kind, DrawKind::ImagePlaceholder { clip_proven, .. } if clip_proven == proven));
+    }
+}
+
+#[test]
+fn direct_card_aspect_refuses_derived_extent_over_cap() {
+    let doc = parse(
+        "<body style='margin:0'><div style='width:320px;aspect-ratio:1/1000'><img style='display:block;width:100%;height:100%'></div></body>",
+    );
+    let style =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    assert!(matches!(
+        layout::layout(
+            &doc,
+            &style,
+            vp(411, 587),
+            Limits {
+                max_extent: 100_000,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::Limit("block aspect extent"))
+    ));
+}

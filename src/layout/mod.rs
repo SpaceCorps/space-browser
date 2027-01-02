@@ -553,6 +553,8 @@ struct Flow {
     base_line: u32,
     align: Align,
     list_index: u32,
+    // Exact direct replaced child of the narrow aspect-ratio block lane.
+    ratio_image: Option<(NodeId, u32)>,
 }
 impl Flow {
     fn new(x: i32, y: i32, width: u32, style: TextStyle, start: usize) -> Self {
@@ -567,6 +569,7 @@ impl Flow {
             base_line: style.line,
             align: style.align,
             list_index: 0,
+            ratio_image: None,
         }
     }
 }
@@ -1867,9 +1870,15 @@ impl Engine<'_> {
                 .filter(|&n| n <= self.limits.max_extent)
         };
         let (aw, ah) = (authored("width"), authored("height"));
+        let ratio_basis = f.ratio_image.filter(|(child, _)| *child == id);
         let (cw, ch) = (
             self.len(id, "width", f.width, s.font),
-            self.len(id, "height", f.width, s.font),
+            self.len(
+                id,
+                "height",
+                ratio_basis.map_or(f.width, |(_, height)| height),
+                s.font,
+            ),
         );
         let authored_ratio = aw
             .zip(ah)
@@ -1957,7 +1966,9 @@ impl Engine<'_> {
                     alt: range,
                     fit,
                     position,
-                    clip_proven: true,
+                    // Geometry support alone does not establish a new
+                    // automatic remote image visibility proof.
+                    clip_proven: ratio_basis.is_none(),
                 },
             })?;
         }
@@ -3569,6 +3580,79 @@ impl Engine<'_> {
                     .into_iter()
                     .any(|prop| !matches!(self.get(id, prop), None | Some("auto" | "0" | "0px"))))
     }
+    // Narrow, ordinary media wrapper: one direct block image with 100% by
+    // 100% dimensions, and only bounded collapsing whitespace/comments.
+    // Its exact used content width determines a preferred auto block height.
+    // No flex/grid item, general percentage chain, clipping, or resource
+    // authorization is inferred from this geometry.
+    fn direct_ratio_image(
+        &mut self,
+        id: NodeId,
+        width: u32,
+        depth: usize,
+        specified: Option<u32>,
+    ) -> Result<Option<(NodeId, u32)>, Error> {
+        let Some(ratio) = self.get(id, "aspect-ratio").and_then(crate::css::aspect::parse) else {
+            return Ok(None);
+        };
+        if width == 0
+            || !matches!(self.get(id, "min-height"), None | Some("auto"))
+            || !matches!(self.get(id, "max-height"), None | Some("none"))
+            || self.get(id, "height").is_some_and(|v| {
+                v != "auto" && (specified.is_none() || crate::css::math::has_percent(v))
+            })
+            || self.unsupported_relative(id)
+            || !matches!(self.get(id, "position"), None | Some("static" | "relative"))
+            || !matches!(self.get(id, "display"), None | Some("block" | "flow-root"))
+        {
+            return Ok(None);
+        }
+        let mut image = None;
+        let mut whitespace_bytes = 0usize;
+        let doc = self.doc;
+        for (index, child) in doc.children(id).take(9).enumerate() {
+            // Speculative scanning is charged, independently of normal visits.
+            self.visit(depth + 1)?;
+            if index == 8 {
+                return Ok(None);
+            }
+            let node = doc.node(child).ok_or(Error::InvalidDom)?;
+            match &node.kind {
+                NodeKind::Comment(_) => (),
+                NodeKind::Text(text) => {
+                    whitespace_bytes = whitespace_bytes.saturating_add(text.len());
+                    if whitespace_bytes > 512 || !text.chars().all(css_space) {
+                        return Ok(None);
+                    }
+                }
+                NodeKind::Element { name, attributes }
+                    if name == "img"
+                        && image.is_none()
+                        && !attributes.iter().any(|a| a.name == "hidden")
+                        && self.get(child, "display") == Some("block")
+                        && matches!(self.get(child, "position"), None | Some("static"))
+                        && self.get(child, "width") == Some("100%")
+                        && self.get(child, "height") == Some("100%") =>
+                {
+                    image = Some(child);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(image) = image else {
+            return Ok(None);
+        };
+        let height = if let Some(height) = specified {
+            height
+        } else {
+            let height = f64::from(width) / ratio;
+            if !height.is_finite() || height > f64::from(self.limits.max_extent) {
+                return Err(Error::Limit("block aspect extent"));
+            }
+            height.round().max(1.0) as u32
+        };
+        Ok(Some((image, height)))
+    }
     fn block_sized(
         &mut self,
         id: NodeId,
@@ -3743,6 +3827,19 @@ impl Engine<'_> {
             }
         }
         let specified = self.len(id, "height", self.out.viewport.height, s.font);
+        if matches!(tag, "div" | "section" | "figure" | "article")
+            && !sizing.flex_item
+            && sizing.positioned_inner_height.is_none()
+            && plan.items.is_empty()
+            && horizontal == 0
+            && p.top == 0
+            && p.bottom == 0
+            && border[0] == 0
+            && border[2] == 0
+            && s.whitespace == WhiteSpace::Normal
+        {
+            inner.ratio_image = self.direct_ratio_image(id, content, depth, specified)?;
+        }
         let min = self
             .len(id, "min-height", self.out.viewport.height, s.font)
             .unwrap_or(0);
@@ -3756,7 +3853,8 @@ impl Engine<'_> {
             });
         let minimum_inner_height = sizing
             .positioned_inner_height
-            .unwrap_or(minimum_inner_height);
+            .unwrap_or(minimum_inner_height)
+            .max(inner.ratio_image.map_or(0, |(_, height)| height));
         // The closed disclosure has only one visible summary (or a default
         // generated one). Do not let flex/grid planners inspect the hidden
         // children as items; use this subset's normal-flow fallback.
