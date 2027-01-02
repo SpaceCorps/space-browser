@@ -50,6 +50,69 @@ address(){ click_desc 'Page address'; adb shell input keycombination KEYCODE_CTR
 await_receipt local:home home
 click_desc 'Open layout laboratory'
 await_receipt local:layout layout
+# The wide local authored panel is wider than the mobile layout viewport.
+# Neither an offscreen virtual link nor a swipe may trigger navigation.
+! grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/layout.xml" || { diagnostic pan-initial; exit 1; }
+read -r pan_sw pan_sh < <(adb shell wm size | tail -1 | tr -d '\r' | sed -E 's/.*: ([0-9]+)x([0-9]+)/\1 \2/')
+[[ "$pan_sw" =~ ^[0-9]+$ && "$pan_sh" =~ ^[0-9]+$ && "$pan_sw" -ge 400 && "$pan_sh" -ge 700 ]]
+panned=false
+for _ in {1..5}; do
+  adb shell input swipe "$((pan_sw*85/100))" "$((pan_sh*44/100))" "$((pan_sw*15/100))" "$((pan_sh*44/100))" 650
+  if dump && grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/current.xml"; then panned=true; break; fi
+done
+[[ "$panned" == true ]] || { diagnostic pan-link; exit 1; }
+cp "$EVIDENCE/current.xml" "$EVIDENCE/layout-panned.xml"
+adb exec-out screencap -p > "$EVIDENCE/layout-panned.png"
+! cmp -s "$EVIDENCE/layout.png" "$EVIDENCE/layout-panned.png"
+click_desc 'Open preview guide'
+await_receipt local:guide guide-from-pan
+click_desc Back
+await_receipt local:layout layout-restored-pan
+grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/layout-restored-pan.xml" || { diagnostic pan-restore; exit 1; }
+# Resize only this disposable emulator. Wait for actual rotated pixels, then
+# require a real new page receipt and the still-reachable offscreen link.
+orientation_matches(){ python3 - "$1" "$2" <<'PYORIENTATION'
+import struct,sys
+with open(sys.argv[1], 'rb') as f: b=f.read(24)
+if len(b)!=24 or b[:8]!=b'\x89PNG\r\n\x1a\n' or b[12:16]!=b'IHDR': raise SystemExit(1)
+w,h=struct.unpack('>II',b[16:24])
+raise SystemExit(0 if (w>h if sys.argv[2]=='landscape' else h>w) else 1)
+PYORIENTATION
+}
+await_orientation(){
+  local orientation="$1" observed=false
+  for _ in {1..20}; do
+    adb exec-out screencap -p > "$EVIDENCE/orientation-check.png"
+    if orientation_matches "$EVIDENCE/orientation-check.png" "$orientation"; then observed=true; break; fi
+    sleep 1
+  done
+  [[ "$observed" == true ]] || { diagnostic "pan-$orientation-orientation"; exit 1; }
+}
+# The current test emulator is portrait; no real phone can reach this path.
+orientation_matches "$EVIDENCE/layout-restored-pan.png" portrait
+trap 'adb shell cmd window user-rotation lock 0 >/dev/null 2>&1 || true' EXIT
+adb shell cmd window user-rotation lock 1
+await_orientation landscape
+await_receipt local:layout layout-landscape
+orientation_matches "$EVIDENCE/layout-landscape.png" landscape
+grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/layout-landscape.xml" || { diagnostic pan-landscape-restore; exit 1; }
+adb shell cmd window user-rotation lock 0
+await_orientation portrait
+await_receipt local:layout layout-portrait-restored
+orientation_matches "$EVIDENCE/layout-portrait-restored.png" portrait
+grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/layout-portrait-restored.xml" || { diagnostic pan-portrait-restore; exit 1; }
+pan_pid=$(adb shell pidof "$PACKAGE" | tr -d '\r')
+[[ "$pan_pid" =~ ^[0-9]+$ ]]
+adb logcat -d --pid="$pan_pid" -s SpaceBrowserPan:I '*:S' > "$EVIDENCE/pan-resize-paint.log"
+python3 - "$EVIDENCE/pan-resize-paint.log" <<'PYRESIZE'
+import re,sys
+frames=[tuple(map(int,m)) for m in re.findall(r'actual canvas local layout: viewport=(\d+)x(\d+) page=(\d+)x(\d+) scrollPx=(\d+),(\d+)',open(sys.argv[1]).read())]
+assert 3<=len(frames)<=32,frames
+# Locate actual consecutive post-Back portrait, landscape and restored portrait
+# paint receipts (additional earlier initial layout or intermediate reflows are fine).
+assert any(a[0]==c[0] and b[0]>a[0] and b[1]<a[1] and all(1200<=f[2]<=32000 and f[2]>f[0] and f[3]<=32000 and f[4]>0 for f in (a,b,c)) for i,a in enumerate(frames) for j,b in enumerate(frames[i+1:],i+1) for c in frames[j+1:]), frames
+PYRESIZE
+trap - EXIT
 click_desc Back
 await_receipt local:home home-back
 address 'https://example.com/'

@@ -34,8 +34,9 @@ jobs:
       - name: Test Java HTTPS policy and bounded response parser
         run: |
           mkdir -p "$RUNNER_TEMP/space-browser-java-tests"
-          javac --release 8 -Xlint:all -Werror -d "$RUNNER_TEMP/space-browser-java-tests" android/java/tech/spacecorps/browser/SafeHttps.java android/java/tech/spacecorps/browser/ImageRetention.java android/java/tech/spacecorps/browser/GradientWire.java android/tests/tech/spacecorps/browser/SafeHttpsTest.java
+          javac --release 8 -Xlint:all -Werror -d "$RUNNER_TEMP/space-browser-java-tests" android/java/tech/spacecorps/browser/SafeHttps.java android/java/tech/spacecorps/browser/ImageRetention.java android/java/tech/spacecorps/browser/GradientWire.java android/tests/tech/spacecorps/browser/SafeHttpsTest.java android/java/tech/spacecorps/browser/PaintHeader.java android/java/tech/spacecorps/browser/PanPosition.java android/java/tech/spacecorps/browser/TapGesture.java android/tests/tech/spacecorps/browser/PanGeometryTest.java
           java -cp "$RUNNER_TEMP/space-browser-java-tests" tech.spacecorps.browser.SafeHttpsTest
+          java -cp "$RUNNER_TEMP/space-browser-java-tests" tech.spacecorps.browser.PanGeometryTest
       - name: Build actual two-ABI unsigned APK
         run: |
           source android/sdk-env.sh

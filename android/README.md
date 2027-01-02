@@ -4,6 +4,19 @@ An independent native Android Activity and Canvas host for the shared Rust HTML 
 
 This remains a static developer preview, not a fully compatible or security-reviewed browser. Inline/embedded CSS and supported normal-flow layout apply; excessive author CSS falls back explicitly to basic styles. At most two eligible head-linked same-origin HTTPS stylesheets can be fetched per new document, each capped at 64 KiB response body before and after decompression (128 KiB aggregate) and at most two same-origin redirect hops, with one six-second resource deadline. Any CSP header/meta, declared base URL, SRI/credentialed or unknown crossorigin/alternate/unsupported media or type is conservatively excluded. Empty or explicit anonymous crossorigin is eligible only on the same credential-free same-origin HTTPS lane. The source budget (including inline styles) remains 128 KiB, alongside fixed rule, match-work and retained-value limits; oversized or overly complex author CSS still falls back. CSS is anchored to the exact parsed DOM link order; no nested imports, images, fonts or other URL resources are fetched. Paint receipts distinguish fetched and actually accepted-by-cascade sheet counts; this does not imply full CSS feature support. Failed resources are skipped; successful CSS bytes are retained only with bounded in-memory history. Scripts/forms/cookies/downloads/extensions and sign-ins are not implemented. Relative links on pages declaring a base URL are disabled explicitly until base resolution is supported. Some JavaScript-dependent or oversized pages cannot render; the app reports errors instead of showing an unexplained blank page. Do not enter credentials or use hostile sites. Android's system font is measured in a bounded worker and painted on Canvas without stretching. The Rust bridge accepts only bounded UTF-8 bytes and emits a bounded binary display/link packet, never performs I/O. No remote page content persists across process death; Back/Forward uses at most 1.5 MiB cached history plus current document.
 
+The Android host keeps the responsive CSS viewport equal to the outer measured
+window and separately accepts bounded actual page width/height from paint
+packet v5 (each at most 32,000 CSS pixels). Horizontal overflow is reachable
+through native touch panning in addition to vertical scrolling; this is not
+zoom or wider CSS reflow. Back/Forward, local configuration state and resize
+restore/clamp both physical scroll offsets, and fresh navigation resets them.
+Link hit tests require the same positive topmost link at press and release, use page-local coordinates, and reject canceled or moved scroll
+gestures, any multi-touch or over-slop excursion (including batched samples), even if later coordinates return to the press point. Visible link and image eligibility is clipped against both live host
+scroll axes; the existing isolated image and HTTPS policies are unchanged.
+The disposable emulator smoke verifies the offscreen wide-panel link is absent
+initially, appears after real touch panning, navigates only on tap, and is
+reachable again after Back restores the horizontal offset. The disposable emulator then rotates to landscape and back to portrait, checks actual screenshot orientation, a fresh Rust paint receipt, bounded viewport/page geometry and the still-visible restored link before continuing the original smoke.
+
 ## Build and smoke
 
 Use a Linux x86_64 build host with the official Android SDK command line tools, JDK 17+, Android platform 35, build-tools 35.0.0, NDK 29.0.14206865, zip, Python 3 and Rust 1.101.0 with `aarch64-linux-android` and `x86_64-linux-android` targets. The Android Cargo package locks the shared core and the static raster decoder dependencies. Fetch the exact locked graph once; subsequent build/test and notice checks run offline. Run:
