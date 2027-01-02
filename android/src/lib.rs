@@ -660,7 +660,9 @@ fn append_rounded_backgrounds(out: &mut Vec<u8>, list: &layout::DisplayList, lim
         .take(rows)
         .peekable();
     if entries.peek().is_none()
-        || out.try_reserve_exact(4 + rows * ROUNDED_ENTRY_BYTES).is_err()
+        || out
+            .try_reserve_exact(4 + rows * ROUNDED_ENTRY_BYTES)
+            .is_err()
     {
         return;
     }
@@ -968,7 +970,10 @@ mod tests {
     }
     fn parse(packet: &[u8]) -> Vec<(u32, u32, String)> {
         assert_eq!(read(packet, 0), MAGIC);
-        assert!(matches!(read(packet, 4), IMAGE_FIT_VERSION | ROUNDED_VERSION));
+        assert!(matches!(
+            read(packet, 4),
+            IMAGE_FIT_VERSION | ROUNDED_VERSION
+        ));
         let mut at = HEADER_BYTES;
         let mut commands = Vec::new();
         for _ in 0..read(packet, 24) {
