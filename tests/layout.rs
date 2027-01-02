@@ -370,6 +370,137 @@ fn raster_mapping_metadata_follows_cascade_without_changing_layout() {
 }
 
 #[test]
+fn rounded_solid_metadata_is_final_bounded_and_leaves_existing_paint_unchanged() {
+    use space_browser::rounded_geometry::Radii;
+    // Captured homepage selector/deferred-value pattern; the variable's px
+    // value below is an authored fixture, not an asserted live-site value.
+    let base = concat!(
+        "html{background:#ffffff}body{margin:0}",
+        "code{display:inline-block;background:#112233;padding:4px}",
+        ".card,.bordered,.clip,.positioned,.gradient,.unsupported,.bad,.missing{display:block;width:100px;height:20px}",
+        ".card{height:40px;background:#224466}",
+        ".bordered{background:#334455;border:1px solid red}",
+        ".clip{background:#445566;overflow:hidden}",
+        ".positioned{background:#556677;position:relative}",
+        ".gradient{background-color:#667788;background-image:linear-gradient(90deg,#ff0000 0%,#0000ff 100%)}",
+        ".unsupported{background:#778899}",
+        ".bad{background:#8899aa}",
+        ".missing{background:#99aabb}",
+        ".hidden{display:none;background:#aabbcc}",
+    );
+    let radius = concat!(
+        ":root{--radius-selectors:8px;border-radius:20px}",
+        ":not(pre)>code{border-radius:var(--radius-selectors)}",
+        ".card{border-radius:80px}",
+        ".bordered,.clip,.positioned,.gradient,.hidden{border-radius:5px}",
+        ".unsupported{border-radius:1rem}",
+        ".bad{border-radius:10px;border-radius:calc(2px)}",
+        ".missing{border-radius:10px;border-radius:var(--missing)}",
+    );
+    let body = concat!(
+        "<div><code>chip</code></div><pre><code>excluded</code></pre>",
+        "<div class=card>card</div><div class=bordered>border</div>",
+        "<div class=clip>clip</div><div class=positioned>positioned</div>",
+        "<div class=gradient>gradient</div><div class=unsupported>rem</div>",
+        "<div class=bad>earlier valid</div><div class=missing>reset</div>",
+        "<div class=hidden>hidden</div>",
+    );
+    let doc = parse(&format!("<style>{base}{radius}</style>{body}"));
+    let control = parse(&format!("<style>{base}</style>{body}"));
+    let styles =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let control_styles =
+        space_browser::css::compute(&control, &[], space_browser::css::Limits::default()).unwrap();
+    let viewport = vp(411, 587);
+    let out = layout::layout(&doc, &styles, viewport, Limits::default()).unwrap();
+    let plain = layout::layout(&control, &control_styles, viewport, Limits::default()).unwrap();
+    assert_eq!(out.commands(), plain.commands());
+    assert_eq!(out.page_size(), plain.page_size());
+    let found = out
+        .commands()
+        .iter()
+        .filter_map(|command| out.rounded_background(command))
+        .collect::<Vec<_>>();
+    assert_eq!(found.len(), 3);
+    for (item, (color, radius)) in found.iter().zip([
+        (Color(17, 34, 51, 255), "8px"),
+        (Color(34, 68, 102, 255), "80px"),
+        (Color(136, 153, 170, 255), "10px"),
+    ]) {
+        assert_eq!(item.color, color);
+        assert_eq!(
+            item.shape,
+            Radii::parse(radius)
+                .unwrap()
+                .resolve(item.rect.width, item.rect.height)
+                .unwrap()
+        );
+        let actual = DrawKind::Fill(item.color);
+        let mut wrong = layout::DrawCommand {
+            node: item.owner,
+            rect: item.rect,
+            kind: actual,
+        };
+        assert_eq!(out.rounded_background(&wrong), Some(*item));
+        wrong.rect.x += 1;
+        assert!(out.rounded_background(&wrong).is_none());
+        for (x, y) in [
+            (item.rect.x, item.rect.y),
+            (
+                item.rect.x + item.rect.width as i32 / 2,
+                item.rect.y + item.rect.height as i32 / 2,
+            ),
+        ] {
+            assert_eq!(
+                out.hit_test(Scroll::default(), x, y).map(|v| *v.command),
+                plain.hit_test(Scroll::default(), x, y).map(|v| *v.command)
+            );
+        }
+    }
+    assert!(out.stats().retained_bytes > plain.stats().retained_bytes);
+
+    // Optional metadata cannot consume the existing baseline output budget.
+    let limits = Limits {
+        max_retained_bytes: plain.stats().retained_bytes,
+        ..Limits::default()
+    };
+    let bounded = layout::layout(&doc, &styles, viewport, limits).unwrap();
+    assert_eq!(bounded.commands(), plain.commands());
+    assert!(
+        bounded
+            .commands()
+            .iter()
+            .all(|command| bounded.rounded_background(command).is_none())
+    );
+}
+
+#[test]
+fn rounded_background_metadata_has_a_hard_candidate_cap() {
+    let html = format!(
+        "<style>div{{background:#123456;border-radius:1px;width:4px;height:4px}}</style>{}",
+        "<div></div>".repeat(270)
+    );
+    let doc = parse(&html);
+    let styles =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout(&doc, &styles, vp(411, 587), Limits::default()).unwrap();
+    assert_eq!(
+        out.commands()
+            .iter()
+            .filter(|command| matches!(command.kind, DrawKind::Fill(Color(18, 52, 86, 255))))
+            .count(),
+        270
+    );
+    assert_eq!(
+        out.commands()
+            .iter()
+            .filter(|command| out.rounded_background(command).is_some())
+            .count(),
+        256
+    );
+}
+
+#[test]
 fn inline_spaces_collapse_across_distinct_text_nodes() {
     let doc = parse("<p>a   <span> b </span> c</p>");
     let out = layout::layout(&doc, &Unstyled, vp(200, 100), Limits::default()).unwrap();

@@ -103,6 +103,7 @@ properties! {
     Cursor:"cursor","auto",true;
     ObjectFit:"object-fit","fill",false;
     ObjectPosition:"object-position","50% 50%",false;
+    BorderRadius:"border-radius","0px",false;
 }
 const COUNT: usize = Property::ALL.len();
 type Style = [u32; COUNT];
@@ -447,6 +448,7 @@ fn allowed(p: Property, s: &str) -> bool {
         AspectRatio => s == "auto" || super::aspect::parse(s).is_some(),
         ObjectFit => crate::image_fit::Fit::parse(s).is_some(),
         ObjectPosition => crate::image_fit::Position::parse(s).is_some(),
+        BorderRadius => crate::rounded_geometry::Radii::parse(s).is_some(),
         Width | Height | MinWidth | MinHeight => {
             matches!(s, "min-content" | "max-content" | "fit-content")
                 || length(s, false, true, true)
@@ -1231,7 +1233,7 @@ fn segment(
     let unresolved_font_math = p == FontSize
         && b.viewport.is_none()
         && super::math::parse(output).is_some_and(super::math::Math::needs_viewport);
-    if matches!(p, ObjectFit | ObjectPosition) {
+    if matches!(p, ObjectFit | ObjectPosition | BorderRadius) {
         b.work(output.len())?;
     }
     if !allowed(p, output)
@@ -2281,7 +2283,10 @@ fn finish(
                             && b.viewport.is_none()
                             && super::math::parse(&value)
                                 .is_some_and(super::math::Math::needs_viewport);
-                        if matches!(p, Property::ObjectFit | Property::ObjectPosition) {
+                        if matches!(
+                            p,
+                            Property::ObjectFit | Property::ObjectPosition | Property::BorderRadius
+                        ) {
                             b.work(value.len())?;
                         }
                         if allowed(p, &value) && family_ok && !unresolved_font_math {

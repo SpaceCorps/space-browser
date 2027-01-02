@@ -97,6 +97,13 @@ impl Radii {
         }))
     }
 
+    /// All authored axes are zero at the supported reference precision.
+    pub fn is_zero(self) -> bool {
+        self.0
+            .iter()
+            .all(|radius| matches!(radius, Radius::Zero | Radius::Px(0) | Radius::Percent(0)))
+    }
+
     /// Normalize all corner axes by one common rational factor, rounding
     /// down into 1/256 CSS pixels. No box growth or overlapping edge radii.
     pub fn resolve(self, width: u32, height: u32) -> Option<RoundedRect> {

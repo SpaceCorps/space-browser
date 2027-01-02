@@ -4,6 +4,7 @@ use crate::{
     css::gradient::{self, GradientLine, LinearGradient},
     html::{Document, NodeId, NodeKind},
     image_fit::{Fit, Position},
+    rounded_geometry::{Radii, RoundedRect},
 };
 use std::{
     fmt,
@@ -194,6 +195,23 @@ pub struct GradientPaint {
     pub ramp: LinearGradient,
     pub line: GradientLine,
 }
+// Optional paint-only metadata, with a bounded candidate and final arena.
+const MAX_ROUNDED_BACKGROUNDS: usize = 256;
+const MAX_ROUNDED_CANDIDATE_CHECKS: usize = 4096;
+const MAX_ROUNDED_SCAN: usize = 200_000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoundedBackground {
+    pub owner: NodeId,
+    pub rect: Rect,
+    pub color: Color,
+    pub shape: RoundedRect,
+}
+struct RoundedCandidate {
+    owner: NodeId,
+    radii: Radii,
+    seen: Option<DrawCommand>,
+    ambiguous: bool,
+}
 #[derive(Debug)]
 pub struct DisplayList {
     viewport: Viewport,
@@ -201,6 +219,7 @@ pub struct DisplayList {
     commands: Vec<DrawCommand>,
     text: String,
     gradients: Vec<GradientPaint>,
+    rounded: Vec<RoundedBackground>,
     stats: Stats,
 }
 impl DisplayList {
@@ -218,6 +237,20 @@ impl DisplayList {
             .binary_search_by_key(&owner, |g| g.owner)
             .ok()
             .map(|i| &self.gradients[i])
+    }
+    /// Optional rounded solid-background metadata for the exact final Fill
+    /// command. Rectangular commands, hit testing and resource visibility
+    /// remain unchanged; hosts do not use this metadata yet.
+    pub fn rounded_background(&self, command: &DrawCommand) -> Option<&RoundedBackground> {
+        let DrawKind::Fill(color) = command.kind else {
+            return None;
+        };
+        let index = self
+            .rounded
+            .binary_search_by_key(&command.node, |item| item.owner)
+            .ok()?;
+        let item = &self.rounded[index];
+        (item.rect == command.rect && item.color == color).then_some(item)
     }
     pub fn stats(&self) -> Stats {
         self.stats
@@ -754,10 +787,142 @@ struct Engine<'a> {
     image_clip_work: usize,
     planned_positioned_boxes: usize,
     canvas_source: Option<NodeId>,
+    rounded_candidates: Vec<RoundedCandidate>,
+    rounded_checks: usize,
     limits: Limits,
     out: DisplayList,
 }
 impl Engine<'_> {
+    // Record provenance only when an actual modeled, borderless, static solid
+    // background was emitted. No geometry, command or paint authority changes.
+    fn remember_rounded_background(&mut self, id: NodeId, border: [u32; 4]) {
+        if id == self.doc.root()
+            || id == self.doc.html()
+            || id == self.doc.body()
+            || self.canvas_source == Some(id)
+            || border != [0; 4]
+        {
+            return;
+        }
+        let Some(value) = self.get(id, "border-radius") else {
+            return;
+        };
+        if value == "0px" || self.rounded_checks >= MAX_ROUNDED_CANDIDATE_CHECKS {
+            return;
+        }
+        // The borrowed style value is consumed before recording the check.
+        let radii = Radii::parse(value);
+        self.rounded_checks += 1;
+        let Some(radii) = radii else {
+            return;
+        };
+        if radii.is_zero()
+            || !matches!(self.get(id, "background-image"), None | Some("none"))
+            || !matches!(self.get(id, "background-clip"), None | Some("border-box"))
+            || !matches!(self.get(id, "position"), None | Some("static"))
+            || !matches!(self.get(id, "opacity"), None | Some("1"))
+            || ["overflow-x", "overflow-y"]
+                .into_iter()
+                .any(|property| !matches!(self.get(id, property), None | Some("visible")))
+        {
+            return;
+        }
+        match self
+            .rounded_candidates
+            .binary_search_by_key(&id, |candidate| candidate.owner)
+        {
+            Ok(index) => self.rounded_candidates[index].ambiguous = true,
+            Err(index) if self.rounded_candidates.len() < MAX_ROUNDED_BACKGROUNDS => {
+                if self.rounded_candidates.capacity() == 0
+                    && self
+                        .rounded_candidates
+                        .try_reserve_exact(MAX_ROUNDED_BACKGROUNDS)
+                        .is_err()
+                {
+                    return;
+                }
+                self.rounded_candidates.insert(
+                    index,
+                    RoundedCandidate {
+                        owner: id,
+                        radii,
+                        seen: None,
+                        ambiguous: false,
+                    },
+                );
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn finish_rounded_backgrounds(&mut self) {
+        if self.rounded_candidates.is_empty() || self.out.commands.len() > MAX_ROUNDED_SCAN {
+            return;
+        }
+        // Normalize only the final geometry after all line alignment, block
+        // resizing, flex/grid translation and absolute positioning. Reject
+        // any owner with more than one Fill command, regardless of color.
+        for command in &self.out.commands {
+            if !matches!(command.kind, DrawKind::Fill(_)) {
+                continue;
+            }
+            if let Ok(index) = self
+                .rounded_candidates
+                .binary_search_by_key(&command.node, |candidate| candidate.owner)
+            {
+                let candidate = &mut self.rounded_candidates[index];
+                if candidate.seen.is_some() {
+                    candidate.ambiguous = true;
+                } else {
+                    candidate.seen = Some(*command);
+                }
+            }
+        }
+        // Do not consume any budget needed by the already committed baseline
+        // commands, text or gradients. Missing capacity means no metadata.
+        let max = (self
+            .limits
+            .max_retained_bytes
+            .saturating_sub(self.retained())
+            / size_of::<RoundedBackground>())
+        .min(self.rounded_candidates.len());
+        if self.out.rounded.try_reserve_exact(max).is_err()
+            || self.retained() > self.limits.max_retained_bytes
+        {
+            self.out.rounded = Vec::new();
+            return;
+        }
+        for candidate in &self.rounded_candidates {
+            if self.out.rounded.len() >= max {
+                break;
+            }
+            if candidate.ambiguous {
+                continue;
+            }
+            let Some(command) = candidate.seen else {
+                continue;
+            };
+            let DrawKind::Fill(color) = command.kind else {
+                continue;
+            };
+            let Some(shape) = candidate
+                .radii
+                .resolve(command.rect.width, command.rect.height)
+            else {
+                continue;
+            };
+            if shape.radii_subpixels() == [[0, 0]; 4] {
+                continue;
+            }
+            self.out.rounded.push(RoundedBackground {
+                owner: candidate.owner,
+                rect: command.rect,
+                color,
+                shape,
+            });
+        }
+    }
+
     fn finish_gradients(&mut self) {
         // Only final translated geometry may authorize a gradient. Bounded
         // owner table, at most 128 groups; each must be one contiguous line.
@@ -854,6 +1019,7 @@ impl Engine<'_> {
         self.out.commands.capacity() * size_of::<DrawCommand>()
             + self.out.text.capacity()
             + self.out.gradients.capacity() * size_of::<GradientPaint>()
+            + self.out.rounded.capacity() * size_of::<RoundedBackground>()
     }
     fn reserve_item(&mut self) -> Result<(), Error> {
         if self.out.commands.len() >= self.limits.max_draw_items {
@@ -2213,6 +2379,7 @@ impl Engine<'_> {
                     rect: r,
                     kind: DrawKind::Fill(bg),
                 })?;
+                self.remember_rounded_background(id, border);
             }
             let border_rects = [
                 Rect {
@@ -3413,7 +3580,7 @@ impl Engine<'_> {
             .and_then(color)
             .unwrap_or(Color::TRANSPARENT);
         let fill = if s.visible && bg.3 > 0 && self.canvas_source != Some(id) {
-            Some(self.push(DrawCommand {
+            let fill = self.push(DrawCommand {
                 node: id,
                 rect: Rect {
                     x,
@@ -3422,7 +3589,9 @@ impl Engine<'_> {
                     height: 0,
                 },
                 kind: DrawKind::Fill(bg),
-            })?)
+            })?;
+            self.remember_rounded_background(id, border);
+            Some(fill)
         } else {
             None
         };
@@ -3764,6 +3933,8 @@ fn layout_impl(
         image_clip_work: 0,
         planned_positioned_boxes: 0,
         canvas_source: canvas.map(|(source, _)| source),
+        rounded_candidates: Vec::new(),
+        rounded_checks: 0,
         limits,
         out: DisplayList {
             viewport,
@@ -3771,6 +3942,7 @@ fn layout_impl(
             commands: Vec::new(),
             text: String::new(),
             gradients: Vec::new(),
+            rounded: Vec::new(),
             stats: Stats::default(),
         },
     };
@@ -3800,6 +3972,7 @@ fn layout_impl(
         engine.out.commands[index].rect.height = page.height;
     }
     engine.finish_gradients();
+    engine.finish_rounded_backgrounds();
     engine.out.stats.draw_items = engine.out.commands.len();
     engine.out.stats.text_bytes = engine.out.text.len();
     engine.out.stats.retained_bytes = engine.retained();
