@@ -104,6 +104,7 @@ properties! {
     ObjectFit:"object-fit","fill",false;
     ObjectPosition:"object-position","50% 50%",false;
     BorderRadius:"border-radius","0px",false;
+    TextTransform:"text-transform","none",true;
 }
 const COUNT: usize = Property::ALL.len();
 type Style = [u32; COUNT];
@@ -436,6 +437,7 @@ fn allowed(p: Property, s: &str) -> bool {
             "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line" | "break-spaces"
         ),
         LetterSpacing | WordSpacing => s == "normal" || length(s, true, false, false),
+        TextTransform => matches!(s, "none" | "uppercase" | "lowercase"),
         TextDecorationLine => {
             s == "none"
                 || (!s.is_empty()

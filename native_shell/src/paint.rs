@@ -197,8 +197,7 @@ impl Canvas {
                 .is_ok();
         if cached_x {
             self.image_x_samples.extend(
-                (clip.x..clip.x + clip.width as i32)
-                    .map(|x| sample_x(x).unwrap_or(usize::MAX)),
+                (clip.x..clip.x + clip.width as i32).map(|x| sample_x(x).unwrap_or(usize::MAX)),
             );
         }
         for y in clip.y..clip.y + clip.height as i32 {
@@ -1542,7 +1541,6 @@ mod shaped_native_tests {
             }
         }
     }
-
 
     // Exact previous per-pixel source-coordinate path, retained only as a
     // differential oracle for the optimized separable X sampling.

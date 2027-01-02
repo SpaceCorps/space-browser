@@ -1263,3 +1263,96 @@ fn image_aspect_derived_extent_is_bounded_and_no_hidden_placeholder() {
             .any(|c| matches!(c.kind, DrawKind::ImagePlaceholder { .. }))
     );
 }
+
+
+#[test]
+fn ascii_text_transform_inherits_preserves_dom_and_protected_text() {
+    let source = "<style>.eyebrow{text-transform:UPPERCASE}.lower{text-transform:var(--case,lowercase)}</style><body style='margin:0'><p class=eyebrow>SpaceCorps Technology AB · Sweden <span style='text-transform:none'>MiX</span> éå</p><p class=lower>ABC <span>DEF</span></p><p style='text-transform:uppercase;text-transform:capitalize'>Prior</p><div contenteditable style='text-transform:uppercase'>Keep <span style='text-transform:uppercase'>MiX</span></div><textarea style='text-transform:uppercase'>TyPe</textarea><a href='/MiXeD?x=ABC' style='text-transform:uppercase'>next</a></body>";
+    let doc = parse(source);
+    let original = doc.clone();
+    let styles =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout(&doc, &styles, vp(411, 587), Limits::default()).unwrap();
+    let painted = text_runs(&out)
+        .iter()
+        .map(|(text, _)| *text)
+        .collect::<String>();
+    assert!(painted.contains("SPACECORPS TECHNOLOGY AB · SWEDEN MiX éå"));
+    assert!(painted.contains("abc def"));
+    assert!(painted.contains("PRIOR"));
+    assert!(painted.contains("Keep MiX"));
+    assert!(painted.contains("TyPe"));
+    assert!(painted.contains("NEXT"));
+    assert_eq!(doc, original);
+    let anchor = doc.first_element("a").unwrap();
+    assert!(matches!(
+        &doc.node(anchor).unwrap().kind,
+        html::NodeKind::Element { attributes, .. }
+            if attributes.iter().any(|a| a.name == "href" && a.value == "/MiXeD?x=ABC")
+    ));
+    let next = out
+        .commands()
+        .iter()
+        .find(|cmd| matches!(cmd.kind, DrawKind::Text {content,..} if out.text(content)==Some("NEXT")))
+        .unwrap();
+    assert_eq!(doc.node(next.node).unwrap().parent, Some(anchor));
+    assert_eq!(
+        out.hit_test(Scroll::default(), next.rect.x, next.rect.y)
+            .unwrap()
+            .command
+            .node,
+        next.node
+    );
+}
+
+#[test]
+fn case_projection_measures_actual_text_in_inline_flex_and_gradient_flow() {
+    struct CaseWidth;
+    impl layout::TextMeasure for CaseWidth {
+        fn width(&self, text: &str, _: u32) -> Result<u32, Error> {
+            Ok(text
+                .chars()
+                .map(|c| if c.is_ascii_uppercase() { 12 } else { 4 })
+                .sum())
+        }
+    }
+    let doc = parse(
+        "<body style='margin:0'><a href='/next' style='display:inline-flex;text-transform:uppercase;padding:2px;background:red'>ab</a><div style='display:flex'><span style='text-transform:uppercase;background:blue'>cd</span><span style='background:green'>ef</span></div><p style='white-space:pre-line;text-transform:uppercase'>one  two\nthree</p><p><span style='text-transform:uppercase;background:linear-gradient(100deg,#123456 0%,#57d6a0 100%);background-clip:text;color:transparent'>glow</span></p></body>",
+    );
+    let styles =
+        space_browser::css::compute(&doc, &[], space_browser::css::Limits::default()).unwrap();
+    let out = layout::layout_with_measurer(
+        &doc,
+        &styles,
+        vp(411, 587),
+        Limits::default(),
+        &CaseWidth,
+    )
+    .unwrap();
+    let runs = text_runs(&out);
+    for (text, width) in [("AB", 24), ("CD", 24), ("ef", 8)] {
+        let run = runs.iter().find(|(t, _)| *t == text).unwrap();
+        assert_eq!(run.1.width, width);
+    }
+    for (color, width) in [
+        (Color(255, 0, 0, 255), 28),
+        (Color(0, 0, 255, 255), 24),
+    ] {
+        let fill = out
+            .commands()
+            .iter()
+            .find(|c| c.kind == DrawKind::Fill(color))
+            .unwrap();
+        assert_eq!(fill.rect.width, width);
+    }
+    let one = runs.iter().find(|(t, _)| *t == "ONE TWO").unwrap();
+    let three = runs.iter().find(|(t, _)| *t == "THREE").unwrap();
+    assert!(three.1.y > one.1.y);
+    assert_eq!(one.1.width, 76);
+    let glow = out
+        .commands()
+        .iter()
+        .find(|cmd| matches!(cmd.kind, DrawKind::GradientText {content,..} if out.text(content)==Some("GLOW")))
+        .unwrap();
+    assert_eq!(glow.rect.width, 48);
+}
