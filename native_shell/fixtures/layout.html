@@ -4,7 +4,7 @@
 body { margin: 16px; background-color:#eaf1f5; color:#21334b; font-size:16px; }
 main { max-width: 820px; margin-left:auto; margin-right:auto; }
 header { background-color:#173650; color:white; padding:22px; margin-bottom:16px; }
-h1 {font-size:29px; line-height:34px; margin-bottom:10px;}
+h1 {font-size:29px; font-size:clamp(20px,5vw,29px); line-height:34px; margin-bottom:10px;}
 h2 {font-size:22px; margin-bottom:8px;}
 p {line-height:24px; margin-bottom:10px;}
 .panel {background-color:white; border:2px solid #b4c9d8; padding:18px; margin-bottom:14px;}
@@ -12,6 +12,7 @@ p {line-height:24px; margin-bottom:10px;}
 .highlight {background-color:#dbeeea; padding:8px;}
 .hidden {display:none;}
 a {color:#006c89;}
+@media (width <= 500px) { header {padding:12px;} }
 </style></head>
 <body><main>
 <header><h1>Layout laboratory</h1><p>Actual DOM + CSS + bounded normal flow.</p></header>
