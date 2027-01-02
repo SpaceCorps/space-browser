@@ -4,7 +4,7 @@ use crate::{BrowserShell, ChromeTarget, Dpi, SurfaceSize, contains};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use space_browser::{
     image_fit::{self, Fit, Position},
-    layout::{Color, DrawKind, Rect},
+    layout::{Color, DrawKind, Rect, RoundedBackground},
 };
 use space_browser_text_shaping::{
     Limits as ShapingLimits,
@@ -28,6 +28,8 @@ const FOCUS: Color = Color(67, 123, 195, 255);
 const DIVIDER: Color = Color(210, 218, 228, 255);
 const WHITE: Color = Color(255, 255, 255, 255);
 const MAX_GLYPHS: usize = 80_000;
+// Additional bounded corner-mask samples, not a larger image/glyph budget.
+const MAX_ROUNDED_SAMPLES: u64 = 4 * 1024 * 1024;
 pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
@@ -72,6 +74,14 @@ fn fitted_sample(
     let source = source_start + fraction * (source_end - source_start);
     Some(source.floor().clamp(0.0, f64::from(axis - 1)) as usize)
 }
+// Transform the 4x4 device-pixel lattice into the existing normalized
+// 1/256 CSS-pixel shape. Called only for a pixel inside the positive box.
+fn rounded_axis_samples(pixel: i32, origin: i32, physical: u32, css: u32) -> [u32; 4] {
+    let local = (i64::from(pixel) - i64::from(origin)) as u64 * 256;
+    [32, 96, 160, 224]
+        .map(|offset| ((local + offset) * u64::from(css) / u64::from(physical)) as u32)
+}
+
 pub struct Canvas {
     size: SurfaceSize,
     pixels: Vec<u32>,
@@ -234,6 +244,148 @@ impl Canvas {
             }
         }
     }
+    // Content backgrounds only; the separate existing chrome rounding path
+    // remains unchanged. Refusal occurs before touching any framebuffer pixel.
+    fn rounded_solid_background(
+        &mut self,
+        rect: Rect,
+        clip: Rect,
+        rounded: &RoundedBackground,
+        budget: &mut u64,
+    ) -> bool {
+        let css = rounded.rect;
+        if rect.width == 0
+            || rect.height == 0
+            || rect.width > i32::MAX as u32
+            || rect.height > i32::MAX as u32
+            || css.width == 0
+            || css.height == 0
+            || css.width > 1_000_000
+            || css.height > 1_000_000
+        {
+            return false;
+        }
+        let Some(right) = rect.x.checked_add(rect.width as i32) else {
+            return false;
+        };
+        let Some(bottom) = rect.y.checked_add(rect.height as i32) else {
+            return false;
+        };
+        let Some(clip) = intersect(rect, clip).and_then(|r| intersect(r, self.rect())) else {
+            return true;
+        };
+        // Conservatively enclose all potential corner samples in integer
+        // physical boxes. Only those samples need an ellipse evaluation;
+        // every interior pixel keeps the normal fast rectangular fill.
+        let extent = |radius: u32, physical: u32, css: u32| {
+            (u64::from(radius) * u64::from(physical))
+                .div_ceil(u64::from(css) * 256)
+                .min(u64::from(physical)) as u32
+        };
+        let axes = rounded.shape.radii_subpixels().map(|[rx, ry]| {
+            [
+                extent(rx, rect.width, css.width),
+                extent(ry, rect.height, css.height),
+            ]
+        });
+        let corners = [
+            Rect {
+                x: rect.x,
+                y: rect.y,
+                width: axes[0][0],
+                height: axes[0][1],
+            },
+            Rect {
+                x: right - axes[1][0] as i32,
+                y: rect.y,
+                width: axes[1][0],
+                height: axes[1][1],
+            },
+            Rect {
+                x: right - axes[2][0] as i32,
+                y: bottom - axes[2][1] as i32,
+                width: axes[2][0],
+                height: axes[2][1],
+            },
+            Rect {
+                x: rect.x,
+                y: bottom - axes[3][1] as i32,
+                width: axes[3][0],
+                height: axes[3][1],
+            },
+        ];
+        // Charge every 4x4 evaluation, overcount overlapping corner boxes,
+        // and reject the entire optional rounded operation before paint.
+        let cost = corners
+            .iter()
+            .filter_map(|&corner| intersect(corner, clip))
+            .map(|r| u64::from(r.width) * u64::from(r.height) * 16)
+            .sum::<u64>();
+        if cost > *budget {
+            return false;
+        }
+        *budget -= cost;
+        let clip_right = clip.x + clip.width as i32;
+        for y in clip.y..clip.y + clip.height as i32 {
+            let active = |r: Rect| r.width > 0 && y >= r.y && y < r.y + r.height as i32;
+            let left_end = [corners[0], corners[3]]
+                .into_iter()
+                .filter(|&r| active(r))
+                .map(|r| r.x + r.width as i32)
+                .max()
+                .unwrap_or(rect.x)
+                .clamp(clip.x, clip_right);
+            let right_start = [corners[1], corners[2]]
+                .into_iter()
+                .filter(|&r| active(r))
+                .map(|r| r.x)
+                .min()
+                .unwrap_or(right)
+                .clamp(clip.x, clip_right);
+            if left_end >= right_start {
+                self.rounded_solid_edge(clip.x..clip_right, y, rect, clip, rounded);
+            } else {
+                self.rounded_solid_edge(clip.x..left_end, y, rect, clip, rounded);
+                self.fill(
+                    Rect {
+                        x: left_end,
+                        y,
+                        width: (right_start - left_end) as u32,
+                        height: 1,
+                    },
+                    rounded.color,
+                    clip,
+                );
+                self.rounded_solid_edge(right_start..clip_right, y, rect, clip, rounded);
+            }
+        }
+        true
+    }
+
+    fn rounded_solid_edge(
+        &mut self,
+        range: std::ops::Range<i32>,
+        y: i32,
+        rect: Rect,
+        clip: Rect,
+        rounded: &RoundedBackground,
+    ) {
+        if range.is_empty() {
+            return;
+        }
+        let ys = rounded_axis_samples(y, rect.y, rect.height, rounded.rect.height);
+        for x in range {
+            let xs = rounded_axis_samples(x, rect.x, rect.width, rounded.rect.width);
+            let mut covered = 0u8;
+            for sy in ys {
+                for sx in xs {
+                    covered += u8::from(rounded.shape.contains_subpixel(sx, sy));
+                }
+            }
+            self.blend(x, y, rounded.color, f32::from(covered) / 16.0, clip);
+        }
+    }
+
     pub fn rounded(&mut self, r: Rect, rad: i32, c: Color, clip: Rect) {
         let Some(visible) = intersect(r, clip).and_then(|r| intersect(r, self.rect())) else {
             return;
@@ -560,6 +712,7 @@ impl Painter {
         };
         let mut commands = 0;
         let mut image_budget = crate::MAX_SURFACE_PIXELS * 2;
+        let mut rounded_budget = MAX_ROUNDED_SAMPLES;
         // Paint exactly the real visible command sequence, preserving ordering,
         // source text and alpha. Geometry uses the same fixed-point DPI transform
         // as hit testing. No iteration over full world's pixels or hidden commands.
@@ -570,7 +723,17 @@ impl Painter {
                 continue;
             };
             match v.command.kind {
-                DrawKind::Fill(c) => canvas.fill(rect, c, clip),
+                DrawKind::Fill(c) => {
+                    let painted = shell
+                        .display()
+                        .rounded_background(v.command)
+                        .is_some_and(|rounded| {
+                            canvas.rounded_solid_background(rect, clip, rounded, &mut rounded_budget)
+                        });
+                    if !painted {
+                        canvas.fill(rect, c, clip);
+                    }
+                }
                 DrawKind::Text {
                     content: range,
                     color,
@@ -1091,6 +1254,87 @@ mod shaped_native_tests {
     use super::*;
     use crate::PageId;
     use space_browser::layout::TextMeasure;
+
+    #[test]
+    fn actual_rounded_solid_pixels_match_reference_clip_and_budget() {
+        use space_browser::rounded_geometry::Radii;
+        let mut canvas = Canvas::new(SurfaceSize {
+            width: 400,
+            height: 200,
+        })
+        .unwrap();
+        let css = Rect {
+            x: 10,
+            y: 10,
+            width: 10,
+            height: 10,
+        };
+        let owner = space_browser::html::NodeId::from_index(1).unwrap();
+        let shape = Radii::parse("5px").unwrap().resolve(10, 10).unwrap();
+        for (physical, radius) in [(10, "5px"), (20, "10px")] {
+            let rect = Rect {
+                width: physical,
+                height: physical,
+                ..css
+            };
+            let reference = Radii::parse(radius)
+                .unwrap()
+                .resolve(physical, physical)
+                .unwrap();
+            for alpha in [255u8, 128] {
+                canvas.clear(Color::WHITE);
+                let rounded = RoundedBackground {
+                    owner,
+                    rect: css,
+                    color: Color(255, 0, 0, alpha),
+                    shape,
+                };
+                let mut budget = MAX_ROUNDED_SAMPLES;
+                assert!(canvas.rounded_solid_background(rect, rect, &rounded, &mut budget));
+                // All pixels are checked, not just corner/center landmarks.
+                // Integer alpha rounding is the existing Canvas blend policy.
+                for y in 0..physical {
+                    for x in 0..physical {
+                        let count = reference.coverage_4x4(x, y);
+                        let a = (u32::from(alpha) * u32::from(count) + 8) / 16;
+                        let under = 255 - a;
+                        assert_eq!(
+                            canvas.pixel(10 + x, 10 + y),
+                            Some(0xff0000 | (under << 8) | under),
+                        );
+                    }
+                }
+                assert_eq!(
+                    MAX_ROUNDED_SAMPLES - budget,
+                    u64::from(physical) * u64::from(physical) * 16
+                );
+            }
+        }
+        let rounded = RoundedBackground {
+            owner,
+            rect: css,
+            color: Color(255, 0, 0, 255),
+            shape,
+        };
+        canvas.clear(Color::WHITE);
+        let mut budget = 1599;
+        assert!(!canvas.rounded_solid_background(css, css, &rounded, &mut budget));
+        assert_eq!(budget, 1599);
+        assert!(canvas.pixels().iter().all(|&pixel| pixel == 0xffffff));
+        let clip = Rect {
+            x: 11,
+            y: 11,
+            width: 2,
+            height: 2,
+        };
+        let mut budget = 64;
+        assert!(canvas.rounded_solid_background(css, clip, &rounded, &mut budget));
+        assert_eq!(budget, 0);
+        assert_eq!(canvas.pixel(11, 11), Some(0xff6060));
+        assert_eq!(canvas.pixel(10, 11), Some(0xffffff));
+        assert_eq!(canvas.pixel(13, 11), Some(0xffffff));
+        assert_eq!(canvas.pixel(11, 13), Some(0xffffff));
+    }
 
     #[test]
     fn actual_native_raster_fit_preserves_clip_background_and_fill_sampling() {
