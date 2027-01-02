@@ -988,5 +988,4 @@ mod tracker_tests {
             "synthetic tracker classifications=100000 denied={denied} host-string-bytes={static_bytes} elapsed={elapsed:?}"
         );
     }
-
 }
