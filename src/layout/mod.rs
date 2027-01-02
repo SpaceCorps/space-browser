@@ -7,6 +7,7 @@ use crate::{
     rounded_geometry::{Radii, RoundedRect},
 };
 use std::{
+    borrow::Cow,
     fmt,
     io::{self, Write},
     mem::size_of,
@@ -39,6 +40,8 @@ pub trait TextMeasure {
 }
 const MEASURE_FRAGMENT_BYTES: usize = 4096;
 const MAX_MEASURED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CASE_FRAGMENT_BYTES: usize = 4096;
+const MAX_CASE_WORK_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Viewport {
@@ -469,6 +472,39 @@ enum Align {
     Center,
     Right,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextCase {
+    None,
+    Upper,
+    Lower,
+}
+// One deterministic case projection for measurement, intrinsic sizing and
+// display strings. Only ASCII letters change; byte length, whitespace,
+// non-ASCII text and all original document values remain intact.
+fn project_case<'t>(
+    text: &'t str,
+    case: TextCase,
+    work_bytes: &mut usize,
+) -> Result<Cow<'t, str>, Error> {
+    if case == TextCase::None || text.len() > MAX_CASE_FRAGMENT_BYTES {
+        return Ok(Cow::Borrowed(text));
+    }
+    *work_bytes = work_bytes
+        .checked_add(text.len().saturating_mul(2))
+        .filter(|n| *n <= MAX_CASE_WORK_BYTES)
+        .ok_or(Error::Limit("text transform work"))?;
+    let mut transformed = String::new();
+    transformed
+        .try_reserve_exact(text.len())
+        .map_err(|_| Error::Limit("text transform allocation"))?;
+    transformed.push_str(text);
+    match case {
+        TextCase::None => {}
+        TextCase::Upper => transformed.make_ascii_uppercase(),
+        TextCase::Lower => transformed.make_ascii_lowercase(),
+    }
+    Ok(Cow::Owned(transformed))
+}
 #[derive(Clone, Copy)]
 struct TextStyle {
     font: u32,
@@ -477,6 +513,8 @@ struct TextStyle {
     visible: bool,
     whitespace: WhiteSpace,
     align: Align,
+    text_case: TextCase,
+    case_protected: bool,
     gradient_owner: Option<NodeId>,
     gradient_unsupported: bool,
 }
@@ -489,6 +527,8 @@ impl Default for TextStyle {
             visible: true,
             whitespace: WhiteSpace::Normal,
             align: Align::Left,
+            text_case: TextCase::None,
+            case_protected: false,
             gradient_owner: None,
             gradient_unsupported: false,
         }
@@ -781,6 +821,7 @@ struct Engine<'a> {
     styles: &'a dyn StyleSource,
     measure: Option<&'a dyn TextMeasure>,
     measured_bytes: usize,
+    case_work_bytes: usize,
     active_flex_items: usize,
     translated_flex_commands: usize,
     positioned_paint_work: usize,
@@ -1112,6 +1153,23 @@ impl Engine<'_> {
     }
     fn text_style(&self, id: NodeId, parent: TextStyle) -> TextStyle {
         let mut s = parent;
+        // Never reinterpret editable text/control contents as authored visual
+        // casing. Protection is inherited conservatively even on nested nodes.
+        s.case_protected = parent.case_protected
+            || self.doc.node(id).is_some_and(|node| {
+                matches!(&node.kind, NodeKind::Element { name, attributes }
+                    if matches!(name.as_str(), "input" | "textarea" | "select" | "option" | "optgroup")
+                        || attributes.iter().any(|a| a.name == "contenteditable"))
+            });
+        if s.case_protected {
+            s.text_case = TextCase::None;
+        } else if let Some(value) = self.get(id, "text-transform") {
+            s.text_case = match value {
+                "uppercase" => TextCase::Upper,
+                "lowercase" => TextCase::Lower,
+                _ => TextCase::None,
+            };
+        }
         // Relative font-size from an unresolved inherited cascade is ambiguous. Only absolute px/keywords/rem are interpreted here.
         if let Some(v) = self.get(id, "font-size") {
             let f = match v.trim() {
@@ -1708,10 +1766,19 @@ impl Engine<'_> {
         }
         Ok(())
     }
+    fn presented_text<'t>(
+        &mut self,
+        text: &'t str,
+        style: TextStyle,
+    ) -> Result<Cow<'t, str>, Error> {
+        project_case(text, style.text_case, &mut self.case_work_bytes)
+    }
     fn text(&mut self, id: NodeId, t: &str, s: TextStyle, f: &mut Flow) -> Result<(), Error> {
         if s.font == 0 {
             return Ok(());
         }
+        let presented = self.presented_text(t, s)?;
+        let t = presented.as_ref();
         if self.measure.is_some() {
             return self.measured_text(id, t, s, f);
         }
@@ -2194,28 +2261,12 @@ impl Engine<'_> {
         let Some((text_id, raw)) = text_node else {
             return Ok(false);
         };
-        // The small existing intrinsic helper and this collapsed value use
-        // identical normal/nowrap whitespace semantics. Preserve the actual text.
-        let Some(text_width) = self.simple_intrinsic(raw, s)? else {
+        // Measure and paint the same collapsed, case-projected text.
+        let Some((text, text_width)) = self.collapsed_intrinsic(raw, s)? else {
             return Ok(false);
         };
         if text_width == 0 {
             return Ok(false);
-        }
-        let mut text = String::new();
-        text.try_reserve(raw.len())
-            .map_err(|_| Error::Limit("inline text allocation"))?;
-        let mut space = false;
-        for ch in raw.chars() {
-            if css_space(ch) {
-                space = !text.is_empty();
-            } else {
-                if space {
-                    text.push(' ');
-                }
-                space = false;
-                text.push(ch);
-            }
         }
         let horizontal_props = [
             "margin-right",
@@ -2447,6 +2498,13 @@ impl Engine<'_> {
     // Complex auto-sized subtrees fall back to normal flow rather than inventing
     // an equal distribution and calling it Flexbox.
     fn simple_intrinsic(&mut self, text: &str, style: TextStyle) -> Result<Option<u32>, Error> {
+        Ok(self.collapsed_intrinsic(text, style)?.map(|(_, width)| width))
+    }
+    fn collapsed_intrinsic(
+        &mut self,
+        text: &str,
+        style: TextStyle,
+    ) -> Result<Option<(String, u32)>, Error> {
         if !matches!(
             style.whitespace,
             WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
@@ -2456,6 +2514,8 @@ impl Engine<'_> {
         {
             return Ok(None);
         }
+        let presented = self.presented_text(text, style)?;
+        let text = presented.as_ref();
         let mut collapsed = String::new();
         collapsed
             .try_reserve(text.len())
@@ -2473,7 +2533,7 @@ impl Engine<'_> {
             }
         }
         if collapsed.is_empty() || style.font == 0 {
-            return Ok(Some(0));
+            return Ok(Some((collapsed, 0)));
         }
         let w = if self.measure.is_some() {
             self.measured_width(&collapsed, style.font)?
@@ -2485,7 +2545,7 @@ impl Engine<'_> {
         if w > self.limits.max_extent {
             return Err(Error::Limit("flex intrinsic width"));
         }
-        Ok(Some(w))
+        Ok(Some((collapsed, w)))
     }
     fn simple_item_intrinsic(
         &mut self,
@@ -3927,6 +3987,7 @@ fn layout_impl(
         styles,
         measure,
         measured_bytes: 0,
+        case_work_bytes: 0,
         active_flex_items: 0,
         translated_flex_commands: 0,
         positioned_paint_work: 0,
@@ -4083,6 +4144,7 @@ mod rounded_metadata_tests {
                 styles: &styles,
                 measure: None,
                 measured_bytes: 0,
+                case_work_bytes: 0,
                 active_flex_items: 0,
                 translated_flex_commands: 0,
                 positioned_paint_work: 0,
@@ -4112,5 +4174,34 @@ mod rounded_metadata_tests {
             assert!(engine.out.rounded.is_empty());
             assert!(engine.out.rounded_background(&command).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod text_case_tests {
+    use super::*;
+
+    #[test]
+    fn ascii_case_projection_has_exact_fragment_and_cumulative_limits() {
+        let mut work = MAX_CASE_WORK_BYTES - 2;
+        assert_eq!(project_case("a", TextCase::Upper, &mut work).unwrap(), "A");
+        assert_eq!(work, MAX_CASE_WORK_BYTES);
+        assert!(matches!(
+            project_case("b", TextCase::Lower, &mut work),
+            Err(Error::Limit("text transform work"))
+        ));
+        assert_eq!(work, MAX_CASE_WORK_BYTES);
+        let oversized = "a".repeat(MAX_CASE_FRAGMENT_BYTES + 1);
+        assert!(matches!(
+            project_case(&oversized, TextCase::Upper, &mut work).unwrap(),
+            Cow::Borrowed(value) if value == oversized.as_str()
+        ));
+        assert_eq!(work, MAX_CASE_WORK_BYTES);
+        let mut work = 0;
+        assert_eq!(
+            project_case("MiXéÅ\t\n", TextCase::Lower, &mut work).unwrap(),
+            "mixéÅ\t\n"
+        );
+        assert_eq!(work, "MiXéÅ\t\n".len() * 2);
     }
 }
