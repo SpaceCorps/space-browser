@@ -13,7 +13,8 @@ const MAX_COMMANDS: usize = 4096;
 const MAX_LINKS: usize = 256;
 const MAX_HREF: usize = 2048;
 const MAX_EXTENT: u32 = 32_000;
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
+const HEADER_BYTES: usize = 40;
 const MAX_IMAGE_CANDIDATES: usize = 16;
 const MAGIC: u32 = 0x5342_4131;
 const REMOTE: u32 = 4;
@@ -390,8 +391,8 @@ fn image_candidate<'a>(
     }
     None
 }
-/// Packet v4: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout, bit6 unsupported gradient text). Kind5 is actual gradient text, descriptor of four little-endian f64 line endpoints, u32 count then bounded offset/ARGB stop pairs before UTF-8.  Commands use 1-based link table IDs; length-prefixed UTF-8 links follow. Kind 4 is a candidate image placeholder with inert source string instead of alt; at most 16, never a request by itself.
+/// Packet v5: magic, version, page, viewport width/height, page height, command count, link count,
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout, bit6 unsupported gradient text), actual bounded page width. Kind5 is actual gradient text, descriptor of four little-endian f64 line endpoints, u32 count then bounded offset/ARGB stop pairs before UTF-8.  Commands use 1-based link table IDs; length-prefixed UTF-8 links follow. Kind 4 is a candidate image placeholder with inert source string instead of alt; at most 16, never a request by itself.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -446,7 +447,10 @@ fn render_document(
         measure,
     )
     .map_err(|_| "layout limit")?;
-    if list.page_size().height > MAX_EXTENT || list.commands().len() > MAX_COMMANDS {
+    if list.page_size().height > MAX_EXTENT
+        || list.page_size().width > MAX_EXTENT
+        || list.commands().len() > MAX_COMMANDS
+    {
         return Err("page limit");
     }
     if !list.commands().iter().any(|c| {
@@ -457,7 +461,7 @@ fn render_document(
     }) {
         return Err("no supported page text");
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(HEADER_BYTES);
     let mut links = if remote {
         Vec::new()
     } else {
@@ -482,6 +486,7 @@ fn render_document(
             | (u32::from(list.stats().unsupported_positioning > 0) << 4)
             | (u32::from(list.stats().unsupported_inline_boxes > 0) << 5)
             | (u32::from(list.stats().unsupported_gradient_text > 0) << 6),
+        list.page_size().width,
     ] {
         word(&mut out, v);
     }
@@ -828,7 +833,7 @@ mod tests {
     fn parse(packet: &[u8]) -> Vec<(u32, u32, String)> {
         assert_eq!(read(packet, 0), MAGIC);
         assert_eq!(read(packet, 4), VERSION);
-        let mut at = 36;
+        let mut at = HEADER_BYTES;
         let mut commands = Vec::new();
         for _ in 0..read(packet, 24) {
             let len = read(packet, at + 32) as usize;
@@ -888,7 +893,7 @@ mod tests {
             .collect::<String>();
         assert_eq!(runs, "bright words");
         assert_eq!(read(&packet, 32) & 64, 0);
-        let mut at = 36;
+        let mut at = HEADER_BYTES;
         let mut descriptors = Vec::new();
         for _ in 0..read(&packet, 24) {
             let len = read(&packet, at + 32) as usize;
@@ -934,7 +939,7 @@ mod tests {
             32,
             "unsupported decorative vector is explicit"
         );
-        let (mut at, mut fill, mut text) = (36, None, None);
+        let (mut at, mut fill, mut text) = (HEADER_BYTES, None, None);
         for i in 0..read(&packet, 24) {
             let len = read(&packet, at + 32) as usize;
             if read(&packet, at) == 1 && read(&packet, at + 20) == 0xff00cc92 {
@@ -958,7 +963,7 @@ mod tests {
         let html=br#"<body style='margin:0'><div style='position:relative;isolation:isolate;width:100px;padding:10px'><canvas style='position:absolute;inset:0;z-index:-1;background:red'></canvas><p style='height:20px'>Real heading</p></div><div style='position:fixed;left:0;top:0'>Unsupported</div>"#;
         let packet = render_remote(html, false, 360, 600, &Measure).unwrap();
         assert_eq!(read(&packet, 32) & 16, 16);
-        let mut at = 36;
+        let mut at = HEADER_BYTES;
         let mut red = None;
         let mut heading = None;
         for i in 0..read(&packet, 24) {
@@ -998,7 +1003,7 @@ mod tests {
             packet,
             render_remote(html, false, 360, 600, &Measure).unwrap()
         );
-        let mut at = 36;
+        let mut at = HEADER_BYTES;
         let mut colored = false;
         for _ in 0..read(&packet, 24) {
             let len = read(&packet, at + 32) as usize;
@@ -1109,10 +1114,52 @@ mod tests {
         }
     }
     #[test]
+    fn overflow_width_is_distinct_from_media_viewport_and_link_geometry() {
+        let source = br#"<style>body{margin:0}p{font-size:12px}@media (max-width:500px){p{font-size:22px}}</style><div style='width:1200px;background:#345678'><p style='margin-left:850px'><a href='/next'>Wide panel link</a></p></div>"#;
+        let packet = render_remote(source, false, 411, 587, &Measure).unwrap();
+        assert_eq!(read(&packet, 8), REMOTE);
+        assert_eq!(read(&packet, 12), 411);
+        assert_eq!(read(&packet, 16), 587);
+        assert_eq!(read(&packet, 36), 1200);
+        let mut at = HEADER_BYTES;
+        let mut painted = String::new();
+        for _ in 0..read(&packet, 24) {
+            let len = read(&packet, at + 32) as usize;
+            if read(&packet, at) == 2 && read(&packet, at + 28) != 0 {
+                assert!(read(&packet, at + 4) >= 850);
+                assert_eq!(read(&packet, at + 24), 22);
+                painted.push_str(std::str::from_utf8(&packet[at + 36..at + 36 + len]).unwrap());
+            }
+            at += 36 + len;
+        }
+        assert_eq!(
+            painted.split_whitespace().collect::<String>(),
+            "Widepanellink"
+        );
+        assert_eq!(links(&packet), vec!["/next"]);
+        // The bundled local page used by the emulator gate has its unique
+        // guide link wholly outside the initial mobile viewport but above fold.
+        let local = render(Page::Layout, 411, 587, &Measure).unwrap();
+        assert!(read(&local, 36) >= 1200);
+        let mut at = HEADER_BYTES;
+        let mut guide = false;
+        for _ in 0..read(&local, 24) {
+            let len = read(&local, at + 32) as usize;
+            if read(&local, at) == 2 && read(&local, at + 28) == Page::Guide as u32 {
+                assert!(read(&local, at + 4) >= 850);
+                assert!(read(&local, at + 8) + read(&local, at + 16) < 587);
+                guide = true;
+            }
+            at += 36 + len;
+        }
+        assert!(guide);
+    }
+
+    #[test]
     fn actual_remote_packet_has_author_canvas_and_readable_foreground() {
         let html=br#"<style>:root{--paper:#171513;--ink:#f4f2ee}html{background:var(--paper)}body{margin:0;background:var(--paper);color:var(--ink)}</style><h1>Harbor directory</h1><p>Read the guide</p>"#;
         let packet = render_remote(html, false, 360, 600, &Measure).unwrap();
-        let mut at = 36;
+        let mut at = HEADER_BYTES;
         assert_eq!(read(&packet, at), 1);
         assert_eq!(read(&packet, at + 4), 0);
         assert_eq!(read(&packet, at + 8), 0);
@@ -1135,7 +1182,7 @@ mod tests {
         let html=br#"<style>p{font-size:12px}@media (max-width:400px){p{font-size:22px}}</style><p>Responsive text</p>"#;
         for (width, expected) in [(360, 22), (768, 12)] {
             let packet = render_remote(html, false, width, 600, &Measure).unwrap();
-            let mut at = 36;
+            let mut at = HEADER_BYTES;
             let mut found = false;
             for _ in 0..read(&packet, 24) {
                 let len = read(&packet, at + 32) as usize;
@@ -1167,7 +1214,7 @@ mod tests {
             let packet =
                 render_remote_with_css(html, false, width, 587, &Measure, &sheets).unwrap();
             assert_eq!((read(&packet, 32) >> 2) & 3, 1);
-            let mut at = 36;
+            let mut at = HEADER_BYTES;
             let mut rendered = String::new();
             let mut heading = false;
             for _ in 0..read(&packet, 24) {
@@ -1311,7 +1358,7 @@ mod tests {
     }
 
     fn links(packet: &[u8]) -> Vec<String> {
-        let mut at = 36;
+        let mut at = HEADER_BYTES;
         for _ in 0..read(packet, 24) {
             at += 36 + read(packet, at + 32) as usize;
         }

@@ -15,7 +15,7 @@ import java.io.IOException;
 
 final class NativePage {
     static final int MAX_PACKET = 1024 * 1024;
-    static final int MAX_COMMANDS = 4096, MAX_LINKS=256, MAX_IMAGES=16, MAX_GRADIENT_COMMANDS=GradientWire.MAX_COMMANDS, MAX_EXTENT=32000, REMOTE=4;
+    static final int MAX_COMMANDS = 4096, MAX_LINKS=256, MAX_IMAGES=16, MAX_GRADIENT_COMMANDS=GradientWire.MAX_COMMANDS, MAX_EXTENT=PaintHeader.MAX_EXTENT, REMOTE=4;
     // Layout can run on a bounded worker, and every thread owns its own Paint metrics.
     private static final ThreadLocal<Paint> METRICS = new ThreadLocal<Paint>() { @Override protected Paint initialValue(){return textPaint();} };
     static { System.loadLibrary("space_browser_android"); }
@@ -68,18 +68,18 @@ final class NativePage {
         boolean contains(float px, float py) { return px>=x && px<x+width && py>=y && py<y+height; }
     }
     static final class Frame {
-        final int page, width, viewportHeight, pageHeight;
+        final int page, width, viewportHeight, pageWidth, pageHeight;
         final List<Command> commands;
         final List<Integer> imageIndices;
         final List<String> destinations;
         final boolean basicStyle,baseRestricted,positioningFallback,inlineFallback,gradientFallback;
         final int linkedApplied;
         Frame(byte[] packet, int expectedPage, int expectedWidth, int expectedHeight) {
-            if(packet==null||packet.length<36||packet.length>MAX_PACKET) throw new IllegalArgumentException("No supported Rust page content or preview limit exceeded.");
+            if(packet==null||packet.length<PaintHeader.BYTES||packet.length>MAX_PACKET) throw new IllegalArgumentException("No supported Rust page content or preview limit exceeded.");
             ByteBuffer bytes=ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
-            if(bytes.getInt()!=0x53424131||bytes.getInt()!=4) throw new IllegalArgumentException("Unsupported paint packet");
-            page=bytes.getInt(); width=bytes.getInt(); viewportHeight=bytes.getInt(); pageHeight=bytes.getInt(); int count=bytes.getInt(),linkCount=bytes.getInt(),flags=bytes.getInt();
-            if(page!=expectedPage||width!=expectedWidth||viewportHeight!=expectedHeight||pageHeight<viewportHeight||pageHeight>MAX_EXTENT||count<1||count>MAX_COMMANDS||linkCount<0||linkCount>MAX_LINKS||(flags&~127)!=0) throw new IllegalArgumentException("Invalid paint header");
+            PaintHeader header=new PaintHeader(bytes,expectedPage,expectedWidth,expectedHeight,MAX_COMMANDS,MAX_LINKS);
+            page=header.page; width=header.width; viewportHeight=header.height; pageWidth=header.pageWidth; pageHeight=header.pageHeight;
+            int count=header.count,linkCount=header.linkCount,flags=header.flags;
             basicStyle=(flags&1)!=0;baseRestricted=(flags&2)!=0;linkedApplied=(flags>>>2)&3;positioningFallback=(flags&16)!=0;inlineFallback=(flags&32)!=0;gradientFallback=(flags&64)!=0;
             if(linkedApplied>SafeHttps.MAX_CSS_REQUESTS||(basicStyle&&linkedApplied!=0)||(page!=REMOTE&&linkedApplied!=0))throw new IllegalArgumentException("Invalid linked stylesheet receipt");
             ArrayList<Command> list=new ArrayList<>(count);

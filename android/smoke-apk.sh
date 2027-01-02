@@ -50,6 +50,25 @@ address(){ click_desc 'Page address'; adb shell input keycombination KEYCODE_CTR
 await_receipt local:home home
 click_desc 'Open layout laboratory'
 await_receipt local:layout layout
+# The wide local authored panel is wider than the mobile layout viewport.
+# Neither an offscreen virtual link nor a swipe may trigger navigation.
+! grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/layout.xml" || { diagnostic pan-initial; exit 1; }
+read -r pan_sw pan_sh < <(adb shell wm size | tail -1 | tr -d '\r' | sed -E 's/.*: ([0-9]+)x([0-9]+)/\1 \2/')
+[[ "$pan_sw" =~ ^[0-9]+$ && "$pan_sh" =~ ^[0-9]+$ && "$pan_sw" -ge 400 && "$pan_sh" -ge 700 ]]
+panned=false
+for _ in {1..5}; do
+  adb shell input swipe "$((pan_sw*85/100))" "$((pan_sh*44/100))" "$((pan_sw*15/100))" "$((pan_sh*44/100))" 650
+  if dump && grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/current.xml"; then panned=true; break; fi
+done
+[[ "$panned" == true ]] || { diagnostic pan-link; exit 1; }
+cp "$EVIDENCE/current.xml" "$EVIDENCE/layout-panned.xml"
+adb exec-out screencap -p > "$EVIDENCE/layout-panned.png"
+! cmp -s "$EVIDENCE/layout.png" "$EVIDENCE/layout-panned.png"
+click_desc 'Open preview guide'
+await_receipt local:guide guide-from-pan
+click_desc Back
+await_receipt local:layout layout-restored-pan
+grep -Fq 'content-desc="Open preview guide"' "$EVIDENCE/layout-restored-pan.xml" || { diagnostic pan-restore; exit 1; }
 click_desc Back
 await_receipt local:home home-back
 address 'https://example.com/'
