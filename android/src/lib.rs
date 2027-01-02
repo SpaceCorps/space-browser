@@ -948,7 +948,7 @@ mod tests {
     }
     #[test]
     fn image_fit_packet_and_mapping_use_actual_bounded_dimensions() {
-        let page = br#"<img src='/allowed.webp' width='80' height='40' style='object-fit:cover;object-position:30% 45%'>"#;
+        let page = br#"<p>text</p><img src='/allowed.webp' width='80' height='40' style='object-fit:cover;object-position:30% 45%'>"#;
         let packet = render_remote(page, false, 360, 600, &Measure).unwrap();
         let mut at = HEADER_BYTES;
         let mut found = false;
