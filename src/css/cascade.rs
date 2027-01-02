@@ -141,6 +141,7 @@ impl Pool {
 enum DeclarationKey {
     Property(Property),
     Deferred(Property),
+    DeferredBorder(Property),
     Custom(u32),
 }
 #[derive(Clone, Copy)]
@@ -723,6 +724,56 @@ enum MixInput {
 struct ParsedVar {
     expr: Arc<VarExpr>,
     refs: Vec<String>,
+    border: Option<Box<BorderVar>>,
+}
+// A separate parsed shape for the declaration-specific compound border
+// lane. The ordinary variable expression remains unchanged.
+struct BorderVar {
+    width: String,
+    color_name: String,
+}
+fn border_var_candidate(t: &[Token]) -> bool {
+    let t = syntax::trim(t);
+    (8..=16).contains(&t.len())
+        && t.get(1).is_some_and(syntax::space)
+        && t.first().is_some_and(|tok| tok.end.saturating_sub(tok.start) <= 32)
+}
+fn border_var_expr(raw: &str, t: &[Token]) -> Option<BorderVar> {
+    let t = syntax::trim(t);
+    if !border_var_candidate(t)
+        || t.last()?.end.checked_sub(t.first()?.start)? > 256
+    {
+        return None;
+    }
+    let width = canonical(raw, &t[..1]).to_ascii_lowercase();
+    if wide(&width) || !allowed(Property::BorderTopWidth, &width) {
+        return None;
+    }
+    let rest = syntax::trim(&t[1..]);
+    if !rest.first().and_then(syntax::ident).is_some_and(|s| s.eq_ignore_ascii_case("solid"))
+        || !rest.get(1).is_some_and(syntax::space)
+    {
+        return None;
+    }
+    let var = syntax::trim(&rest[1..]);
+    if !is_var(var, 0) || var.last()?.kind != Kind::Rparen {
+        return None;
+    }
+    let name = syntax::trim(&var[2..var.len() - 1]);
+    if name.len() != 1 {
+        return None;
+    }
+    Some(BorderVar {
+        width,
+        color_name: syntax::ident(&name[0]).filter(|name| custom_name(name))?.to_owned(),
+    })
+}
+fn border_var_color(value: &str) -> bool {
+    matches!(value, "transparent" | "currentcolor")
+        || value.strip_prefix('#').is_some_and(|hex| {
+            matches!(hex.len(), 3 | 4 | 6 | 8)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 fn is_transparent_mix(t: &[Token]) -> bool {
     t.first()
@@ -888,7 +939,13 @@ fn parsed_var(raw: &str, b: &mut Budget) -> Result<ParsedVar, Error> {
     } else {
         VarExpr::Invalid
     });
-    Ok(ParsedVar { expr, refs })
+    let border = if border_var_candidate(&t) {
+        b.work(raw.len())?;
+        border_var_expr(raw, &t).map(Box::new)
+    } else {
+        None
+    };
+    Ok(ParsedVar { expr, refs, border })
 }
 fn add_variable_decl(
     out: &mut Vec<Declaration>,
@@ -1281,6 +1338,20 @@ fn segment(
         _ => &[],
     };
     if !sides.is_empty() {
+        if contains_var(value) {
+            b.work(raw.len().saturating_add(value.len()))?;
+            if border_var_expr(s, value).is_some() {
+                // All modeled members defer the *same complete declaration*.
+                // A missing or invalid color then invalidates each winning
+                // member, never committing width or style independently.
+                for side in sides {
+                    for &p in side {
+                        add_variable_decl(out, DeclarationKey::DeferredBorder(p), &raw, important, pool, b)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
         if let Some(values) = border_values(s, value, &lower) {
             for side in sides {
                 for (&p, v) in side.iter().zip(&values) {
@@ -1701,6 +1772,7 @@ fn stylesheet_tokens(
 struct Winner {
     value: u32,
     deferred: bool,
+    deferred_border: bool,
     important: bool,
     inline: bool,
     specificity: Specificity,
@@ -1723,14 +1795,15 @@ fn apply(
         b.work(1)?;
         let w = Winner {
             value: d.value,
-            deferred: matches!(d.property, DeclarationKey::Deferred(_)),
+            deferred: matches!(d.property, DeclarationKey::Deferred(_) | DeclarationKey::DeferredBorder(_)),
+            deferred_border: matches!(d.property, DeclarationKey::DeferredBorder(_)),
             important: d.important,
             inline,
             specificity,
             order: d.order,
         };
         match d.property {
-            DeclarationKey::Property(p) | DeclarationKey::Deferred(p) => {
+            DeclarationKey::Property(p) | DeclarationKey::Deferred(p) | DeclarationKey::DeferredBorder(p) => {
                 let slot = &mut winners[p.index()];
                 if slot.is_none_or(|old| w.key() > old.key()) {
                     *slot = Some(w);
@@ -2159,6 +2232,25 @@ impl VariableResolver<'_> {
         self.memo.insert(key, value.clone());
         Ok(value)
     }
+    fn resolve_border_color(
+        &mut self,
+        border: &BorderVar,
+        b: &mut Budget,
+    ) -> Result<Option<String>, Error> {
+        b.work(border.color_name.len() + 1)?;
+        let Some(&key) = self.pool.index.get(border.color_name.as_str()) else {
+            return Ok(None);
+        };
+        let Some(color) = self.resolve(key, 1, b)? else {
+            return Ok(None);
+        };
+        b.work(color.len())?;
+        if color.len() > "currentcolor".len() {
+            return Ok(None);
+        }
+        let color = color.to_ascii_lowercase();
+        Ok(border_var_color(&color).then_some(color))
+    }
     fn eval(&mut self, expr: &VarExpr, depth: u8, b: &mut Budget) -> Result<Option<String>, Error> {
         if depth > MAX_VAR_DEPTH {
             return Err(Error::Limit("custom property depth"));
@@ -2415,6 +2507,10 @@ fn finish(
         let empty = CustomMap::new();
         let vars = &custom_maps[custom_index];
         let mut values = initial;
+        // A maximum of twelve winning border longhands can select this lane.
+        // Resolve each distinct full shorthand once for the current element.
+        // The memo is local to this one computed style and never retained.
+        let mut border_colors: Vec<(u32, Option<String>)> = Vec::new();
         let anchor = name == "a" && selectors::attribute(attributes, "href", &mut b)?.is_some();
         for &p in Property::ALL {
             let j = p.index();
@@ -2434,7 +2530,36 @@ fn finish(
                             cycles: BTreeSet::new(),
                             memo: BTreeMap::new(),
                         };
-                        resolver.eval(&expr, 0, &mut b)?
+                        if w.deferred_border {
+                            if let Some(border) = &parsed_vars[&w.value].border {
+                                b.work(border_colors.len())?;
+                                let index = if let Some(index) = border_colors.iter().position(|(id, _)| *id == w.value) {
+                                    index
+                                } else {
+                                    let color = resolver.resolve_border_color(border, &mut b)?;
+                                    border_colors.try_reserve(1).map_err(|_| Error::Limit("border variable memo"))?;
+                                    border_colors.push((w.value, color));
+                                    border_colors.len() - 1
+                                };
+                                if let Some(color) = &border_colors[index].1 {
+                                    use Property::*;
+                                    let value = match p {
+                                        BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => border.width.as_str(),
+                                        BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => "solid",
+                                        BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => color.as_str(),
+                                        _ => unreachable!("deferred border property"),
+                                    };
+                                    b.work(value.len())?;
+                                    Some(value.to_owned())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            resolver.eval(&expr, 0, &mut b)?
+                        }
                     };
                     let valid = if let Some(raw) = value {
                         let value = if p == Property::FontFamily && !wide(&raw.to_ascii_lowercase())
@@ -3154,5 +3279,98 @@ mod transparent_mix_tests {
         ] {
             assert_eq!(style.get(id(&doc, name), Property::BackgroundColor), Some(value), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod compound_border_variable_tests {
+    use super::*;
+    use crate::{html, layout};
+
+    fn document(source: &str) -> Document {
+        html::parse(source.as_bytes(), html::Limits::default(), html::ScanMode::Scalar).unwrap()
+    }
+    fn id(doc: &Document, name: &str) -> NodeId {
+        let index = doc.nodes().iter().position(|node| {
+            matches!(&node.kind, NodeKind::Element { attributes, .. }
+                if attributes.iter().any(|a| a.name == "id" && a.value == name))
+        }).unwrap();
+        NodeId::from_index(index as u32).unwrap()
+    }
+    fn top<'a>(style: &'a StyleTable, doc: &Document, name: &str) -> [&'a str; 3] {
+        let node = id(doc, name);
+        [Property::BorderTopWidth, Property::BorderTopStyle, Property::BorderTopColor]
+            .map(|p| style.get(node, p).unwrap())
+    }
+
+    #[test]
+    fn actual_company_border_variable_shorthand_paints_geometry_and_cache() {
+        let doc = document("<style>:root{--foreground:#09090b;--line:color-mix(in oklab,var(--foreground) 11%,transparent);--line-strong:color-mix(in oklab,var(--foreground) 22%,transparent)}body{margin:0}.card{width:120px;height:40px;box-sizing:border-box;border:1px solid var(--line);background:#fff}.row{width:120px;height:40px;border-bottom:1px solid var(--line-strong)}</style><div class=card id=card>Card</div><div class=row id=row>Row</div><a id=next href='/next' style='display:block'>Next</a>");
+        let scope = CacheScope::new("local:border", "local:border", "approved").unwrap();
+        let mut cache = AuthorSheetCache::default();
+        for width in [411, 620, 731] {
+            let viewport = MediaViewport { width, height: 587 };
+            let reference = compute_with_viewport(&doc, &[], Limits::default(), viewport).unwrap();
+            let options = || CacheOptions { limits: Limits::default(), viewport: Some(viewport), cancel: None };
+            let _ = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            let cached = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            for style in [&reference, &cached] {
+                assert_eq!(top(style, &doc, "card"), ["1px", "solid", "#09090b1c"]);
+                let card = id(&doc, "card");
+                for side in [
+                    [Property::BorderRightWidth, Property::BorderRightStyle, Property::BorderRightColor],
+                    [Property::BorderBottomWidth, Property::BorderBottomStyle, Property::BorderBottomColor],
+                    [Property::BorderLeftWidth, Property::BorderLeftStyle, Property::BorderLeftColor],
+                ] {
+                    assert_eq!(side.map(|p| style.get(card, p).unwrap()), ["1px", "solid", "#09090b1c"]);
+                }
+                let row = id(&doc, "row");
+                assert_eq!(style.get(row, Property::BorderBottomWidth), Some("1px"));
+                assert_eq!(style.get(row, Property::BorderBottomStyle), Some("solid"));
+                assert_eq!(style.get(row, Property::BorderBottomColor), Some("#09090b38"));
+                assert_eq!(style.get(row, Property::BorderTopStyle), Some("none"));
+                let list = layout::layout(&doc, style, layout::Viewport { width, height: 587 }, layout::Limits::default()).unwrap();
+                let rect = |x, y, width, height| layout::Rect { x, y, width, height };
+                let card_border = list.commands().iter().filter(|c| {
+                    c.node == card && c.kind == layout::DrawKind::Fill(layout::Color(9, 9, 11, 28))
+                }).map(|c| c.rect).collect::<Vec<_>>();
+                assert_eq!(card_border, [rect(0,0,120,1), rect(119,0,1,40), rect(0,39,120,1), rect(0,0,1,40)]);
+                assert!(list.commands().iter().any(|c| c.node == row
+                    && c.kind == layout::DrawKind::Fill(layout::Color(9,9,11,56)) && c.rect == rect(0,80,120,1)));
+                let card_text = list.commands().iter().find(|c| matches!(c.kind, layout::DrawKind::Text {content,..} if list.text(content) == Some("Card"))).unwrap();
+                assert_eq!((card_text.rect.x, card_text.rect.y), (1,1));
+                let next = list.commands().iter().find(|c| matches!(c.kind, layout::DrawKind::Text {content,..} if list.text(content) == Some("Next"))).unwrap();
+                assert_eq!(next.rect.y, 81);
+                let hit = list.hit_test(layout::Scroll::default(), next.rect.x + 1, next.rect.y + 1).unwrap();
+                assert_eq!(hit.command.node, next.node);
+            }
+            let limited = Limits { max_match_work: reference.stats().match_work - 1, ..Limits::default() };
+            assert!(matches!(compute_with_viewport(&doc, &[], limited, viewport), Err(Error::Limit("selector/cascade work"))));
+        }
+        assert_eq!(cache.stats().hits, 3);
+    }
+
+    #[test]
+    fn compound_deferred_border_winners_fail_atomically_without_raw_longhand_inference() {
+        let doc = document("<style>:root{--Line:#09090b1c;--Loop:var(--Loop);--Bad:url(secret)}#a{color:green;border:2px solid red;border:1px solid var(--missing)}#b{color:green;border:2px solid red;border:1px solid var(--Loop);border-top-width:5px!important}#c{border:1px solid var(--Line);border-top-color:blue}#d{border:1px solid var(--Line)!important;border-top-color:blue}#e{border:2px solid blue;border:1px solid var(Bad)}#f{border:2px solid blue;border:solid 1px var(--Line)}#g{border:2px solid blue;border:1px solid var(--Line,#fff)}#h{color:green;border:2px solid red;border:1px solid var(--Bad)}#i{border-top-width:2px;border-top-width:1px solid var(--Line)}#j{color:green;border-top:1px solid var(--Line);border-bottom:1px solid var(--line)}</style><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div><div id=e>E</div><div id=f>F</div><div id=g>G</div><div id=h>H</div><div id=i>I</div><div id=j>J</div>");
+        let style = compute(&doc, &[], Limits::default()).unwrap();
+        for (name, expected) in [
+            ("a", ["medium", "none", "green"]),
+            ("b", ["5px", "none", "green"]),
+            ("c", ["1px", "solid", "blue"]),
+            ("d", ["1px", "solid", "#09090b1c"]),
+            ("e", ["2px", "solid", "blue"]),
+            ("f", ["2px", "solid", "blue"]),
+            ("g", ["2px", "solid", "blue"]),
+            ("h", ["medium", "none", "green"]),
+            ("i", ["medium", "none", "black"]),
+            ("j", ["1px", "solid", "#09090b1c"]),
+        ] {
+            assert_eq!(top(&style, &doc, name), expected, "{name}");
+        }
+        let j = id(&doc, "j");
+        assert_eq!(style.get(j, Property::BorderBottomWidth), Some("medium"));
+        assert_eq!(style.get(j, Property::BorderBottomStyle), Some("none"));
+        assert_eq!(style.get(j, Property::BorderBottomColor), Some("green"));
     }
 }
