@@ -64,9 +64,7 @@ fn parse_radius(text: &str) -> Option<Radius> {
         if n > u64::from(MAX_AXIS) * DECIMALS {
             return None;
         }
-        return Some(Radius::Px(
-            u32::try_from(n * SUBPIXELS / DECIMALS).ok()?,
-        ));
+        return Some(Radius::Px(u32::try_from(n * SUBPIXELS / DECIMALS).ok()?));
     }
     let n = decimal(text.strip_suffix('%')?)?;
     // Deliberate first subset: percentages up to 1000%, not arbitrary values.
@@ -129,8 +127,7 @@ impl Radii {
             (h, radii[3][1] + radii[0][1]),
         ] {
             if sum != 0
-                && u128::from(extent) * u128::from(ratio.1)
-                    < u128::from(sum) * u128::from(ratio.0)
+                && u128::from(extent) * u128::from(ratio.1) < u128::from(sum) * u128::from(ratio.0)
             {
                 ratio = (extent, sum);
             }
@@ -172,15 +169,18 @@ impl RoundedRect {
     /// Evaluate only quarter-ellipse corner regions, intersecting every
     /// applicable constraint; no floating point or allocation.
     pub fn contains_subpixel(self, x: u32, y: u32) -> bool {
-        let (w, h) = (u64::from(self.width) * SUBPIXELS, u64::from(self.height) * SUBPIXELS);
+        let (w, h) = (
+            u64::from(self.width) * SUBPIXELS,
+            u64::from(self.height) * SUBPIXELS,
+        );
         let (x, y) = (u64::from(x), u64::from(y));
         if x >= w || y >= h {
             return false;
         }
-        for (pair, (a, b)) in self
-            .radii
-            .into_iter()
-            .zip([(x, y), (w - x, y), (w - x, h - y), (x, h - y)])
+        for (pair, (a, b)) in
+            self.radii
+                .into_iter()
+                .zip([(x, y), (w - x, y), (w - x, h - y), (x, h - y)])
         {
             let (rx, ry) = (u64::from(pair[0]), u64::from(pair[1]));
             if a >= rx || b >= ry {
@@ -189,9 +189,7 @@ impl RoundedRect {
             let square = |n: u64| u128::from(n) * u128::from(n);
             // Axis <= MAX_AXIS * 256, so even sum of squared cross-products
             // remains inside u128. No division approximations.
-            if square(rx - a) * square(ry) + square(ry - b) * square(rx)
-                > square(rx) * square(ry)
-            {
+            if square(rx - a) * square(ry) + square(ry - b) * square(rx) > square(rx) * square(ry) {
                 return false;
             }
         }
@@ -244,10 +242,7 @@ mod tests {
             let square = Radii::parse(zero).unwrap().resolve(100, 80).unwrap();
             assert_eq!(square.radii_subpixels(), [[0, 0]; 4], "{zero}");
         }
-        let two = Radii::parse("+5PX .5px")
-            .unwrap()
-            .resolve(100, 80)
-            .unwrap();
+        let two = Radii::parse("+5PX .5px").unwrap().resolve(100, 80).unwrap();
         assert_eq!(
             two.radii_subpixels(),
             [[1280, 1280], [128, 128], [1280, 1280], [128, 128]]
