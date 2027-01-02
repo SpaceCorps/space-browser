@@ -724,12 +724,18 @@ impl Painter {
             };
             match v.command.kind {
                 DrawKind::Fill(c) => {
-                    let painted = shell
-                        .display()
-                        .rounded_background(v.command)
-                        .is_some_and(|rounded| {
-                            canvas.rounded_solid_background(rect, clip, rounded, &mut rounded_budget)
-                        });
+                    let painted =
+                        shell
+                            .display()
+                            .rounded_background(v.command)
+                            .is_some_and(|rounded| {
+                                canvas.rounded_solid_background(
+                                    rect,
+                                    clip,
+                                    rounded,
+                                    &mut rounded_budget,
+                                )
+                            });
                     if !painted {
                         canvas.fill(rect, c, clip);
                     }

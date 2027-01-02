@@ -1181,6 +1181,7 @@ mod dpi_edge_tests {
 mod remote_link_tests {
     use super::*;
     use crate::paint::{Canvas, Painter};
+    use space_browser::layout::Color;
     use space_browser_network::{
         Media, Origin, Resource, ResourceKind, Scope, resolve_scoped_link,
     };
@@ -1264,14 +1265,16 @@ mod remote_link_tests {
                     .visible(b.scroll())
                     .find(|v| v.command.kind == DrawKind::Fill(color))
                     .unwrap();
-                assert_eq!(b.display().rounded_background(v.command).is_some(), has_metadata);
+                assert_eq!(
+                    b.display().rounded_background(v.command).is_some(),
+                    has_metadata
+                );
                 let rect = b.geometry().content_pixels(v.viewport_rect);
                 assert_eq!(rect.width, (20.0 * scale) as u32);
                 assert_eq!(rect.height, (20.0 * scale) as u32);
                 assert_eq!(canvas.pixel(rect.x as u32, rect.y as u32), Some(corner));
-                let center = (u32::from(color.0) << 16)
-                    | (u32::from(color.1) << 8)
-                    | u32::from(color.2);
+                let center =
+                    (u32::from(color.0) << 16) | (u32::from(color.1) << 8) | u32::from(color.2);
                 assert_eq!(
                     canvas.pixel(
                         rect.x as u32 + rect.width / 2,
