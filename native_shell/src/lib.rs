@@ -1181,6 +1181,7 @@ mod dpi_edge_tests {
 mod remote_link_tests {
     use super::*;
     use crate::paint::{Canvas, Painter};
+    use space_browser::layout::Color;
     use space_browser_network::{
         Media, Origin, Resource, ResourceKind, Scope, resolve_scoped_link,
     };
@@ -1235,6 +1236,65 @@ mod remote_link_tests {
             })
             .expect("actual painted text")
     }
+    #[test]
+    fn actual_native_static_rounded_background_uses_final_css_geometry() {
+        let mut b = browser();
+        b.commit_static(document(
+            "https://example.test/rounded-fixture",
+            "<style>body{margin:0}div{width:20px;height:20px}#round{background:red;border-radius:10px}#square{background:blue;border-radius:1rem}</style><div id=round></div><div id=square></div><p>Fixture</p>",
+        ))
+        .unwrap();
+        let painter = Painter::system().unwrap();
+        for scale in [1.0, 1.5] {
+            b.resize(
+                SurfaceSize {
+                    width: 800,
+                    height: 600,
+                },
+                Dpi::from_scale(scale),
+            )
+            .unwrap();
+            let mut canvas = Canvas::new(b.geometry().size).unwrap();
+            painter.paint(&b, &mut canvas).unwrap();
+            for (color, corner, has_metadata) in [
+                (Color(255, 0, 0, 255), 0xffffff, true),
+                (Color(0, 0, 255, 255), 0x0000ff, false),
+            ] {
+                let v = b
+                    .display()
+                    .visible(b.scroll())
+                    .find(|v| v.command.kind == DrawKind::Fill(color))
+                    .unwrap();
+                assert_eq!(
+                    b.display().rounded_background(v.command).is_some(),
+                    has_metadata
+                );
+                let rect = b.geometry().content_pixels(v.viewport_rect);
+                assert_eq!(rect.width, (20.0 * scale) as u32);
+                assert_eq!(rect.height, (20.0 * scale) as u32);
+                assert_eq!(canvas.pixel(rect.x as u32, rect.y as u32), Some(corner));
+                let center =
+                    (u32::from(color.0) << 16) | (u32::from(color.1) << 8) | u32::from(color.2);
+                assert_eq!(
+                    canvas.pixel(
+                        rect.x as u32 + rect.width / 2,
+                        rect.y as u32 + rect.height / 2
+                    ),
+                    Some(center)
+                );
+                // Paint-only change: the original rectangular core hit stays.
+                assert_eq!(
+                    b.display()
+                        .hit_test(b.scroll(), v.viewport_rect.x, v.viewport_rect.y)
+                        .unwrap()
+                        .command
+                        .node,
+                    v.command.node
+                );
+            }
+        }
+    }
+
     #[test]
     fn local_responsive_resize_zoom_history_and_noop_share_current_document() {
         let dpi = Dpi::from_scale(1.0);

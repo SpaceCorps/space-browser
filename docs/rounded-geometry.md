@@ -28,9 +28,17 @@ actual final translated box after layout. The bounded metadata arena is charged
 to remaining retained capacity; absence or refusal leaves the original command,
 text and geometry unchanged.
 
-Hosts do not yet use this metadata for paint. Hit testing, clipping, resource
-eligibility and fetching remain unchanged. Actual host integration must preserve
-rectangular resource/hit authority until independently reviewed, charge all 16
-sample evaluations per affected pixel (or prove an equivalent bounded native
-mask path), and test actual pixels against known geometry and the real matched
-viewport. No full-browser fidelity or throughput claim.
+The desktop browser's CPU content painter can consume exact rounded Fill
+metadata. It maps the reference shape to the actual physical pixel box
+(including DPI and page zoom), uses the existing rectangular fill for interior
+spans, and evaluates the fixed 4×4 sample lattice only inside conservative
+corner boxes. The frame has an independent 4 Mi-sample rounded-mask budget;
+every corner sample is charged, overlapping corner bounds may overcount, and
+budget or geometry refusal falls back to the original rectangle before any
+rounded pixels are painted. Partial alpha uses existing Canvas blending.
+Chrome and the separate trusted-fixture painter are unchanged. Android does
+not yet consume the rounded metadata.
+
+Hit testing, clipping, resource eligibility and fetching remain unchanged.
+The native subset requires actual pixel fixtures and matched viewport
+verification; no full-browser fidelity or throughput claim.
