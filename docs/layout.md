@@ -79,3 +79,17 @@ keep their original text; the layout also bounds cumulative copy/case work
 to 32 MiB and rejects exhausted work instead of measuring and painting
 different text. This is a static text-display improvement, not a live-site
 pixel-equivalence or performance claim.
+
+### Narrow in-flow list marker types
+
+The inherited `list-style-type` subset accepts `none`, `disc` and
+`decimal`, also as a single-component `list-style` shorthand. Ordinary
+ordered lists retain decimal defaults and unordered lists retain disc defaults.
+Suppression skips the existing in-flow marker text, not the list item's
+ordinal progression; it does not change author text, links or their actual
+paint hit geometry. Nested list defaults and explicit supported child
+overrides follow the ordinary cascade. The company homepage author stylesheet
+([site.css exact source](https://github.com/SpaceCorps/spacecorps.github.io/blob/f02d14cbed4acf8aa2d9d3f05473d0366d3eb466/src/styles/site.css#L229))
+uses `list-style:none` on directory grid cards and footer navigation lists.
+No outside-marker positioning, custom counters, list images, compound shorthand,
+non-li markers or disclosure behavior is added by this subset.
