@@ -1343,6 +1343,81 @@ mod shaped_native_tests {
     }
 
     #[test]
+    fn actual_rounded_asymmetric_fractional_clipped_pixels_match_reference() {
+        use space_browser::rounded_geometry::Radii;
+        let mut canvas = Canvas::new(SurfaceSize {
+            width: 400,
+            height: 200,
+        })
+        .unwrap();
+        let css = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 12,
+        };
+        let rect = Rect {
+            x: -4,
+            y: 9,
+            width: 29,
+            height: 17,
+        };
+        let clip = Rect {
+            x: 2,
+            y: 11,
+            width: 21,
+            height: 14,
+        };
+        let shape = Radii::parse("80% 10% 70% 5%")
+            .unwrap()
+            .resolve(20, 12)
+            .unwrap();
+        let rounded = RoundedBackground {
+            owner: space_browser::html::NodeId::from_index(1).unwrap(),
+            rect: css,
+            color: Color(255, 0, 0, 128),
+            shape,
+        };
+        canvas.clear(Color::WHITE);
+        // Visible top-left candidate is 18×12, bottom-right 19×11.
+        // Their diagonal bounding boxes overlap; charge both conservatively,
+        // but each underlying visible pixel must blend only once.
+        let charge = (18 * 12 + 19 * 11) * 16;
+        let mut budget = charge - 1;
+        assert!(!canvas.rounded_solid_background(rect, clip, &rounded, &mut budget));
+        assert_eq!(budget, charge - 1);
+        assert!(canvas.pixels().iter().all(|&pixel| pixel == 0xffffff));
+        let mut budget = charge;
+        assert!(canvas.rounded_solid_background(rect, clip, &rounded, &mut budget));
+        assert_eq!(budget, 0);
+        let mut counts = [0; 17];
+        for y in 0..canvas.size().height {
+            for x in 0..canvas.size().width {
+                let mut expected = 0xffffff;
+                if (2..23).contains(&x) && (11..25).contains(&y) {
+                    // Exhaustive unsplit reference, including overlapping
+                    // corner boxes, fractional unequal axes and clip offset.
+                    let mut count = 0usize;
+                    for dy in [32, 96, 160, 224] {
+                        for dx in [32, 96, 160, 224] {
+                            let sx = ((x + 4) * 256 + dx) * 20 / 29;
+                            let sy = ((y - 9) * 256 + dy) * 12 / 17;
+                            count += usize::from(shape.contains_subpixel(sx, sy));
+                        }
+                    }
+                    counts[count] += 1;
+                    let under = 255 - (128 * count as u32 + 8) / 16;
+                    expected = 0xff0000 | (under << 8) | under;
+                }
+                assert_eq!(canvas.pixel(x, y), Some(expected), "pixel {x},{y}");
+            }
+        }
+        assert_eq!(counts[0], 21);
+        assert_eq!(counts[16], 257);
+        assert_eq!(counts[1..16].iter().sum::<usize>(), 16);
+    }
+
+    #[test]
     fn actual_native_raster_fit_preserves_clip_background_and_fill_sampling() {
         let image = space_browser_raster::decode(
             space_browser_raster::Format::Png,
