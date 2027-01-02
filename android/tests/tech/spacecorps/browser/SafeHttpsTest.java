@@ -18,6 +18,7 @@ public final class SafeHttpsTest {
         b.position(0);try{GradientWire.parse(b,length,32000);throw new AssertionError("Invalid gradient descriptor accepted");}catch(IllegalArgumentException expected){}
     }
     public static void main(String[] args) throws Exception {
+        SafeHttps.testTrackerProtection();
         URI base=SafeHttps.address("Example.COM/a/b?old=1");
         check(base.toString().equals("https://example.com/a/b?old=1"),"canonical HTTPS");
         check(SafeHttps.link(base,"../next?q=2").toString().equals("https://example.com/next?q=2"),"relative navigation");
