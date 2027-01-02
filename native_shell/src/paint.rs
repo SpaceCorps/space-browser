@@ -2,7 +2,10 @@
 //! No screenshots, external image/font URLs, GPU dependency or page execution.
 use crate::{BrowserShell, ChromeTarget, Dpi, SurfaceSize, contains};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
-use space_browser::layout::{Color, DrawKind, Rect};
+use space_browser::{
+    image_fit::{self, Fit, Position},
+    layout::{Color, DrawKind, Rect},
+};
 use space_browser_text_shaping::{
     Limits as ShapingLimits,
     raster_face::{RasterBudget, RasterFace},
@@ -51,6 +54,24 @@ fn gradient_color_at(
         .and_then(|f| paint.ramp.sample(f))?;
     Some(Color(r, g, b, a))
 }
+// Nearest-neighbor sampling of continuous fitted edges at device-pixel
+// centers. Reject letterbox pixels before converting to source indices.
+fn fitted_sample(
+    pixel: i32,
+    dest_start: f64,
+    dest_end: f64,
+    source_start: f64,
+    source_end: f64,
+    axis: u32,
+) -> Option<usize> {
+    let center = f64::from(pixel) + 0.5;
+    if center < dest_start || center >= dest_end {
+        return None;
+    }
+    let fraction = (center - dest_start) / (dest_end - dest_start);
+    let source = source_start + fraction * (source_end - source_start);
+    Some(source.floor().clamp(0.0, f64::from(axis - 1)) as usize)
+}
 pub struct Canvas {
     size: SurfaceSize,
     pixels: Vec<u32>,
@@ -97,6 +118,8 @@ impl Canvas {
         rect: Rect,
         clip: Rect,
         image: &space_browser_raster::Image,
+        fit: Fit,
+        position: Position,
         budget: &mut u64,
     ) -> bool {
         let Some(clip) = intersect(rect, clip).and_then(|r| intersect(r, self.rect())) else {
@@ -110,14 +133,54 @@ impl Canvas {
             return false;
         }
         *budget -= cost;
+        // The entire original visible box is still charged. A contain
+        // letterbox is transparent to the already painted background.
+        // Preserve the established integer Fill path exactly.
+        let mapping = if fit == Fit::Fill {
+            None
+        } else {
+            match image_fit::map(image.width(), image.height(), rect, clip, fit, position) {
+                Ok(Some(mapping)) => Some(mapping),
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        };
         let src = image.rgba();
         let stride = image.stride_bytes();
         for y in clip.y..clip.y + clip.height as i32 {
-            let sy = ((i64::from(y) - i64::from(rect.y)) as u64 * u64::from(image.height())
-                / u64::from(rect.height)) as usize;
+            let sy = if let Some(m) = mapping {
+                let Some(sy) = fitted_sample(
+                    y,
+                    m.destination.top,
+                    m.destination.bottom,
+                    m.source.top,
+                    m.source.bottom,
+                    image.height(),
+                ) else {
+                    continue;
+                };
+                sy
+            } else {
+                ((i64::from(y) - i64::from(rect.y)) as u64 * u64::from(image.height())
+                    / u64::from(rect.height)) as usize
+            };
             for x in clip.x..clip.x + clip.width as i32 {
-                let sx = ((i64::from(x) - i64::from(rect.x)) as u64 * u64::from(image.width())
-                    / u64::from(rect.width)) as usize;
+                let sx = if let Some(m) = mapping {
+                    let Some(sx) = fitted_sample(
+                        x,
+                        m.destination.left,
+                        m.destination.right,
+                        m.source.left,
+                        m.source.right,
+                        image.width(),
+                    ) else {
+                        continue;
+                    };
+                    sx
+                } else {
+                    ((i64::from(x) - i64::from(rect.x)) as u64 * u64::from(image.width())
+                        / u64::from(rect.width)) as usize
+                };
                 let at = sy * stride + sx * 4;
                 let c = Color(src[at], src[at + 1], src[at + 2], src[at + 3]);
                 self.blend(x, y, c, 1., clip)
@@ -576,9 +639,14 @@ impl Painter {
                         budget = raster_budget.glyphs;
                     }
                 }
-                DrawKind::ImagePlaceholder { alt, .. } => {
+                DrawKind::ImagePlaceholder {
+                    alt,
+                    fit,
+                    position,
+                    ..
+                } => {
                     if let Some(image) = shell.image(v.command.node)
-                        && canvas.raster_image(rect, clip, image, &mut image_budget)
+                        && canvas.raster_image(rect, clip, image, fit, position, &mut image_budget)
                     {
                         continue;
                     }
@@ -1026,6 +1094,96 @@ mod shaped_native_tests {
     use super::*;
     use crate::PageId;
     use space_browser::layout::TextMeasure;
+
+    #[test]
+    fn actual_native_raster_fit_preserves_clip_background_and_fill_sampling() {
+        let image = space_browser_raster::decode(
+            space_browser_raster::Format::Png,
+            include_bytes!("../../raster/fixtures/rgba.png"),
+            space_browser_raster::Limits::default(),
+        )
+        .unwrap();
+        assert_eq!((image.width(), image.height()), (2, 2));
+        let mut canvas = Canvas::new(SurfaceSize {
+            width: 400,
+            height: 200,
+        })
+        .unwrap();
+        let rect = Rect {
+            x: 10,
+            y: 10,
+            width: 8,
+            height: 4,
+        };
+        let background = Color(17, 34, 51, 255);
+        let bg = rgb(background);
+        let mut budget = 32;
+        canvas.clear(background);
+        assert!(canvas.raster_image(
+            rect,
+            rect,
+            &image,
+            Fit::Contain,
+            Position::default(),
+            &mut budget,
+        ));
+        assert_eq!(budget, 0);
+        // 4x4 centered image; the 2px letterboxes stay untouched.
+        assert_eq!(canvas.pixel(11, 10), Some(bg));
+        assert_eq!(canvas.pixel(12, 10), Some(0xff0000));
+        assert_eq!(canvas.pixel(15, 13), Some(0xffffff));
+        assert_eq!(canvas.pixel(16, 13), Some(bg));
+
+        let top = Position::parse("top left").unwrap();
+        let bottom = Position::parse("bottom left").unwrap();
+        for (position, expected) in [(top, 0xff0000), (bottom, bg)] {
+            canvas.clear(background);
+            let mut budget = 32;
+            assert!(canvas.raster_image(rect, rect, &image, Fit::Cover, position, &mut budget));
+            assert_eq!(budget, 0);
+            assert_eq!(canvas.pixel(10, 10), Some(expected));
+            assert_eq!(canvas.pixel(10, 13), Some(expected));
+            assert_eq!(canvas.pixel(9, 10), Some(bg));
+        }
+        let clip = Rect {
+            x: 13,
+            y: 11,
+            width: 2,
+            height: 2,
+        };
+        canvas.clear(background);
+        let mut budget = 4;
+        assert!(canvas.raster_image(rect, clip, &image, Fit::Cover, top, &mut budget));
+        assert_eq!(budget, 0);
+        assert_eq!(canvas.pixel(13, 11), Some(0xff0000));
+        assert_eq!(canvas.pixel(12, 11), Some(bg));
+        assert_eq!(canvas.pixel(13, 10), Some(bg));
+        assert_eq!(canvas.pixel(15, 11), Some(bg));
+
+        canvas.clear(background);
+        let mut budget = 31;
+        assert!(!canvas.raster_image(rect, rect, &image, Fit::Contain, top, &mut budget));
+        assert_eq!(budget, 31);
+        assert_eq!(canvas.pixel(12, 10), Some(bg));
+
+        let mut budget = 32;
+        assert!(canvas.raster_image(rect, rect, &image, Fit::Fill, bottom, &mut budget));
+        assert_eq!(budget, 0);
+        // Compare every pixel against the legacy integer source coordinate,
+        // including actual decoded transparent and partially opaque pixels.
+        for y in 0..4 {
+            for x in 0..8 {
+                let at = ((y * 2 / 4) * image.stride_bytes() as u32 + (x * 2 / 8) * 4) as usize;
+                let [r, g, b, a] = image.rgba()[at..at + 4].try_into().unwrap();
+                let a = u32::from(a);
+                let mix = |c: u8, under: u8| {
+                    (u32::from(c) * a + u32::from(under) * (255 - a) + 127) / 255
+                };
+                let expected = mix(r, 17) << 16 | mix(g, 34) << 8 | mix(b, 51);
+                assert_eq!(canvas.pixel(10 + x, 10 + y), Some(expected));
+            }
+        }
+    }
 
     #[test]
     fn actual_native_gradient_glyph_mask_contains_distinct_ramp_colors_only_on_glyphs() {
