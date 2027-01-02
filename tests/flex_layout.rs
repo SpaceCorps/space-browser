@@ -630,3 +630,106 @@ fn wrapped_item_translation_preserves_gradient_and_image_clip_geometry() {
     assert!(image.rect.y >= 28);
     assert_eq!(image.rect.width, 40);
 }
+
+#[test]
+fn rounded_metadata_uses_final_shifted_flex_and_stretched_grid_boxes() {
+    use space_browser::rounded_geometry::Radii;
+    let (doc, paint) = render(
+        "<body style='margin:0'><div style='display:flex;width:120px;height:60px;gap:10px'><div id=a style='width:30px;background:red;border:2px solid blue'>A</div><div id=b style='width:30px;height:30px;background:green'>B</div></div><div style='display:flex;width:120px;height:70px;gap:10px;align-items:center'><div id=c style='width:30px;height:20px;background:red;border-radius:50%'></div><div id=e style='width:30px;height:40px;background:blue;border-radius:50%'></div></div>",
+        360,
+        640,
+    );
+    for (name, color, expected) in [
+        (
+            "c",
+            RED,
+            Rect {
+                x: 0,
+                y: 85,
+                width: 30,
+                height: 20,
+            },
+        ),
+        (
+            "e",
+            BLUE,
+            Rect {
+                x: 40,
+                y: 75,
+                width: 30,
+                height: 40,
+            },
+        ),
+    ] {
+        let command = paint
+            .commands()
+            .iter()
+            .find(|cmd| cmd.node == id(&doc, name) && cmd.kind == DrawKind::Fill(color))
+            .unwrap();
+        assert_eq!(command.rect, expected);
+        let rounded = paint.rounded_background(command).unwrap();
+        assert_eq!(rounded.rect, expected);
+        assert_eq!(
+            rounded.shape,
+            Radii::parse("50%")
+                .unwrap()
+                .resolve(expected.width, expected.height)
+                .unwrap()
+        );
+    }
+
+    // Existing grid geometry fixture: auto-height cells are stretched to
+    // the final natural row height and later cells moved across both axes.
+    let (doc, paint) = render(
+        "<style>body{margin:0}#g{display:grid;width:300px;grid-template-columns:60px 25% 1fr;gap:10px}#g>div{background:#abc;border-radius:50%}#b{height:40px}#c{height:30px}#e{height:25px}#after{height:20px;background:#123}</style><div id=g><div id=a>A</div><div id=b>B</div><div id=c>C</div><div id=d>D</div><div id=e>E</div></div><div id=after>After</div>",
+        360,
+        640,
+    );
+    for (name, expected) in [
+        (
+            "a",
+            Rect {
+                x: 0,
+                y: 0,
+                width: 60,
+                height: 40,
+            },
+        ),
+        (
+            "d",
+            Rect {
+                x: 0,
+                y: 50,
+                width: 60,
+                height: 25,
+            },
+        ),
+        (
+            "e",
+            Rect {
+                x: 70,
+                y: 50,
+                width: 75,
+                height: 25,
+            },
+        ),
+    ] {
+        let command = paint
+            .commands()
+            .iter()
+            .find(|cmd| {
+                cmd.node == id(&doc, name) && cmd.kind == DrawKind::Fill(Color(170, 187, 204, 255))
+            })
+            .unwrap();
+        assert_eq!(command.rect, expected);
+        let rounded = paint.rounded_background(command).unwrap();
+        assert_eq!(rounded.rect, expected);
+        assert_eq!(
+            rounded.shape,
+            Radii::parse("50%")
+                .unwrap()
+                .resolve(expected.width, expected.height)
+                .unwrap()
+        );
+    }
+}

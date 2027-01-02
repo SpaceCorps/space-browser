@@ -4045,3 +4045,72 @@ pub fn local_anchor_at<'a>(
     }
     None
 }
+
+#[cfg(test)]
+mod rounded_metadata_tests {
+    use super::*;
+    use crate::{css, html};
+
+    #[test]
+    fn ambiguous_rounded_owner_never_gets_metadata_or_changes_fill_commands() {
+        let doc = html::parse(
+            b"<div style='width:40px;height:20px;background:red;border-radius:5px'>Text</div>",
+            html::Limits::default(),
+            html::ScanMode::Scalar,
+        )
+        .unwrap();
+        let styles = css::compute(&doc, &[], css::Limits::default()).unwrap();
+        let viewport = Viewport {
+            width: 200,
+            height: 100,
+        };
+        let limits = Limits::default();
+        let owner = doc.first_element("div").unwrap();
+        for duplicate_fill in [true, false] {
+            let mut out = layout(&doc, &styles, viewport, limits).unwrap();
+            let command = out
+                .commands()
+                .iter()
+                .find(|c| c.node == owner && matches!(c.kind, DrawKind::Fill(_)))
+                .copied()
+                .unwrap();
+            assert!(out.rounded_background(&command).is_some());
+            // Reuse an actual emitted background and run the same production
+            // metadata routine against a deliberately ambiguous internal state.
+            out.rounded = Vec::new();
+            let mut engine = Engine {
+                doc: &doc,
+                styles: &styles,
+                measure: None,
+                measured_bytes: 0,
+                active_flex_items: 0,
+                translated_flex_commands: 0,
+                positioned_paint_work: 0,
+                image_clip_work: 0,
+                planned_positioned_boxes: 0,
+                canvas_source: None,
+                rounded_candidates: Vec::new(),
+                rounded_checks: 0,
+                limits,
+                out,
+            };
+            engine.remember_rounded_background(owner, [0; 4]);
+            assert_eq!(engine.rounded_candidates.len(), 1);
+            if duplicate_fill {
+                // A second actual Fill record for this node must not be
+                // mistaken for a unique background, even at a different box.
+                let mut second = command;
+                second.rect.x += 1;
+                engine.push(second).unwrap();
+            } else {
+                // Repeated provenance recording alone is also ambiguous.
+                engine.remember_rounded_background(owner, [0; 4]);
+            }
+            let unchanged = engine.out.commands.clone();
+            engine.finish_rounded_backgrounds();
+            assert_eq!(engine.out.commands, unchanged);
+            assert!(engine.out.rounded.is_empty());
+            assert!(engine.out.rounded_background(&command).is_none());
+        }
+    }
+}
