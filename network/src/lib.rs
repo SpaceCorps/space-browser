@@ -128,6 +128,7 @@ pub enum FetchError {
     UnsupportedFragment,
     CredentialsForbidden,
     PermissionDenied,
+    TrackerBlocked,
     ScopeLimit,
     InvalidLimits,
     AddressForbidden,
@@ -308,6 +309,27 @@ fn validate_public_destination(url: &Url) -> Result<(), FetchError> {
         Host::Domain(domain) if local_name(domain) => Err(FetchError::AddressForbidden),
         _ => Ok(()),
     }
+}
+// Independently selected measurement endpoints, not an imported tracker list.
+// The URL parser supplies the canonical HTTP(S) hostname. Trim DNS root dots
+// only for comparison; never rewrite the actual destination or grant.
+fn tracker_blocked(url: &Url) -> bool {
+    let Some(Host::Domain(domain)) = url.host() else {
+        return false;
+    };
+    let host = domain.trim_end_matches('.');
+    let analytics = "google-analytics.com";
+    host == analytics
+        || host
+            .strip_suffix(analytics)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+        || matches!(
+            host,
+            "api.mixpanel.com"
+                | "api-js.mixpanel.com"
+                | "api-eu.mixpanel.com"
+                | "api-in.mixpanel.com"
+        )
 }
 fn local_name(domain: &str) -> bool {
     let name = domain.trim_end_matches('.');
@@ -504,20 +526,47 @@ enum Access<'a> {
 }
 impl Access<'_> {
     fn grant(self, url: &Url) -> Result<Grant, FetchError> {
-        match self {
+        let grant = match self {
             Self::Scoped(scope) => scope.grant(url),
             Self::UserPublic => {
                 validate_public_destination(url)?;
                 Ok(Grant::Public)
             }
+        }?;
+        // Applied to initial requests and every redirect, before DNS or I/O.
+        if tracker_blocked(url) {
+            return Err(FetchError::TrackerBlocked);
         }
+        Ok(grant)
     }
+}
+enum Hop {
+    Redirect(Result<String, FetchError>),
+    Complete {
+        status: u16,
+        media: Media,
+        body: Vec<u8>,
+    },
 }
 async fn fetch_inner(
     access: Access<'_>,
-    mut url: Url,
+    url: Url,
     limits: Limits,
 ) -> Result<Resource, FetchError> {
+    fetch_inner_with(access, url, limits, fetch_hop).await
+}
+// Private one-hop seam: the same admission/redirect loop guards the real
+// transport and inert test responses. No public alternate transport API.
+async fn fetch_inner_with<F, Fut>(
+    access: Access<'_>,
+    mut url: Url,
+    limits: Limits,
+    mut send: F,
+) -> Result<Resource, FetchError>
+where
+    F: FnMut(Url, Grant, Limits) -> Fut,
+    Fut: std::future::Future<Output = Result<Hop, FetchError>>,
+{
     let mut seen = BTreeSet::new();
     let mut redirects = 0;
     loop {
@@ -525,84 +574,104 @@ async fn fetch_inner(
         if !seen.insert(url.as_str().to_owned()) {
             return Err(FetchError::RedirectLoop);
         }
-        let addresses = pinned_addresses(&url, grant).await?;
-        let client = client(&url, &addresses, limits)?;
-        let mut response = client.get(url.clone()).header(ACCEPT, "text/html, text/css, application/javascript, image/*, text/plain, application/json, */*;q=0.1")
-            .header(ACCEPT_ENCODING, "identity").send().await.map_err(transport)?;
-        // Defense in depth: the actual direct peer must be one of the checked/pinned answers.
-        if !response
-            .remote_addr()
-            .is_some_and(|peer| addresses.contains(&peer))
-        {
-            return Err(FetchError::AddressForbidden);
-        }
-        let status = response.status();
-        if redirect(status) {
-            if redirects == limits.redirects {
-                return Err(FetchError::RedirectLimit);
+        match send(url.clone(), grant, limits).await? {
+            Hop::Redirect(location) => {
+                if redirects == limits.redirects {
+                    return Err(FetchError::RedirectLimit);
+                }
+                let next = redirect_url(&url, &location?)?;
+                // Recheck the approved origin, trust and tracker policy before
+                // invoking any transport for the next destination.
+                if access.grant(&next)? != grant {
+                    return Err(FetchError::CrossTrustRedirect);
+                }
+                url = next;
+                redirects += 1;
             }
+            Hop::Complete { status, media, body } => {
+                return Ok(Resource {
+                    origin: Origin::from_url(&url)?,
+                    final_url: url,
+                    status,
+                    redirect_count: redirects,
+                    media,
+                    body,
+                });
+            }
+        }
+    }
+}
+async fn fetch_hop(url: Url, grant: Grant, limits: Limits) -> Result<Hop, FetchError> {
+    let addresses = pinned_addresses(&url, grant).await?;
+    let client = client(&url, &addresses, limits)?;
+    let mut response = client.get(url.clone()).header(ACCEPT, "text/html, text/css, application/javascript, image/*, text/plain, application/json, */*;q=0.1")
+        .header(ACCEPT_ENCODING, "identity").send().await.map_err(transport)?;
+    // Defense in depth: the actual direct peer must be one of the checked/pinned answers.
+    if !response
+        .remote_addr()
+        .is_some_and(|peer| addresses.contains(&peer))
+    {
+        return Err(FetchError::AddressForbidden);
+    }
+    let status = response.status();
+    if redirect(status) {
+        let location = (|| {
             let mut locations = response.headers().get_all(LOCATION).iter();
             let value = locations.next().ok_or(FetchError::RedirectLocation)?;
             if locations.next().is_some() {
                 return Err(FetchError::RedirectLocation);
             }
-            let next = redirect_url(
-                &url,
-                value.to_str().map_err(|_| FetchError::RedirectLocation)?,
-            )?;
-            // Validate destination before any DNS or new connection. No header/cookie forwarding.
-            if access.grant(&next)? != grant {
-                return Err(FetchError::CrossTrustRedirect);
+            let location = value.to_str().map_err(|_| FetchError::RedirectLocation)?;
+            if location.is_empty() || location.len() > MAX_URL_BYTES {
+                return Err(FetchError::RedirectLocation);
             }
-            url = next;
-            redirects += 1;
-            continue;
+            Ok(location.to_owned())
+        })();
+        // Keep redirect-limit precedence in the shared loop, even if the
+        // response has a malformed Location. No response body is read.
+        return Ok(Hop::Redirect(location));
+    }
+    if status.is_informational() {
+        return Err(FetchError::UnsupportedUpgrade);
+    }
+    for value in response.headers().get_all(CONTENT_ENCODING) {
+        if !value
+            .to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
+        {
+            return Err(FetchError::UnsupportedEncoding);
         }
-        if status.is_informational() {
-            return Err(FetchError::UnsupportedUpgrade);
-        }
-        for value in response.headers().get_all(CONTENT_ENCODING) {
-            if !value
-                .to_str()
-                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
-            {
-                return Err(FetchError::UnsupportedEncoding);
-            }
-        }
-        let media = media(response.headers())?;
-        let declared = response.content_length();
-        if declared.is_some_and(|n| n > limits.body_bytes as u64) {
+    }
+    let media = media(response.headers())?;
+    let declared = response.content_length();
+    if declared.is_some_and(|n| n > limits.body_bytes as u64) {
+        return Err(FetchError::BodyTooLarge);
+    }
+    // Bounded streaming accumulation. Do not preallocate based on untrusted Content-Length.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if chunk.len() > limits.body_bytes - body.len() {
             return Err(FetchError::BodyTooLarge);
         }
-        // Bounded streaming accumulation. Do not preallocate based on untrusted Content-Length.
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            if chunk.len() > limits.body_bytes - body.len() {
-                return Err(FetchError::BodyTooLarge);
-            }
-            let needed = body.len() + chunk.len();
-            if needed > body.capacity() {
-                // Grow geometrically, but never allocate toward an untrusted size beyond the cap.
-                let capacity = body
-                    .capacity()
-                    .max(4096)
-                    .saturating_mul(2)
-                    .max(needed)
-                    .min(limits.body_bytes);
-                body.try_reserve_exact(capacity - body.len())
-                    .map_err(|_| FetchError::BodyTooLarge)?;
-            }
-            body.extend_from_slice(&chunk);
+        let needed = body.len() + chunk.len();
+        if needed > body.capacity() {
+            // Grow geometrically, but never allocate toward an untrusted size beyond the cap.
+            let capacity = body
+                .capacity()
+                .max(4096)
+                .saturating_mul(2)
+                .max(needed)
+                .min(limits.body_bytes);
+            body.try_reserve_exact(capacity - body.len())
+                .map_err(|_| FetchError::BodyTooLarge)?;
         }
-        return Ok(Resource {
-            origin: Origin::from_url(&url)?,
-            final_url: url,
-            status: status.as_u16(),
-            redirect_count: redirects,
-            media,
-            body,
-        });
+        body.extend_from_slice(&chunk);
     }
+    Ok(Hop::Complete {
+        status: status.as_u16(),
+        media,
+        body,
+    })
 }
 
 #[cfg(test)]
@@ -713,5 +782,96 @@ mod link_resolution_tests {
         );
         assert!(resolve_scoped_link(&s, loopback, "http://127.0.0.1:12346/b").is_err());
         assert!(resolve_user_link(loopback, "/b").is_err());
+    }
+}
+
+#[cfg(test)]
+mod tracker_tests {
+    use super::*;
+    use std::future::ready;
+
+    fn complete() -> Hop {
+        Hop::Complete {
+            status: 200,
+            media: Media {
+                essence: Some("text/css".into()),
+                charset: None,
+                kind: ResourceKind::Css,
+            },
+            body: b"x{}".to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_fetch_loop_denies_collectors_before_transport_for_every_context() {
+        for input in [
+            "https://google-analytics.com/collect?client_id=synthetic-secret",
+            "https://WWW.GOOGLE-ANALYTICS.COM./pixel.png",
+            "https://region1.google-analytics.com/style.css",
+            "https://api.mixpanel.com/track",
+            "https://api-js.mixpanel.com/track",
+            "https://api-eu.mixpanel.com/track",
+            "https://api-in.mixpanel.com/track",
+        ] {
+            let url = parse_url(input).unwrap();
+            let mut scope = Scope::new();
+            scope.allow_public(input).unwrap();
+            for access in [Access::UserPublic, Access::Scoped(&scope)] {
+                let mut calls = 0;
+                let result = fetch_inner_with(access, url.clone(), Limits::default(), |_, _, _| {
+                    calls += 1;
+                    ready(Ok(complete()))
+                })
+                .await;
+                assert_eq!(result.unwrap_err(), FetchError::TrackerBlocked);
+                assert_eq!(calls, 0, "denied hop must not enter DNS/TCP/HTTP transport");
+                assert!(!FetchError::TrackerBlocked.to_string().contains("synthetic-secret"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn actual_fetch_loop_checks_redirects_and_allows_unlisted_assets() {
+        let start = "https://example.com/start";
+        let middle = "https://example.com/next";
+        let blocked = "https://google-analytics.com/pixel.png?client_id=synthetic-secret";
+        let mut scope = Scope::new();
+        scope.allow_public(start).unwrap();
+        scope.allow_public(blocked).unwrap();
+        for access in [Access::UserPublic, Access::Scoped(&scope)] {
+            let mut seen = Vec::new();
+            let result = fetch_inner_with(access, parse_url(start).unwrap(), Limits::default(), |url, _, _| {
+                seen.push(url.to_string());
+                ready(Ok(Hop::Redirect(Ok(if url.as_str() == start { middle } else { blocked }.into()))))
+            })
+            .await;
+            assert_eq!(result.unwrap_err(), FetchError::TrackerBlocked);
+            assert_eq!(seen, vec![start.to_owned(), middle.to_owned()]);
+        }
+        for input in [
+            "https://google-analytics.com.example.com/style.css",
+            "https://notgoogle-analytics.com/logo.png",
+            "https://api.mixpanel.com.example.com/image.webp",
+            "https://analytics.google.com/analytics/web/",
+            "https://fonts.gstatic.com/font.woff2",
+            "https://example.com/google-analytics.com?client_id=synthetic",
+        ] {
+            let mut scope = Scope::new();
+            scope.allow_public(input).unwrap();
+            let mut calls = 0;
+            let resource = fetch_inner_with(
+                Access::Scoped(&scope),
+                parse_url(input).unwrap(),
+                Limits::default(),
+                |_, _, _| {
+                    calls += 1;
+                    ready(Ok(complete()))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls, 1);
+            assert_eq!(resource.final_url.as_str(), input);
+        }
     }
 }
