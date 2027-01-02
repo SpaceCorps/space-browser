@@ -715,6 +715,11 @@ enum VarExpr {
         input: MixInput,
         percent: u8,
     },
+    SrgbMix {
+        first: MixInput,
+        second: MixInput,
+        percent: u8,
+    },
     Invalid,
 }
 #[derive(Clone)]
@@ -851,10 +856,30 @@ fn is_transparent_mix(t: &[Token]) -> bool {
         && t.get(1)
             .is_some_and(|next| next.kind == Kind::Lparen && t[0].end == next.start)
 }
+fn mix_input(color: &[Token]) -> Option<MixInput> {
+    match color {
+        [Token { kind: Kind::Hash(hex, _), .. }]
+            if matches!(hex.len(), 3 | 4 | 6 | 8)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Some(MixInput::Hex(format!("#{hex}")))
+        }
+        t if is_var(t, 0) && t.last().is_some_and(|tok| tok.kind == Kind::Rparen) => {
+            let name = syntax::trim(&t[2..t.len() - 1]);
+            if name.len() != 1 {
+                return None;
+            }
+            Some(MixInput::Ref(syntax::ident(&name[0]).filter(|name| custom_name(name))?.to_owned()))
+        }
+        _ => None,
+    }
+}
 // One hex color or one exact var(--name), an explicit integer percentage,
-// and transparent as the second color. No general color-space conversion,
-// nested color functions, contextual colors, or arbitrary token concatenation.
-fn transparent_mix_expr(raw: &str, t: &[Token]) -> Option<VarExpr> {
+// and either transparent (existing srgb/oklab lane) or a second exact hex
+// or whole var in srgb only, with the implied complementary weight.
+// No general color-space conversion, nested color functions, contextual
+// colors, or arbitrary token concatenation.
+fn color_mix_expr(raw: &str, t: &[Token]) -> Option<VarExpr> {
     let t = syntax::trim(t);
     if t.len() > 32 || !is_transparent_mix(t) || t.last()?.kind != Kind::Rparen {
         return None;
@@ -862,19 +887,17 @@ fn transparent_mix_expr(raw: &str, t: &[Token]) -> Option<VarExpr> {
     let mut parts = t[2..t.len() - 1].split(|tok| tok.kind == Kind::Comma);
     let space = syntax::trim(parts.next()?);
     let stop = syntax::trim(parts.next()?);
-    let transparent = syntax::trim(parts.next()?);
-    if parts.next().is_some() || transparent.len() != 1
-        || !syntax::ident(&transparent[0]).is_some_and(|s| s.eq_ignore_ascii_case("transparent"))
-    {
+    let second = syntax::trim(parts.next()?);
+    if parts.next().is_some() {
         return None;
     }
     let mut space = space.iter().filter(|tok| !syntax::space(tok));
-    if !space.next().and_then(syntax::ident).is_some_and(|s| s.eq_ignore_ascii_case("in"))
-        || !space.next().and_then(syntax::ident).is_some_and(|s| {
-            s.eq_ignore_ascii_case("oklab") || s.eq_ignore_ascii_case("srgb")
-        })
-        || space.next().is_some()
-    {
+    if !space.next().and_then(syntax::ident).is_some_and(|s| s.eq_ignore_ascii_case("in")) {
+        return None;
+    }
+    let interpolation = space.next().and_then(syntax::ident)?;
+    let srgb = interpolation.eq_ignore_ascii_case("srgb");
+    if (!srgb && !interpolation.eq_ignore_ascii_case("oklab")) || space.next().is_some() {
         return None;
     }
     let percent_token = stop.last()?;
@@ -888,26 +911,22 @@ fn transparent_mix_expr(raw: &str, t: &[Token]) -> Option<VarExpr> {
         return None;
     }
     let percent = digits.parse::<u8>().ok().filter(|p| *p <= 100)?;
-    let color = syntax::trim(&stop[..stop.len() - 1]);
-    let input = match color {
-        [Token { kind: Kind::Hash(hex, _), .. }]
-            if matches!(hex.len(), 3 | 4 | 6 | 8)
-                && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            MixInput::Hex(format!("#{hex}"))
-        }
-        t if is_var(t, 0) && t.last().is_some_and(|tok| tok.kind == Kind::Rparen) => {
-            let name = syntax::trim(&t[2..t.len() - 1]);
-            if name.len() != 1 {
-                return None;
-            }
-            MixInput::Ref(syntax::ident(&name[0]).filter(|name| custom_name(name))?.to_owned())
-        }
-        _ => return None,
-    };
-    Some(VarExpr::TransparentMix { input, percent })
+    let first = mix_input(syntax::trim(&stop[..stop.len() - 1]))?;
+    if second.len() == 1
+        && syntax::ident(&second[0]).is_some_and(|s| s.eq_ignore_ascii_case("transparent"))
+    {
+        return Some(VarExpr::TransparentMix { input: first, percent });
+    }
+    if !srgb {
+        return None;
+    }
+    Some(VarExpr::SrgbMix {
+        first,
+        second: mix_input(second)?,
+        percent,
+    })
 }
-fn mixed_hex(value: &str, percent: u8) -> Option<String> {
+fn hex_rgba(value: &str) -> Option<[u8; 4]> {
     let hex = value.strip_prefix('#')?;
     if !matches!(hex.len(), 3 | 4 | 6 | 8)
         || !hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -922,8 +941,15 @@ fn mixed_hex(value: &str, percent: u8) -> Option<String> {
             u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()
         }
     };
-    let (r, g, b) = (channel(0)?, channel(1)?, channel(2)?);
-    let alpha = if matches!(hex.len(), 4 | 8) { channel(3)? } else { 255 };
+    Some([
+        channel(0)?,
+        channel(1)?,
+        channel(2)?,
+        if matches!(hex.len(), 4 | 8) { channel(3)? } else { 255 },
+    ])
+}
+fn mixed_hex(value: &str, percent: u8) -> Option<String> {
+    let [r, g, b, alpha] = hex_rgba(value)?;
     // Premultiplied one-color/transparent interpolation retains the source
     // chromatic coordinates in either accepted interpolation space.
     let alpha = (u16::from(alpha) * u16::from(percent) + 50) / 100;
@@ -932,12 +958,31 @@ fn mixed_hex(value: &str, percent: u8) -> Option<String> {
     }
     Some(format!("#{r:02x}{g:02x}{b:02x}{alpha:02x}"))
 }
+// Interpolate encoded sRGB channels in premultiplied alpha, then
+// unpremultiply using the unrounded weighted alpha. The existing display
+// color is 8-bit RGBA; nearest-integer rounding is performed only at output.
+fn mixed_srgb(first: &str, second: &str, percent: u8) -> Option<String> {
+    let a = hex_rgba(first)?;
+    let b = hex_rgba(second)?;
+    let w = u32::from(percent);
+    let v = 100u32.checked_sub(w)?;
+    let aw = u32::from(a[3]) * w;
+    let bw = u32::from(b[3]) * v;
+    let denominator = aw + bw;
+    let alpha = (denominator + 50) / 100;
+    if alpha == 0 {
+        return Some("#00000000".into());
+    }
+    let channel = |i| (u32::from(a[i]) * aw + u32::from(b[i]) * bw + denominator / 2) / denominator;
+    let (r, g, b) = (channel(0), channel(1), channel(2));
+    Some(format!("#{r:02x}{g:02x}{b:02x}{alpha:02x}"))
+}
 fn var_expr(raw: &str, t: &[Token], depth: u8) -> VarExpr {
     let t = syntax::trim(t);
     if depth > MAX_VAR_DEPTH {
         return VarExpr::Invalid;
     }
-    if let Some(expr) = transparent_mix_expr(raw, t) {
+    if let Some(expr) = color_mix_expr(raw, t) {
         return expr;
     }
     if !contains_var(t) {
@@ -1196,7 +1241,7 @@ fn segment(
     };
     if !mix_properties.is_empty() && is_transparent_mix(value) {
         b.work(value.len())?;
-        if transparent_mix_expr(s, value).is_some() {
+        if color_mix_expr(s, value).is_some() {
             for &p in mix_properties {
                 add_variable_decl(out, DeclarationKey::Deferred(p), &raw, important, pool, b)?;
             }
@@ -2379,6 +2424,27 @@ impl VariableResolver<'_> {
         b.work(expanded.iter().map(|value| value.len()).sum())?;
         Ok(Some(expanded.map(str::to_owned)))
     }
+    fn resolve_mix_input(
+        &mut self,
+        input: &MixInput,
+        depth: u8,
+        b: &mut Budget,
+    ) -> Result<Option<String>, Error> {
+        match input {
+            MixInput::Hex(hex) => {
+                b.work(hex.len())?;
+                Ok(Some(hex.clone()))
+            }
+            MixInput::Ref(name) => {
+                b.work(name.len() + 1)?;
+                if let Some(&key) = self.pool.index.get(name.as_str()) {
+                    self.resolve(key, depth + 1, b)
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
     fn eval(&mut self, expr: &VarExpr, depth: u8, b: &mut Budget) -> Result<Option<String>, Error> {
         if depth > MAX_VAR_DEPTH {
             return Err(Error::Limit("custom property depth"));
@@ -2391,26 +2457,23 @@ impl VariableResolver<'_> {
                 Ok(Some(value.clone()))
             }
             VarExpr::TransparentMix { input, percent } => {
-                let value = match input {
-                    MixInput::Hex(hex) => {
-                        b.work(hex.len())?;
-                        Some(hex.clone())
-                    }
-                    MixInput::Ref(name) => {
-                        b.work(name.len() + 1)?;
-                        if let Some(&key) = self.pool.index.get(name.as_str()) {
-                            self.resolve(key, depth + 1, b)?
-                        } else {
-                            None
-                        }
-                    }
-                };
+                let value = self.resolve_mix_input(input, depth, b)?;
                 if let Some(value) = value {
                     b.work(value.len() + 9)?;
                     Ok(mixed_hex(&value, *percent))
                 } else {
                     Ok(None)
                 }
+            }
+            VarExpr::SrgbMix { first, second, percent } => {
+                let Some(first) = self.resolve_mix_input(first, depth, b)? else {
+                    return Ok(None);
+                };
+                let Some(second) = self.resolve_mix_input(second, depth, b)? else {
+                    return Ok(None);
+                };
+                b.work(first.len().saturating_add(second.len()).saturating_add(9))?;
+                Ok(mixed_srgb(&first, &second, *percent))
             }
             VarExpr::Ref { name, fallback } => {
                 let value = if let Some(&key) = self.pool.index.get(name.as_str()) {
@@ -3422,6 +3485,63 @@ mod transparent_mix_tests {
             }
         }
         assert_eq!(cache.stats().hits, 3);
+    }
+
+    #[test]
+    fn actual_company_srgb_notice_paints_light_and_dark_with_cached_gutter() {
+        let doc = document("<style>:root{--sc-green:#00cc92;--background:#fff;--gutter:clamp(16px,4vw,32px)}*{box-sizing:border-box}body{margin:0}.issue-notice{display:flex;align-items:center;justify-content:center;gap:12px;padding:12px var(--gutter);min-height:48px;background:color-mix(in srgb,var(--sc-green) 9%,var(--background))}.dark{--background:#09090b}</style><div class=issue-notice id=light>Light</div><div class='issue-notice dark' id=dark>Dark</div>");
+        let scope = CacheScope::new("local:srgb", "local:srgb", "approved").unwrap();
+        let mut cache = AuthorSheetCache::default();
+        for (width, gutter) in [(360, 16), (411, 16), (620, 25), (1000, 32)] {
+            let viewport = MediaViewport { width, height: 587 };
+            let reference = compute_with_viewport(&doc, &[], Limits::default(), viewport).unwrap();
+            let options = || CacheOptions { limits: Limits::default(), viewport: Some(viewport), cancel: None };
+            let _ = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            let cached = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            let literal_doc = document(&format!("<style>*{{box-sizing:border-box}}body{{margin:0}}.issue-notice{{display:flex;align-items:center;justify-content:center;gap:12px;padding:12px {gutter}px;min-height:48px;background:#e8faf5}}.dark{{background:#081b17}}</style><div class=issue-notice id=light>Light</div><div class='issue-notice dark' id=dark>Dark</div>"));
+            let literal = compute_with_viewport(&literal_doc, &[], Limits::default(), viewport).unwrap();
+            let v = layout::Viewport { width, height: 587 };
+            let oracle = layout::layout(&literal_doc, &literal, v, layout::Limits::default()).unwrap();
+            for style in [&reference, &cached] {
+                assert_eq!(style.get(id(&doc, "light"), Property::BackgroundColor), Some("#e8faf5ff"));
+                assert_eq!(style.get(id(&doc, "dark"), Property::BackgroundColor), Some("#081b17ff"));
+                let list = layout::layout(&doc, style, v, layout::Limits::default()).unwrap();
+                for (name, color) in [("light", layout::Color(232,250,245,255)), ("dark", layout::Color(8,27,23,255))] {
+                    let fill = |list: &layout::DisplayList, node: NodeId| {
+                        list.commands().iter().find(|c| c.node == node && c.kind == layout::DrawKind::Fill(color)).unwrap().rect
+                    };
+                    let r = fill(&list, id(&doc, name));
+                    assert_eq!(r, fill(&oracle, id(&literal_doc, name)));
+                    assert_eq!((r.x, r.width), (0, width));
+                    assert!(r.height >= 48);
+                    let text = list.commands().iter().find(|c| matches!(c.kind, layout::DrawKind::Text {content,..} if list.text(content).is_some_and(|s| s.eq_ignore_ascii_case(name)))).unwrap();
+                    assert!(text.rect.x >= gutter as i32);
+                }
+            }
+            let limited = Limits { max_match_work: reference.stats().match_work - 1, ..Limits::default() };
+            assert!(matches!(compute_with_viewport(&doc, &[], limited, viewport), Err(Error::Limit("selector/cascade work"))));
+        }
+        assert_eq!(cache.stats().hits, 4);
+    }
+
+    #[test]
+    fn srgb_mix_premultiplied_endpoints_and_prior_unsupported_behaviors() {
+        assert_eq!(mixed_srgb("#ff000080", "#0000ff40", 50).as_deref(), Some("#aa005560"));
+        assert_eq!(mixed_srgb("#123", "#abc", 33).as_deref(), Some("#78899aff"));
+        assert_eq!(mixed_srgb("#ff000080", "#0000ff40", 0).as_deref(), Some("#0000ff40"));
+        assert_eq!(mixed_srgb("#ff000080", "#0000ff40", 100).as_deref(), Some("#ff000080"));
+        assert_eq!(mixed_srgb("#ff000001", "#00000000", 1).as_deref(), Some("#00000000"));
+        assert!(mixed_srgb("#123", "#fff", 101).is_none());
+        let doc = document("<style>:root{--First:#ff000080;--Second:#0000ff40;--loop:color-mix(in srgb,var(--loop) 50%,#fff);--wrong:url(secret);--mix:color-mix(in srgb,var(--First) 50%,var(--Second))}#a{background:var(--mix)}#b{background:color-mix(in srgb,#fff 0%,var(--Second))}#c{background:var(--loop,red)}#d{background-color:blue;background-color:color-mix(in srgb,#123 50%,var(--absent))}#e{background-color:blue;background-color:color-mix(in srgb,#123 50%,var(--wrong))}#f{background:blue;background:color-mix(in oklab,#123 50%,#abc)}#g{background:blue;background:color-mix(in srgb,#123 50%,url(secret))}#h{background:blue;background:color-mix(in srgb,#123 50%,#abc 20%)}#i{background:blue;background:color-mix(in srgb,#123 101%,#abc)}#j{background:blue;background:color-mix(in srgb,#123 50%,var(--Second,#fff))}#k{background:color-mix(in srgb,#123 50%,#abc);background-color:green!important}#l{background:blue;background:linear-gradient(red,color-mix(in srgb,#123 50%,#abc))}</style><p id=a>A</p><p id=b>B</p><p id=c>C</p><p id=d>D</p><p id=e>E</p><p id=f>F</p><p id=g>G</p><p id=h>H</p><p id=i>I</p><p id=j>J</p><p id=k>K</p><p id=l>L</p>");
+        let style = compute(&doc, &[], Limits::default()).unwrap();
+        for (name, value) in [
+            ("a", "#aa005560"), ("b", "#0000ff40"), ("c", "red"),
+            ("d", "transparent"), ("e", "transparent"), ("f", "blue"),
+            ("g", "blue"), ("h", "blue"), ("i", "blue"), ("j", "blue"),
+            ("k", "green"), ("l", "blue"),
+        ] {
+            assert_eq!(style.get(id(&doc, name), Property::BackgroundColor), Some(value), "{name}");
+        }
     }
 
     #[test]
