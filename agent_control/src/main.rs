@@ -232,6 +232,7 @@ fn run() -> Result<(), &'static str> {
     let mut start = None;
     let mut scopes = Scopes::default();
     let mut fixtures = Vec::new();
+    let mut semantic_tree = false;
     let mut view = Viewport {
         width: 800,
         height: 600,
@@ -288,6 +289,7 @@ fn run() -> Result<(), &'static str> {
             "--allow-scroll" => scopes.scroll = true,
             "--allow-viewport" => scopes.viewport = true,
             "--allow-navigation" => scopes.navigate = true,
+            "--allow-semantic-tree" => semantic_tree = true,
             "--webmcp-fixture" => {
                 if fixtures.len() >= 8 {
                     return Err("fixture limit");
@@ -296,7 +298,7 @@ fn run() -> Result<(), &'static str> {
             }
             _ => {
                 return Err(
-                    "usage: space-browser-agent-control --page ID=FILE --start ID [--viewport WIDTHxHEIGHT] [--allow-scroll] [--allow-viewport] [--allow-navigation] [--webmcp-fixture PAGE]",
+                    "usage: space-browser-agent-control --page ID=FILE --start ID [--viewport WIDTHxHEIGHT] [--allow-scroll] [--allow-viewport] [--allow-navigation] [--allow-semantic-tree] [--webmcp-fixture PAGE]",
                 );
             }
         }
@@ -307,6 +309,9 @@ fn run() -> Result<(), &'static str> {
         view,
         scopes,
     )?;
+    if semantic_tree {
+        session.enable_semantic_tree();
+    }
     for page in fixtures {
         session.enable_webmcp_fixture(&page, "Local fixture note".into())?;
     }
