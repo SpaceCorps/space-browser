@@ -709,16 +709,116 @@ enum VarExpr {
         name: String,
         fallback: Option<Box<VarExpr>>,
     },
+    TransparentMix {
+        input: MixInput,
+        percent: u8,
+    },
     Invalid,
+}
+#[derive(Clone)]
+enum MixInput {
+    Hex(String),
+    Ref(String),
 }
 struct ParsedVar {
     expr: Arc<VarExpr>,
     refs: Vec<String>,
 }
+fn is_transparent_mix(t: &[Token]) -> bool {
+    t.first()
+        .and_then(syntax::ident)
+        .is_some_and(|s| s.eq_ignore_ascii_case("color-mix"))
+        && t.get(1)
+            .is_some_and(|next| next.kind == Kind::Lparen && t[0].end == next.start)
+}
+// One hex color or one exact var(--name), an explicit integer percentage,
+// and transparent as the second color. No general color-space conversion,
+// nested color functions, contextual colors, or arbitrary token concatenation.
+fn transparent_mix_expr(raw: &str, t: &[Token]) -> Option<VarExpr> {
+    let t = syntax::trim(t);
+    if t.len() > 32 || !is_transparent_mix(t) || t.last()?.kind != Kind::Rparen {
+        return None;
+    }
+    let mut parts = t[2..t.len() - 1].split(|tok| tok.kind == Kind::Comma);
+    let space = syntax::trim(parts.next()?);
+    let stop = syntax::trim(parts.next()?);
+    let transparent = syntax::trim(parts.next()?);
+    if parts.next().is_some() || transparent.len() != 1
+        || !syntax::ident(&transparent[0]).is_some_and(|s| s.eq_ignore_ascii_case("transparent"))
+    {
+        return None;
+    }
+    let mut space = space.iter().filter(|tok| !syntax::space(tok));
+    if !space.next().and_then(syntax::ident).is_some_and(|s| s.eq_ignore_ascii_case("in"))
+        || !space.next().and_then(syntax::ident).is_some_and(|s| {
+            s.eq_ignore_ascii_case("oklab") || s.eq_ignore_ascii_case("srgb")
+        })
+        || space.next().is_some()
+    {
+        return None;
+    }
+    let percent_token = stop.last()?;
+    if percent_token.kind != Kind::Percentage || stop.len() < 3
+        || !syntax::space(&stop[stop.len() - 2])
+    {
+        return None;
+    }
+    let digits = raw.get(percent_token.start..percent_token.end)?.strip_suffix('%')?;
+    if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let percent = digits.parse::<u8>().ok().filter(|p| *p <= 100)?;
+    let color = syntax::trim(&stop[..stop.len() - 1]);
+    let input = match color {
+        [Token { kind: Kind::Hash(hex, _), .. }]
+            if matches!(hex.len(), 3 | 4 | 6 | 8)
+                && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            MixInput::Hex(format!("#{hex}"))
+        }
+        t if is_var(t, 0) && t.last().is_some_and(|tok| tok.kind == Kind::Rparen) => {
+            let name = syntax::trim(&t[2..t.len() - 1]);
+            if name.len() != 1 {
+                return None;
+            }
+            MixInput::Ref(syntax::ident(&name[0]).filter(|name| custom_name(name))?.to_owned())
+        }
+        _ => return None,
+    };
+    Some(VarExpr::TransparentMix { input, percent })
+}
+fn mixed_hex(value: &str, percent: u8) -> Option<String> {
+    let hex = value.strip_prefix('#')?;
+    if !matches!(hex.len(), 3 | 4 | 6 | 8)
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let short = hex.len() <= 4;
+    let channel = |i: usize| {
+        if short {
+            u8::from_str_radix(hex.get(i..i + 1)?, 16).ok().map(|n| n * 17)
+        } else {
+            u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()
+        }
+    };
+    let (r, g, b) = (channel(0)?, channel(1)?, channel(2)?);
+    let alpha = if matches!(hex.len(), 4 | 8) { channel(3)? } else { 255 };
+    // Premultiplied one-color/transparent interpolation retains the source
+    // chromatic coordinates in either accepted interpolation space.
+    let alpha = (u16::from(alpha) * u16::from(percent) + 50) / 100;
+    if alpha == 0 {
+        return Some("#00000000".into());
+    }
+    Some(format!("#{r:02x}{g:02x}{b:02x}{alpha:02x}"))
+}
 fn var_expr(raw: &str, t: &[Token], depth: u8) -> VarExpr {
     let t = syntax::trim(t);
     if depth > MAX_VAR_DEPTH {
         return VarExpr::Invalid;
+    }
+    if let Some(expr) = transparent_mix_expr(raw, t) {
+        return expr;
     }
     if !contains_var(t) {
         return VarExpr::Literal(canonical(raw, t));
@@ -951,6 +1051,43 @@ fn segment(
             pool,
             b,
         );
+    }
+    let mix_properties: &[Property] = match name.as_str() {
+        "color" => &[Color],
+        "background" | "background-color" => &[BackgroundColor],
+        "border-color" => &[BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor],
+        "border-top-color" => &[BorderTopColor],
+        "border-right-color" => &[BorderRightColor],
+        "border-bottom-color" => &[BorderBottomColor],
+        "border-left-color" => &[BorderLeftColor],
+        _ => &[],
+    };
+    if !mix_properties.is_empty() && is_transparent_mix(value) {
+        b.work(value.len())?;
+        if transparent_mix_expr(s, value).is_some() {
+            for &p in mix_properties {
+                add_variable_decl(out, DeclarationKey::Deferred(p), &raw, important, pool, b)?;
+            }
+            if name == "background" {
+                add_decl(out, BackgroundImage, "none", important, pool, b)?;
+                add_decl(out, BackgroundClip, "border-box", important, pool, b)?;
+            }
+            return Ok(());
+        }
+        // Unmodeled mixtures retain the prior literal/deferred behavior.
+    }
+    // A single whole var in border-color is one color expression, not
+    // arbitrary four-value or compound border shorthand substitution.
+    if name == "border-color" && contains_var(value) {
+        b.work(value.len().saturating_mul(usize::from(MAX_VAR_DEPTH) + 1))?;
+        if !valid_var_calls(value) || !matches!(var_expr(s, value, 0), VarExpr::Ref { .. }) {
+            b.stats.ignored_declarations += 1;
+            return Ok(());
+        }
+        for &p in mix_properties {
+            add_variable_decl(out, DeclarationKey::Deferred(p), &raw, important, pool, b)?;
+        }
+        return Ok(());
     }
     if contains_var(value)
         && let Some(p) = Property::from_name(&name)
@@ -2033,6 +2170,28 @@ impl VariableResolver<'_> {
                 b.work(value.len())?;
                 Ok(Some(value.clone()))
             }
+            VarExpr::TransparentMix { input, percent } => {
+                let value = match input {
+                    MixInput::Hex(hex) => {
+                        b.work(hex.len())?;
+                        Some(hex.clone())
+                    }
+                    MixInput::Ref(name) => {
+                        b.work(name.len() + 1)?;
+                        if let Some(&key) = self.pool.index.get(name.as_str()) {
+                            self.resolve(key, depth + 1, b)?
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(value) = value {
+                    b.work(value.len() + 9)?;
+                    Ok(mixed_hex(&value, *percent))
+                } else {
+                    Ok(None)
+                }
+            }
             VarExpr::Ref { name, fallback } => {
                 let value = if let Some(&key) = self.pool.index.get(name.as_str()) {
                     self.resolve(key, depth + 1, b)?
@@ -2937,5 +3096,63 @@ impl AuthorSheetCache {
             },
         });
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod transparent_mix_tests {
+    use super::*;
+    use crate::{html, layout};
+
+    fn document(source: &str) -> Document {
+        html::parse(source.as_bytes(), html::Limits::default(), html::ScanMode::Scalar).unwrap()
+    }
+
+    fn id(doc: &Document, name: &str) -> NodeId {
+        let index = doc.nodes().iter().position(|node| {
+            matches!(&node.kind, NodeKind::Element { attributes, .. }
+                if attributes.iter().any(|a| a.name == "id" && a.value == name))
+        }).unwrap();
+        NodeId::from_index(index as u32).unwrap()
+    }
+
+    #[test]
+    fn actual_transparent_tokens_reach_painted_border_and_fill_with_cache_parity() {
+        let doc = document("<style>:root{--foreground:#09090b;--green:#00cc92;--line:color-mix(in oklab,var(--foreground) 11%,transparent)}body{margin:0}.box{width:120px;height:40px;border:1px solid red;border-color:var(--line);background:color-mix(in oklab,var(--green) 14%,transparent)}.fixed{background:color-mix(in srgb,#102030 82%,transparent)}</style><div class=box id=box>Box</div><div class=fixed id=fixed>Fixed</div>");
+        let scope = CacheScope::new("local:mix", "local:mix", "approved").unwrap();
+        let mut cache = AuthorSheetCache::default();
+        for width in [411, 620, 731] {
+            let viewport = MediaViewport { width, height: 587 };
+            let reference = compute_with_viewport(&doc, &[], Limits::default(), viewport).unwrap();
+            let options = || CacheOptions { limits: Limits::default(), viewport: Some(viewport), cancel: None };
+            let _ = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            let cached = cache.compute_with_options(&scope, &doc, &[], options()).unwrap();
+            for style in [&reference, &cached] {
+                let box_id = id(&doc, "box");
+                for p in [Property::BorderTopColor, Property::BorderRightColor, Property::BorderBottomColor, Property::BorderLeftColor] {
+                    assert_eq!(style.get(box_id, p), Some("#09090b1c"));
+                }
+                assert_eq!(style.get(box_id, Property::BackgroundColor), Some("#00cc9224"));
+                assert_eq!(style.get(id(&doc, "fixed"), Property::BackgroundColor), Some("#102030d1"));
+                let list = layout::layout(&doc, style, layout::Viewport { width, height: 587 }, layout::Limits::default()).unwrap();
+                for color in [layout::Color(9, 9, 11, 28), layout::Color(0, 204, 146, 36)] {
+                    assert!(list.commands().iter().any(|c| c.node == box_id && c.kind == layout::DrawKind::Fill(color)));
+                }
+            }
+        }
+        assert_eq!(cache.stats().hits, 3);
+    }
+
+    #[test]
+    fn transparent_mix_alpha_endpoints_cycles_and_prior_unsupported_behavior() {
+        let doc = document("<style>:root{--Base:#10203080;--loop:color-mix(in oklab,var(--loop) 50%,transparent);--missing:color-mix(in srgb,var(--absent) 50%,transparent)}#a{background:color-mix(in oklab,var(--Base) 50%,transparent)}#b{background:color-mix(in oklab,#123 0%,transparent)}#c{background:color-mix(in srgb,#1234 100%,transparent)}#d{background:var(--loop,red)}#e{background:var(--missing,blue)}#f{background:blue;background:color-mix(in oklab,#123 50%,red)}#g{background:blue;background:color-mix(in srgb,#123 101%,transparent)}#h{background:blue;background:color-mix(in srgb,url(secret) 50%,transparent)}#i{background-color:blue;background-color:color-mix(in srgb,var(--unknown) 50%,transparent)}#j{background:blue;background:color-mix(in srgb,var(Bad) 50%,transparent)}#k{background:blue;background:color-mix(in srgb,var(--Base,#fff) 50%,transparent)}</style><p id=a>A</p><p id=b>B</p><p id=c>C</p><p id=d>D</p><p id=e>E</p><p id=f>F</p><p id=g>G</p><p id=h>H</p><p id=i>I</p><p id=j>J</p><p id=k>K</p>");
+        let style = compute(&doc, &[], Limits::default()).unwrap();
+        for (name, value) in [
+            ("a", "#10203040"), ("b", "#00000000"), ("c", "#11223344"),
+            ("d", "red"), ("e", "blue"), ("f", "blue"), ("g", "blue"),
+            ("h", "blue"), ("i", "transparent"), ("j", "blue"), ("k", "blue"),
+        ] {
+            assert_eq!(style.get(id(&doc, name), Property::BackgroundColor), Some(value), "{name}");
+        }
     }
 }
