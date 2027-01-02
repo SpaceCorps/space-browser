@@ -2498,7 +2498,9 @@ impl Engine<'_> {
     // Complex auto-sized subtrees fall back to normal flow rather than inventing
     // an equal distribution and calling it Flexbox.
     fn simple_intrinsic(&mut self, text: &str, style: TextStyle) -> Result<Option<u32>, Error> {
-        Ok(self.collapsed_intrinsic(text, style)?.map(|(_, width)| width))
+        Ok(self
+            .collapsed_intrinsic(text, style)?
+            .map(|(_, width)| width))
     }
     fn collapsed_intrinsic(
         &mut self,
