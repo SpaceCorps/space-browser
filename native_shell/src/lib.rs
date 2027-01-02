@@ -1533,7 +1533,7 @@ mod remote_link_tests {
         let serve = tokio::spawn(async move {
             let mut paths = std::collections::BTreeSet::new();
             let mut linked_css = String::from(
-                "@import url('/never.css');p{color:green;font-size:12px}img{width:40px;height:40px}@media (width <= 600px){p{font-size:clamp(16px,5vw,36px)}}@media (width <= 300px){",
+                "@import url('/never.css');p{color:green;font-size:12px}img{width:40px;height:40px}@media (width <= 600px){p{font-size:clamp(16px,5vw,36px)}img{width:80px;height:40px;object-fit:contain;object-position:top left}}@media (width <= 300px){",
             );
             // Below 300 CSS px, matching these rules exceeds the existing
             // remote rule cap. Inactive block remains small and inert otherwise.
@@ -1628,6 +1628,36 @@ mod remote_link_tests {
         assert_eq!(b.applied_stylesheets(), 1);
         assert_eq!(std::ptr::from_ref(b.document()), doc);
         assert!(Arc::ptr_eq(&decoded, &b.page.images[&image_node]));
+        // The same committed image now uses the linked stylesheet's bounded
+        // fit metadata. Verify the actual native painter, not a geometry proxy.
+        let image_command = b
+            .display()
+            .visible(b.scroll())
+            .find(|v| {
+                v.command.node == image_node
+                    && matches!(v.command.kind, DrawKind::ImagePlaceholder { .. })
+            })
+            .unwrap();
+        let DrawKind::ImagePlaceholder { fit, position, .. } = image_command.command.kind else {
+            unreachable!()
+        };
+        assert_eq!(fit, space_browser::image_fit::Fit::Contain);
+        assert_eq!(
+            position,
+            space_browser::image_fit::Position::parse("top left").unwrap()
+        );
+        let rect = b.geometry().content_pixels(image_command.viewport_rect);
+        assert_eq!((rect.width, rect.height), (80, 40));
+        let mut frame = Canvas::new(b.geometry().size).unwrap();
+        painter.paint(&b, &mut frame).unwrap();
+        assert_eq!(
+            frame.pixel(rect.x as u32 + 10, rect.y as u32 + 10),
+            Some(0xff0000)
+        );
+        assert_eq!(
+            frame.pixel(rect.x as u32 + 60, rect.y as u32 + 10),
+            Some(0xffffff)
+        );
         b.set_zoom(200).unwrap();
         assert_eq!(b.geometry().viewport.width, 205);
         assert_eq!(painted_font(&b, "Target"), 16);
