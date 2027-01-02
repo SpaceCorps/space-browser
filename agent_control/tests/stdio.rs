@@ -17,23 +17,33 @@ impl Pipe {
         Self::with_options(writes, fixture_tools, false)
     }
     fn with_options(writes: bool, fixture_tools: bool, semantic: bool) -> Self {
+        Self::spawn(
+            writes,
+            fixture_tools,
+            semantic,
+            if semantic {
+                "semantic.html"
+            } else {
+                "first.html"
+            },
+            "160x90",
+        )
+    }
+    fn spawn(
+        writes: bool,
+        fixture_tools: bool,
+        semantic: bool,
+        first: &str,
+        viewport: &str,
+    ) -> Self {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
         let mut command = Command::new(env!("CARGO_BIN_EXE_space-browser-agent-control"));
         command
             .arg("--page")
-            .arg(format!(
-                "first={}",
-                fixture
-                    .join(if semantic {
-                        "semantic.html"
-                    } else {
-                        "first.html"
-                    })
-                    .display()
-            ))
+            .arg(format!("first={}", fixture.join(first).display()))
             .arg("--page")
             .arg(format!("second={}", fixture.join("second.html").display()))
-            .args(["--start", "first", "--viewport", "160x90"]);
+            .args(["--start", "first", "--viewport", viewport]);
         if writes {
             command.args(["--allow-scroll", "--allow-viewport", "--allow-navigation"]);
         }
@@ -475,4 +485,101 @@ fn actual_semantic_mcp_opt_in_pages_real_roles_and_revokes_old_contexts() {
     );
     assert!(fresh.to_string().contains("Second fixture"));
     assert!(!fresh.to_string().contains("Semantic overview"));
+}
+
+#[test]
+fn actual_responsive_viewport_recomputes_paint_and_semantics_atomically() {
+    let mut p = Pipe::spawn(true, false, true, "responsive.html", "411x587");
+    let small = p.info()["context"].clone();
+    let read = |p: &mut Pipe, context: &Value| {
+        p.call(
+            "browser.visible_text",
+            json!({"context":context,"offset":0,"limit":128}),
+        )["structuredContent"]["rows"]
+            .clone()
+    };
+    let semantics = |p: &mut Pipe, context: &Value| {
+        p.call(
+            "browser.semantic_tree",
+            json!({"context":context,"offset":0,"limit":128}),
+        )["structuredContent"]["rows"]
+            .clone()
+    };
+    fn font(rows: &Value, text: &str) -> u64 {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["paint"]["text"] == text)
+            .unwrap()["paint"]["font_px"]
+            .as_u64()
+            .unwrap()
+    }
+    fn heading_bounds(rows: &Value) -> Value {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["role"] == "heading" && r["name"] == "Responsive title")
+            .unwrap()["bounds"]
+            .clone()
+    }
+    let small_paint = read(&mut p, &small);
+    let small_sem = semantics(&mut p, &small);
+    assert_eq!(font(&small_paint, "Responsive title"), 21);
+    assert_eq!(font(&small_paint, "Responsive paragraph"), 12);
+    let no_op = p.call(
+        "browser.set_viewport",
+        json!({"context":small,"width":411,"height":587}),
+    );
+    assert_eq!(no_op["structuredContent"]["context"], small);
+    assert_eq!(semantics(&mut p, &small), small_sem);
+    let wide = p.call(
+        "browser.set_viewport",
+        json!({"context":small,"width":731,"height":587}),
+    )["structuredContent"]["context"]
+        .clone();
+    assert_ne!(small, wide);
+    assert_eq!(
+        p.call(
+            "browser.semantic_tree",
+            json!({"context":small,"offset":0,"limit":4})
+        )["isError"],
+        true
+    );
+    let wide_paint = read(&mut p, &wide);
+    let wide_sem = semantics(&mut p, &wide);
+    assert_eq!(font(&wide_paint, "Responsive title"), 37);
+    assert_eq!(font(&wide_paint, "Responsive paragraph"), 22);
+    assert!(
+        heading_bounds(&wide_sem)["height"].as_u64().unwrap()
+            > heading_bounds(&small_sem)["height"].as_u64().unwrap()
+    );
+    // Wide media activates two finite 600k boxes, exceeding the existing page
+    // extent limit. A failed relayout must retain old style, paint and context.
+    for requested in [1000, 2049] {
+        assert_eq!(
+            p.call(
+                "browser.set_viewport",
+                json!({"context":wide,"width":requested,"height":587})
+            )["isError"],
+            true
+        );
+        assert_eq!(p.info()["context"], wide);
+        assert_eq!(read(&mut p, &wide), wide_paint);
+        assert_eq!(semantics(&mut p, &wide), wide_sem);
+    }
+    let revisit = p.call(
+        "browser.set_viewport",
+        json!({"context":wide,"width":411,"height":587}),
+    )["structuredContent"]["context"]
+        .clone();
+    assert_ne!(small, revisit);
+    assert_eq!(read(&mut p, &revisit), small_paint);
+    assert_eq!(semantics(&mut p, &revisit), small_sem);
+    assert_eq!(
+        p.call(
+            "browser.semantic_tree",
+            json!({"context":wide,"offset":0,"limit":4})
+        )["isError"],
+        true
+    );
 }

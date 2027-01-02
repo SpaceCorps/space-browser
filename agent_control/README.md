@@ -34,11 +34,13 @@ The executable also supports the 2025-11-25 `initialize`/`notifications/initiali
 | `browser.hit_test` | Topmost painted item at viewport coordinate, not dispatch of a click. |
 | `browser.svg_preview` | Escaped SVG preview only, not a raster screenshot. |
 | `browser.scroll` | Only with `--allow-scroll`; clamped actual scroll. |
-| `browser.set_viewport` | Only with `--allow-viewport`; real relayout. |
+| `browser.set_viewport` | Only with `--allow-viewport`; evaluates author screen media and supported responsive length expressions, then atomically commits actual style and layout at the requested CSS viewport. |
 | `browser.navigate` | Only with `--allow-navigation`; switches to a preloaded approved page ID, not arbitrary URL/path. |
 | `browser.activate_local_link` | Only with `--allow-navigation`; resolves an actual topmost paint hit to an ancestor anchor with an exact `local:PAGE_ID` target, then checks the approved page list and changes document generation. No generic click dispatch or remote navigation. |
 
 Limits: max 8 approved pages, 2 MiB per file/8 MiB total, read once at startup; 40k DOM/draw nodes, parser/cascade/layout work/arena bounds, 2048×2048 viewport, 128 returned rows, capped text snippets, 256-byte selectors, 64 KiB input lines (oversized input drained/rejected), 512 KiB serialized response, 80 KiB SVG. Duplicate JSON object keys rejected, including nested duplicates. Malformed input does not terminate the process unless I/O fails. Tool errors do not fake a successful action. No requests are issued for notifications, so a tool call without request ID cannot mutate state.
+
+The local session now applies actual viewport-dependent author CSS on initial render, navigation and authorized viewport changes. A per-current-document author-sheet cache retains at most two exact viewport/scope/source entries (2 MiB policy retention cap), never a final StyleTable from another view. Failed admission falls back to the original bounded reference cascade. A resize stages style and display together; a failed style/layout leaves the committed view, scroll, revision and semantic snapshot unchanged. An unchanged viewport is a no-op. On a changed viewport the host clamps scroll, increments the existing view revision and discards semantic snapshots. Navigation starts a fresh document cache; no network, resource fetch or GUI change.
 
 ## Semantic inspection (explicit operator opt-in)
 

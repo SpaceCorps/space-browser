@@ -2600,15 +2600,23 @@ struct Prepared {
 struct CacheEntry {
     scope: CacheScope,
     limits: Limits,
+    viewport: Option<MediaViewport>,
     sources: Vec<SourceOwned>,
     source_bytes: usize,
     weight: usize,
     prepared: Prepared,
 }
 impl CacheEntry {
-    fn matches(&self, scope: &CacheScope, limits: Limits, scan: &Scan<'_>) -> bool {
+    fn matches(
+        &self,
+        scope: &CacheScope,
+        limits: Limits,
+        viewport: Option<MediaViewport>,
+        scan: &Scan<'_>,
+    ) -> bool {
         self.scope == *scope
             && self.limits == limits
+            && self.viewport == viewport
             && self.source_bytes == scan.bytes
             && self.sources.len() == scan.sources.len()
             && self
@@ -2667,6 +2675,15 @@ fn retained_cost(
         .saturating_add(pool.values.capacity().saturating_mul(size_of::<Arc<str>>()))
         .saturating_add(pool.index.len().saturating_mul(128))
 }
+/// Explicit context for a cache request. A context-free sheet cannot satisfy a
+/// viewport-aware request, even with identical author bytes and scope.
+#[derive(Clone, Copy)]
+pub struct CacheOptions<'a> {
+    pub limits: Limits,
+    pub viewport: Option<MediaViewport>,
+    pub cancel: Option<&'a CancelToken>,
+}
+
 /// Bounded, opt-in, per-host in-memory LRU of the actual indexed author sheet
 /// and interned values. Exact ordered raw source and scope identity, no global
 /// sharing; inline style, DOM matching, inheritance and final intern table
@@ -2743,19 +2760,56 @@ impl AuthorSheetCache {
         limits: Limits,
         cancel: Option<&CancelToken>,
     ) -> Result<StyleTable, Error> {
+        self.compute_linked_with_options(
+            scope,
+            doc,
+            linked,
+            extra,
+            CacheOptions {
+                limits,
+                viewport: None,
+                cancel,
+            },
+        )
+    }
+    pub fn compute_with_options(
+        &mut self,
+        scope: &CacheScope,
+        doc: &Document,
+        extra: &[&str],
+        options: CacheOptions<'_>,
+    ) -> Result<StyleTable, Error> {
+        self.compute_linked_with_options(scope, doc, &[], extra, options)
+    }
+    pub fn compute_linked_with_options(
+        &mut self,
+        scope: &CacheScope,
+        doc: &Document,
+        linked: &[LinkedStylesheet<'_>],
+        extra: &[&str],
+        options: CacheOptions<'_>,
+    ) -> Result<StyleTable, Error> {
+        let CacheOptions {
+            limits,
+            viewport,
+            cancel,
+        } = options;
         validate_linked(doc, linked)?;
+        if viewport.is_some_and(|v| !v.valid()) {
+            return Err(Error::InvalidLimits);
+        }
         let scan = match scan_sources(doc, linked, extra, limits, self.limits, cancel) {
             Ok(Some(scan)) => scan,
             Ok(None) | Err(Error::Limit(_)) => {
                 self.stats.bypasses = self.stats.bypasses.saturating_add(1);
-                return compute_internal(doc, linked, extra, limits, cancel, None);
+                return compute_internal(doc, linked, extra, limits, cancel, viewport);
             }
             Err(e) => return Err(e),
         };
         if let Some(index) = self
             .entries
             .iter()
-            .position(|e| e.matches(scope, limits, &scan))
+            .position(|e| e.matches(scope, limits, viewport, &scan))
         {
             let entry = self.entries.remove(index).expect("located CSS cache entry");
             self.stats.hits = self.stats.hits.saturating_add(1);
@@ -2764,6 +2818,7 @@ impl AuthorSheetCache {
                 .reused_source_bytes
                 .saturating_add(scan.bytes as u64);
             let mut budget = scan.budget;
+            budget.viewport = viewport;
             let scan_work = budget.stats.match_work;
             let skipped = budget.stats.skipped_style_elements;
             budget.stats = entry.prepared.parse_stats;
@@ -2782,7 +2837,7 @@ impl AuthorSheetCache {
             return result;
         }
         self.stats.misses = self.stats.misses.saturating_add(1);
-        let (sheet, pool, budget) = prepare(doc, linked, extra, limits, cancel, None)?;
+        let (sheet, pool, budget) = prepare(doc, linked, extra, limits, cancel, viewport)?;
         self.stats.parsed_source_bytes = self
             .stats
             .parsed_source_bytes
@@ -2819,6 +2874,7 @@ impl AuthorSheetCache {
         self.insert(CacheEntry {
             scope: scope.clone(),
             limits,
+            viewport,
             sources,
             source_bytes: scan.bytes,
             weight,
