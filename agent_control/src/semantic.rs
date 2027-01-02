@@ -75,6 +75,15 @@ pub(super) fn page(snapshot: &Snapshot, offset: usize, limit: usize) -> Result<P
         next: (end < nodes.len()).then_some(end),
     })
 }
+/// Return exactly the same projection as a paged row, not a second DOM
+/// inspection path. Hidden, omitted and nonexistent IDs all return None.
+pub(super) fn by_id(snapshot: &Snapshot, id: u32) -> Result<Option<Value>, &'static str> {
+    let nodes = snapshot.nodes();
+    if nodes.len() > MAX_NODES {
+        return Err("semantic snapshot bounds");
+    }
+    Ok(nodes.iter().find(|n| n.id.index() == id).map(row))
+}
 fn role_name(role: Role) -> &'static str {
     match role {
         Role::Document => "document",
