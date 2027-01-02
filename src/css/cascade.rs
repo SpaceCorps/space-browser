@@ -105,6 +105,7 @@ properties! {
     ObjectPosition:"object-position","50% 50%",false;
     BorderRadius:"border-radius","0px",false;
     TextTransform:"text-transform","none",true;
+    ListStyleType:"list-style-type","disc",true;
 }
 const COUNT: usize = Property::ALL.len();
 type Style = [u32; COUNT];
@@ -438,6 +439,7 @@ fn allowed(p: Property, s: &str) -> bool {
         ),
         LetterSpacing | WordSpacing => s == "normal" || length(s, true, false, false),
         TextTransform => matches!(s, "none" | "uppercase" | "lowercase"),
+        ListStyleType => matches!(s, "none" | "disc" | "decimal"),
         TextDecorationLine => {
             s == "none"
                 || (!s.is_empty()
@@ -1062,6 +1064,16 @@ fn segment(
         }
         return Ok(());
     }
+    if name == "list-style" {
+        // Only a supported single marker type (or CSS-wide keyword) is
+        // modeled. Position, images and compound shorthand remain inert.
+        if allowed(ListStyleType, &lower) {
+            add_decl(out, ListStyleType, &lower, important, pool, b)?;
+        } else {
+            b.stats.ignored_declarations += 1;
+        }
+        return Ok(());
+    }
     if name == "background" {
         // Supported single-component background shorthands reset every
         // modeled member. This does not implement other background images,
@@ -1639,6 +1651,8 @@ fn ua_value(tag: &str, p: Property, anchor: bool) -> Option<&'static str> {
         ("body", MarginTop | MarginRight | MarginBottom | MarginLeft) => Some("8px"),
         ("p" | "ul" | "ol" | "dl" | "pre" | "blockquote", MarginTop | MarginBottom) => Some("1em"),
         ("ul" | "ol", PaddingLeft) => Some("40px"),
+        ("ol", ListStyleType) => Some("decimal"),
+        ("ul" | "menu", ListStyleType) => Some("disc"),
         ("dd" | "blockquote", MarginLeft) => Some("40px"),
         ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", MarginTop | MarginBottom) => Some("0.67em"),
         ("h1", FontSize) => Some("2em"),
