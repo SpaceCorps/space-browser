@@ -1356,3 +1356,104 @@ fn case_projection_measures_actual_text_in_inline_flex_and_gradient_flow() {
         .unwrap();
     assert_eq!(glow.rect.width, 48);
 }
+
+
+#[test]
+fn actual_list_style_none_suppresses_directory_and_footer_grid_markers() {
+    struct Width;
+    impl layout::TextMeasure for Width {
+        fn width(&self, text: &str, _: u32) -> Result<u32, Error> {
+            Ok(text.chars().count() as u32 * 7)
+        }
+    }
+    let source = "<style>.dir{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,1fr)}@media(max-width:620px){.dir{grid-template-columns:1fr}}.foot ul{list-style:none;margin:0;padding:0;display:grid;gap:9px}h3{margin:0}li{margin:0}</style><body style='margin:0'><ul class=dir><li style='background:red'><h3>Tool</h3></li><li style='background:blue'><h3>Other</h3></li></ul><div class=foot><ul><li><a href='/guide'>Guide</a></li></ul></div></body>";
+    // Existing markerless block-item behavior is the geometry oracle.
+    let control = source
+        .replace("list-style:none", "list-style:disc")
+        .replace("li{margin:0}", "li{margin:0;display:block}");
+    let doc = parse(source);
+    let control_doc = parse(&control);
+    for width in [411, 800] {
+        let viewport = vp(width, 587);
+        let style = |doc: &Document| {
+            space_browser::css::compute_linked_with_viewport(
+                doc,
+                &[],
+                space_browser::css::Limits::default(),
+                space_browser::css::MediaViewport { width, height: 587 },
+            )
+            .unwrap()
+        };
+        let styles = style(&doc);
+        let control_styles = style(&control_doc);
+        for measured in [false, true] {
+            let paint = |doc: &Document, style: &space_browser::css::StyleTable| {
+                if measured {
+                    layout::layout_with_measurer(doc, style, viewport, Limits::default(), &Width)
+                } else {
+                    layout::layout(doc, style, viewport, Limits::default())
+                }
+                .unwrap()
+            };
+            let out = paint(&doc, &styles);
+            let expected = paint(&control_doc, &control_styles);
+            assert_eq!(out.commands(), expected.commands());
+            assert_eq!(out.page_size(), expected.page_size());
+            assert_eq!(text_runs(&out), text_runs(&expected));
+            let runs = text_runs(&out);
+            let painted = runs.iter().map(|(text, _)| *text).collect::<String>();
+            assert_eq!(painted, "ToolOtherGuide");
+            let fill = |color| {
+                out.commands()
+                    .iter()
+                    .find(|c| c.kind == DrawKind::Fill(color))
+                    .unwrap()
+                    .rect
+            };
+            let red = fill(Color(255, 0, 0, 255));
+            let blue = fill(Color(0, 0, 255, 255));
+            assert_eq!(runs.iter().find(|(t, _)| *t == "Tool").unwrap().1.y, red.y);
+            if width <= 620 {
+                assert_eq!(blue.x, red.x);
+                assert!(blue.y > red.y);
+            } else {
+                assert!(blue.x > red.x);
+                assert_eq!(blue.y, red.y);
+            }
+            let guide = runs.iter().find(|(t, _)| *t == "Guide").unwrap().1;
+            let hit = out.hit_test(Scroll::default(), guide.x, guide.y).unwrap();
+            assert_eq!(
+                doc.node(hit.command.node).unwrap().parent,
+                doc.first_element("a")
+            );
+        }
+    }
+}
+
+#[test]
+fn suppressed_list_markers_keep_ordinals_and_nested_author_overrides() {
+    let source = "<body style='margin:0'><ol><li>First</li><li style='list-style:none'>Muted<ul><li>Nested default</li></ul></li><li>Third</li></ol><ul style='list-style:none;list-style:square inside'><li>Suppressed</li><li style='list-style-type:decimal'>Second</li><li style='list-style-type:disc!important;list-style:none'>Explicit</li><li style='--marker:decimal;list-style-type:var(--marker)'>Fourth</li></ul><ol style='list-style:none'><li style='list-style-type:initial'>Initial</li></ol><ul><li>Default</li></ul></body>";
+    let (doc, out) = styled_layout(source);
+    // Markers are real paint commands owned by the li element, unlike the
+    // authored child text. A suppressed marker must not advance geometry.
+    let markers = out
+        .commands()
+        .iter()
+        .filter_map(|command| {
+            if !matches!(&doc.node(command.node)?.kind,
+                html::NodeKind::Element { name, .. } if name == "li")
+            {
+                return None;
+            }
+            match command.kind {
+                DrawKind::Text { content, .. } => out.text(content),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(markers, ["1.", "•", "3.", "2.", "•", "4.", "•", "•"]);
+    let doc = parse("<ol><li>One</li><li>Two</li></ol>");
+    let out = layout::layout(&doc, &Unstyled, vp(411, 587), Limits::default()).unwrap();
+    let joined = text_runs(&out).iter().map(|(text, _)| *text).collect::<String>();
+    assert!(joined.contains("1. One") && joined.contains("2. Two"));
+}

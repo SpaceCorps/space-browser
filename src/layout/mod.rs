@@ -3682,21 +3682,33 @@ impl Engine<'_> {
             s,
             self.out.commands.len(),
         );
-        // Basic list markers without scanning previous siblings (linear traversal).
+        // Basic in-flow markers, without scanning previous siblings. A
+        // suppressed marker never suppresses this actual list item's ordinal.
         if tag == "li" && self.get(id, "display").is_none_or(|d| d == "list-item") {
-            let ordered = self
-                .doc
-                .node(id)
-                .and_then(|n| n.parent)
-                .and_then(|p| self.doc.node(p))
-                .is_some_and(|n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "ol"));
             parent.list_index = parent.list_index.saturating_add(1);
-            let marker = if ordered {
-                format!("{}. ", parent.list_index)
-            } else {
-                "\u{2022} ".to_owned()
-            };
-            self.text(id, &marker, s, &mut inner)?;
+            let marker_type = self.get(id, "list-style-type");
+            if marker_type != Some("none") {
+                let ordered = match marker_type {
+                    Some("decimal") => true,
+                    Some("disc") => false,
+                    // Preserve the existing Unstyled/custom StyleSource
+                    // ordered-parent behavior when no modeled type is supplied.
+                    _ => self
+                        .doc
+                        .node(id)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| self.doc.node(p))
+                        .is_some_and(
+                            |n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "ol"),
+                        ),
+                };
+                let marker = if ordered {
+                    format!("{}. ", parent.list_index)
+                } else {
+                    "\u{2022} ".to_owned()
+                };
+                self.text(id, &marker, s, &mut inner)?;
+            }
         }
         let specified = self.len(id, "height", self.out.viewport.height, s.font);
         let min = self
