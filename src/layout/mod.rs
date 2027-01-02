@@ -761,6 +761,13 @@ struct FlexPlan {
     intrinsic_content: Option<u32>,
 }
 #[derive(Clone, Copy)]
+struct GridPlanItem {
+    node: NodeId,
+    row: usize,
+    x_offset: u32,
+    width: u32,
+}
+#[derive(Clone, Copy)]
 struct FlexPaint {
     start: usize,
     end: usize,
@@ -2627,7 +2634,7 @@ impl Engine<'_> {
         depth: usize,
         skip: &[NodeId],
     ) -> Result<bool, Error> {
-        use crate::css::grid::{Track, parse_columns};
+        use crate::css::grid::{MAX_COLUMNS, Track, auto_column_span, parse_columns};
         let Some(columns) = self
             .get(id, "grid-template-columns")
             .and_then(parse_columns)
@@ -2710,10 +2717,30 @@ impl Engine<'_> {
         if u64::from(full_width) + gaps > u64::from(self.limits.max_extent) {
             return Err(Error::Limit("grid track extent"));
         }
+        // Track offsets and ends exclude a trailing gap. The existing extent
+        // preflight above bounds the total, so a span includes only its
+        // internal column gaps and never constructs implicit tracks.
+        let mut starts = [0u32; MAX_COLUMNS];
+        let mut ends = [0u32; MAX_COLUMNS];
+        let mut track_end = 0u32;
+        for (i, &width) in widths.iter().enumerate() {
+            starts[i] = track_end;
+            track_end = track_end
+                .checked_add(width)
+                .ok_or(Error::Limit("grid track extent"))?;
+            ends[i] = track_end;
+            if i + 1 < widths.len() {
+                track_end = track_end
+                    .checked_add(column_gap)
+                    .ok_or(Error::Limit("grid track extent"))?;
+            }
+        }
         let mut plan = Vec::new();
         plan.try_reserve_exact(count)
             .map_err(|_| Error::Limit("grid plan allocation"))?;
         let mut previous_text = false;
+        let mut row = 0usize;
+        let mut column = 0usize;
         for child in self.doc.children(id) {
             if skip
                 .binary_search_by_key(&child.index(), |id| id.index())
@@ -2722,7 +2749,7 @@ impl Engine<'_> {
                 continue;
             }
             let node = self.doc.node(child).ok_or(Error::InvalidDom)?;
-            match &node.kind {
+            let (span, child_style) = match &node.kind {
                 NodeKind::Text(text) => {
                     if text.chars().all(css_space) {
                         continue;
@@ -2731,6 +2758,7 @@ impl Engine<'_> {
                         return Ok(false);
                     }
                     previous_text = true;
+                    (1, None)
                 }
                 NodeKind::Element { name, attributes } => {
                     if self.display(child, name) == Display::None
@@ -2744,14 +2772,9 @@ impl Engine<'_> {
                         || ["margin-top", "margin-right", "margin-bottom", "margin-left"]
                             .iter()
                             .any(|&p| self.get(child, p) == Some("auto"))
-                        || [
-                            "grid-row-start",
-                            "grid-row-end",
-                            "grid-column-start",
-                            "grid-column-end",
-                        ]
-                        .iter()
-                        .any(|&p| !matches!(self.get(child, p), None | Some("auto")))
+                        || ["grid-row-start", "grid-row-end"]
+                            .iter()
+                            .any(|&p| !matches!(self.get(child, p), None | Some("auto")))
                         || !matches!(self.get(child, "order"), None | Some("0"))
                         || !matches!(
                             self.get(child, "justify-self"),
@@ -2766,44 +2789,56 @@ impl Engine<'_> {
                     {
                         return Ok(false);
                     }
-                    let child_style = self.text_style(child, style);
-                    let width = widths[plan.len() % widths.len()];
-                    if self.len(child, "width", width, child_style.font).is_none()
-                        && self.get(child, "width").is_some_and(|v| v != "auto")
-                        || self
-                            .len(child, "height", self.out.viewport.height, child_style.font)
-                            .is_none()
-                            && self.get(child, "height").is_some_and(|v| v != "auto")
-                    {
+                    let Some(span) = auto_column_span(
+                        self.get(child, "grid-column-start"),
+                        self.get(child, "grid-column-end"),
+                        widths.len(),
+                    ) else {
                         return Ok(false);
-                    }
+                    };
                     previous_text = false;
+                    (span, Some(self.text_style(child, style)))
                 }
                 _ => continue,
+            };
+            // Row-major sparse placement: advance to the next row if the
+            // remaining explicit tracks cannot contain this complete item.
+            // There are at most count rows, with one preflight visit per item.
+            if column + span > widths.len() {
+                row += 1;
+                column = 0;
             }
-            plan.push(child);
+            let width = ends[column + span - 1] - starts[column];
+            if let Some(child_style) = child_style
+                && (self.len(child, "width", width, child_style.font).is_none()
+                    && self.get(child, "width").is_some_and(|v| v != "auto")
+                    || self
+                        .len(child, "height", self.out.viewport.height, child_style.font)
+                        .is_none()
+                        && self.get(child, "height").is_some_and(|v| v != "auto"))
+            {
+                return Ok(false);
+            }
+            plan.push(GridPlanItem {
+                node: child,
+                row,
+                x_offset: starts[column],
+                width,
+            });
+            column += span;
         }
         self.out.stats.visited_nodes += count;
         // Grid and flex share the existing cap for nested temporary item plans.
         self.active_flex_items += count;
-        let result = self.paint_grid_plan(
-            &plan,
-            &widths,
-            (row_gap, column_gap),
-            style,
-            inner,
-            depth,
-            stretch,
-        );
+        let result = self.paint_grid_plan(&plan, row_gap, style, inner, depth, stretch);
         self.active_flex_items -= count;
         result.map(|()| true)
     }
     #[allow(clippy::too_many_arguments)]
     fn paint_grid_plan(
         &mut self,
-        plan: &[NodeId],
-        widths: &[u32],
-        gaps: (u32, u32),
+        plan: &[GridPlanItem],
+        row_gap: u32,
         style: TextStyle,
         inner: &mut Flow,
         depth: usize,
@@ -2811,9 +2846,9 @@ impl Engine<'_> {
     ) -> Result<(), Error> {
         let mut list_index = inner.list_index;
         let mut row_y = inner.y;
-        for (row, items) in plan.chunks(widths.len()).enumerate() {
+        for (row, items) in plan.chunk_by(|a, b| a.row == b.row).enumerate() {
             if row > 0 {
-                row_y += gaps.0 as i32;
+                row_y += row_gap as i32;
                 self.bound(Rect {
                     x: inner.x,
                     y: row_y,
@@ -2822,11 +2857,12 @@ impl Engine<'_> {
                 })?;
             }
             let mut row_height = 0u32;
-            let mut x = inner.x;
             let mut boxes = Vec::with_capacity(items.len());
-            for (column, &id) in items.iter().enumerate() {
+            for item in items {
+                let id = item.node;
                 let node = self.doc.node(id).ok_or(Error::InvalidDom)?;
-                let width = widths[column];
+                let width = item.width;
+                let x = inner.x + item.x_offset as i32;
                 let mut f = Flow::new(x, row_y, width, style, self.out.commands.len());
                 f.list_index = list_index;
                 let block = match &node.kind {
@@ -2857,10 +2893,6 @@ impl Engine<'_> {
                 let h = (f.y - row_y).max(0) as u32;
                 row_height = row_height.max(h);
                 boxes.push((h, block));
-                x += width as i32;
-                if column + 1 < items.len() {
-                    x += gaps.1 as i32;
-                }
             }
             if stretch {
                 for (h, block) in boxes {
@@ -3682,21 +3714,33 @@ impl Engine<'_> {
             s,
             self.out.commands.len(),
         );
-        // Basic list markers without scanning previous siblings (linear traversal).
+        // Basic in-flow markers, without scanning previous siblings. A
+        // suppressed marker never suppresses this actual list item's ordinal.
         if tag == "li" && self.get(id, "display").is_none_or(|d| d == "list-item") {
-            let ordered = self
-                .doc
-                .node(id)
-                .and_then(|n| n.parent)
-                .and_then(|p| self.doc.node(p))
-                .is_some_and(|n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "ol"));
             parent.list_index = parent.list_index.saturating_add(1);
-            let marker = if ordered {
-                format!("{}. ", parent.list_index)
-            } else {
-                "\u{2022} ".to_owned()
-            };
-            self.text(id, &marker, s, &mut inner)?;
+            let marker_type = self.get(id, "list-style-type");
+            if marker_type != Some("none") {
+                let ordered = match marker_type {
+                    Some("decimal") => true,
+                    Some("disc") => false,
+                    // Preserve the existing Unstyled/custom StyleSource
+                    // ordered-parent behavior when no modeled type is supplied.
+                    _ => self
+                        .doc
+                        .node(id)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| self.doc.node(p))
+                        .is_some_and(
+                            |n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "ol"),
+                        ),
+                };
+                let marker = if ordered {
+                    format!("{}. ", parent.list_index)
+                } else {
+                    "\u{2022} ".to_owned()
+                };
+                self.text(id, &marker, s, &mut inner)?;
+            }
         }
         let specified = self.len(id, "height", self.out.viewport.height, s.font);
         let min = self

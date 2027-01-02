@@ -727,7 +727,11 @@ impl Builder {
     // Phase A: only ordinary body formatting with no furthest special block.
     // The active list stores arena IDs, not copied attributes or detached nodes.
     fn formatting_charge(&mut self, amount: usize) -> Result<(), Error> {
-        let cap = self.limits.max_input_bytes.saturating_mul(64).min(8 * 1024 * 1024);
+        let cap = self
+            .limits
+            .max_input_bytes
+            .saturating_mul(64)
+            .min(8 * 1024 * 1024);
         self.formatting_work = self
             .formatting_work
             .checked_add(amount)
@@ -783,11 +787,17 @@ impl Builder {
             else {
                 return Err(Error::Poisoned);
             };
-            let cost = 1usize.saturating_add(name.len()).saturating_add(old_name.len());
+            let cost = 1usize
+                .saturating_add(name.len())
+                .saturating_add(old_name.len());
             let attr_work = attributes
                 .len()
                 .saturating_mul(formatting_attribute_cost(old_attrs))
-                .saturating_add(old_attrs.len().saturating_mul(formatting_attribute_cost(attributes)));
+                .saturating_add(
+                    old_attrs
+                        .len()
+                        .saturating_mul(formatting_attribute_cost(attributes)),
+                );
             // Precharge the complete bounded Cartesian comparison before any
             // string equality, including both attribute name and value bytes.
             // Both actual sets have at most five first-wins entries.
@@ -805,7 +815,9 @@ impl Builder {
             };
             let same = old_name == name
                 && old_attrs.len() == attributes.len()
-                && attributes.iter().all(|attr| old_attrs.iter().any(|old| old == attr));
+                && attributes
+                    .iter()
+                    .all(|attr| old_attrs.iter().any(|old| old == attr));
             if same {
                 oldest = oldest.or(Some(i));
                 equal += 1;
@@ -825,14 +837,12 @@ impl Builder {
         Ok(())
     }
     fn clone_formatting(&mut self, id: NodeId) -> Result<NodeId, Error> {
-        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind
-        else {
+        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind else {
             return Err(Error::Poisoned);
         };
         let cost = formatting_cost(name, attributes);
         self.formatting_charge(cost)?;
-        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind
-        else {
+        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind else {
             return Err(Error::Poisoned);
         };
         if !formatting_name(name) || !formatting_attrs(attributes) {
@@ -847,20 +857,28 @@ impl Builder {
         if self.stack.len() >= self.limits.max_depth {
             return Err(Error::Limit("open element depth"));
         }
-        if self.payload.checked_add(payload).is_none_or(|n| n > self.limits.max_dom_bytes) {
+        if self
+            .payload
+            .checked_add(payload)
+            .is_none_or(|n| n > self.limits.max_dom_bytes)
+        {
             return Err(Error::Limit("DOM payload bytes"));
         }
         // Charge before copying. The ordinary element insertion charges actual
         // additional retained DOM payload a second time in its own budget.
-        self.nodes.try_reserve(1).map_err(|_| Error::Limit("DOM allocation"))?;
-        self.stack.try_reserve(1).map_err(|_| Error::Limit("open element allocation"))?;
-        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind
-        else {
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("DOM allocation"))?;
+        self.stack
+            .try_reserve(1)
+            .map_err(|_| Error::Limit("open element allocation"))?;
+        let NodeKind::Element { name, attributes } = &self.nodes[id.index() as usize].kind else {
             return Err(Error::Poisoned);
         };
         let name = formatting_copy(name)?;
         let mut copied = Vec::new();
-        copied.try_reserve_exact(attributes.len())
+        copied
+            .try_reserve_exact(attributes.len())
             .map_err(|_| Error::Limit("formatting attribute allocation"))?;
         for attr in attributes {
             copied.push(Attribute {
@@ -907,7 +925,9 @@ impl Builder {
         for i in (0..self.active_formatting.len()).rev() {
             let id = self.active_formatting[i];
             let candidate = self.name(id).ok_or(Error::Poisoned)?;
-            let cost = 1usize.saturating_add(candidate.len()).saturating_add(name.len());
+            let cost = 1usize
+                .saturating_add(candidate.len())
+                .saturating_add(name.len());
             self.formatting_charge(cost)?;
             if self.name(id) == Some(name) {
                 target = Some(i);
@@ -1401,32 +1421,70 @@ impl Builder {
 fn formatting_name(name: &str) -> bool {
     matches!(
         name,
-        "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong" | "tt" | "u"
+        "b" | "big"
+            | "code"
+            | "em"
+            | "font"
+            | "i"
+            | "s"
+            | "small"
+            | "strike"
+            | "strong"
+            | "tt"
+            | "u"
     )
 }
 fn formatting_context(name: &str) -> bool {
     formatting_name(name)
         || matches!(
             name,
-            "html" | "body" | "p" | "div" | "span" | "br" | "wbr" | "address" | "article"
-                | "aside" | "blockquote" | "dl" | "dt" | "dd" | "footer" | "h1" | "h2"
-                | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "main" | "menu"
-                | "nav" | "ol" | "ul" | "li" | "section"
+            "html"
+                | "body"
+                | "p"
+                | "div"
+                | "span"
+                | "br"
+                | "wbr"
+                | "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "dl"
+                | "dt"
+                | "dd"
+                | "footer"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "header"
+                | "hgroup"
+                | "main"
+                | "menu"
+                | "nav"
+                | "ol"
+                | "ul"
+                | "li"
+                | "section"
         )
 }
 fn formatting_attrs(attributes: &[Attribute]) -> bool {
     attributes.len() <= 5
-        && attributes.iter().all(|a| {
-            matches!(a.name.as_str(), "class" | "id" | "lang" | "dir" | "title")
-        })
+        && attributes
+            .iter()
+            .all(|a| matches!(a.name.as_str(), "class" | "id" | "lang" | "dir" | "title"))
 }
 fn attribute_cost(a: &Attribute) -> usize {
-    1usize.saturating_add(a.name.len()).saturating_add(a.value.len())
+    1usize
+        .saturating_add(a.name.len())
+        .saturating_add(a.value.len())
 }
 fn formatting_attribute_cost(attributes: &[Attribute]) -> usize {
-    attributes.iter().fold(0usize, |cost, a| {
-        cost.saturating_add(attribute_cost(a))
-    })
+    attributes
+        .iter()
+        .fold(0usize, |cost, a| cost.saturating_add(attribute_cost(a)))
 }
 fn formatting_cost(name: &str, attributes: &[Attribute]) -> usize {
     1usize
@@ -1435,7 +1493,8 @@ fn formatting_cost(name: &str, attributes: &[Attribute]) -> usize {
 }
 fn formatting_copy(text: &str) -> Result<String, Error> {
     let mut copied = String::new();
-    copied.try_reserve_exact(text.len())
+    copied
+        .try_reserve_exact(text.len())
         .map_err(|_| Error::Limit("formatting string allocation"))?;
     copied.push_str(text);
     Ok(copied)

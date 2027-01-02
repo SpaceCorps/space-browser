@@ -55,7 +55,7 @@ The native display list now paints a supported root solid background across the 
 
 ### Explicit static grid columns
 
-The native layout can place ordinary direct children in bounded row-major grid cells using at most 16 explicit columns (px, percentages, positive fr, fixed repeat(), minmax(0,fr)) and one/two-value nonpercentage gaps. Natural-height rows grow to the tallest item, and auto-height item backgrounds/borders stretch to the row when supported. Existing normal-flow box layout supplies real content boxes and hit geometry; nested flex/grid use the same direct-child visit/depth/item limits and extent/draw budgets. Recognized unsupported explicit row/placement/area/column-flow, ordering, alignment, zero resolved tracks, percentage gaps, image/direct display-contents/positioned items, or oversized complex plans fall back before painting items. Automatic intrinsic track minimums, responsive auto-fit/fill, spans, reordering, named areas, definite row-height distribution, full alignment and percentage-gap semantics are not implemented. See [CSS Grid Level 1](https://www.w3.org/TR/css-grid-1/).
+The native layout can place ordinary direct children in bounded row-major grid cells using at most 16 explicit columns (px, percentages, positive fr, fixed repeat(), minmax(0,fr)) and one/two-value nonpercentage gaps. The sparse auto-placement lane supports a positive integer column span using `grid-column:span N` or `grid-column:auto / span N` with the other line auto and N no greater than the explicit column count. Consecutive tracks and their internal gaps form the item's real containing width; a span that does not fit the remaining columns advances to the next row without backfilling. Natural-height rows grow to the tallest item, and auto-height item backgrounds/borders stretch to the row when supported. Existing normal-flow box layout supplies real content boxes and hit geometry; nested flex/grid use the same direct-child visit/depth/item limits and extent/draw budgets. Recognized unsupported explicit line positions, row spans, areas, dense/column-flow, implicit tracks, ordering, alignment, zero resolved tracks, percentage gaps, image/direct display-contents/positioned items, or oversized complex plans fall back before painting items. Automatic intrinsic track minimums, responsive auto-fit/fill, general line/span grammar, reordering, named areas, definite row-height distribution, full alignment and percentage-gap semantics are not implemented. See [CSS Grid Level 1](https://www.w3.org/TR/css-grid-1/).
 
 The shared comparison-length subset (`min/max/clamp`) feeds actual box dimensions, edges, gaps and text using the same containing-axis/viewport basis and extent guards as ordinary lengths. It does not implement full CSS Values & Units math, dynamic viewport units, arbitrary expressions or fractional-pixel box layout. See [CSS notes](css.md#bounded-responsive-comparison-lengths).
 
@@ -79,3 +79,17 @@ keep their original text; the layout also bounds cumulative copy/case work
 to 32 MiB and rejects exhausted work instead of measuring and painting
 different text. This is a static text-display improvement, not a live-site
 pixel-equivalence or performance claim.
+
+### Narrow in-flow list marker types
+
+The inherited `list-style-type` subset accepts `none`, `disc` and
+`decimal`, also as a single-component `list-style` shorthand. Ordinary
+ordered lists retain decimal defaults and unordered lists retain disc defaults.
+Suppression skips the existing in-flow marker text, not the list item's
+ordinal progression; it does not change author text, links or their actual
+paint hit geometry. Nested list defaults and explicit supported child
+overrides follow the ordinary cascade. The company homepage author stylesheet
+([site.css exact source](https://github.com/SpaceCorps/spacecorps.github.io/blob/f02d14cbed4acf8aa2d9d3f05473d0366d3eb466/src/styles/site.css#L229))
+uses `list-style:none` on directory grid cards and footer navigation lists.
+No outside-marker positioning, custom counters, list images, compound shorthand,
+non-li markers or disclosure behavior is added by this subset.
