@@ -1,6 +1,10 @@
 package tech.spacecorps.browser;
 
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.LinearGradient;
 import android.graphics.Shader;
@@ -34,6 +38,7 @@ final class NativePage {
     private static native byte[] render(int page, int width, int height);
     private static native byte[] renderRemote(byte[] source, boolean plain, byte[] sheets, int width, int height);
     private static native byte[] stylesheetPlan(byte[] source);
+    private static native double[] mapImage(int sw,int sh,int x,int y,int width,int height,int mode,int px,int py);
     private static void word(ByteArrayOutputStream out,int v){for(int i=0;i<4;i++)out.write(v>>>(i*8));}
     static SafeHttps.Document loadStyles(SafeHttps.Document document,SafeHttps.Cancel cancel) throws IOException {
         if(document.plain||document.csp)return document;
@@ -50,11 +55,14 @@ final class NativePage {
         final int kind, x, y, width, height, color, size, destination;
         final String text;
         final LinearGradient gradient;
-        Command(ByteBuffer bytes,int linkCount) {
+        final PaintHeader.ImageFit imageFit;
+        Command(ByteBuffer bytes,int linkCount,int version) {
             kind=bytes.getInt(); x=bytes.getInt(); y=bytes.getInt(); width=bytes.getInt(); height=bytes.getInt(); color=bytes.getInt(); size=bytes.getInt(); destination=bytes.getInt();
             int length=bytes.getInt();
-            if (kind<1||kind>5||x< -MAX_EXTENT||x>MAX_EXTENT||y< -MAX_EXTENT||y>MAX_EXTENT||width<0||width>MAX_EXTENT||height<0||height>MAX_EXTENT||size<0||size>512||destination<0||destination>linkCount||length<0||length>(kind==5?GradientWire.MAX_DESCRIPTOR+GradientWire.MAX_TEXT:4096)||length>bytes.remaining()||((kind==2||kind==5)&&size==0)||(kind==5&&(width==0||height==0))||(kind==4&&(length==0||length>SafeHttps.MAX_URL||size!=0||width==0||height==0))) throw new IllegalArgumentException("Invalid paint command");
+            if (kind<1||kind>5||x< -MAX_EXTENT||x>MAX_EXTENT||y< -MAX_EXTENT||y>MAX_EXTENT||width<0||width>MAX_EXTENT||height<0||height>MAX_EXTENT||size<0||size>512||destination<0||destination>linkCount||length<0||length>(kind==5?GradientWire.MAX_DESCRIPTOR+GradientWire.MAX_TEXT:4096)||length>bytes.remaining()||((kind==2||kind==5)&&size==0)||(kind==5&&(width==0||height==0))||(kind==4&&(size!=0||width==0||height==0))) throw new IllegalArgumentException("Invalid paint command");
             int contentLength=length;
+            imageFit=kind==4?PaintHeader.ImageFit.read(bytes,version,length,SafeHttps.MAX_URL):null;
+            if(kind==4&&version==PaintHeader.VERSION)contentLength-=PaintHeader.ImageFit.BYTES;
             LinearGradient shader=null;
             if(kind==5){
                 if(color!=0xffffffff)throw new IllegalArgumentException("Invalid gradient color");
@@ -66,6 +74,44 @@ final class NativePage {
             byte[] data=new byte[contentLength]; bytes.get(data); text=new String(data, StandardCharsets.UTF_8);
         }
         boolean contains(float px, float py) { return px>=x && px<x+width && py>=y && py<y+height; }
+    }
+    /** One retained bitmap plus a fixed-size paint transform from shared Rust geometry. */
+    static final class ImagePaint {
+        final Bitmap bitmap;
+        private final Matrix matrix;
+        private final RectF destination;
+        private ImagePaint(Bitmap bitmap,Matrix matrix,RectF destination){
+            this.bitmap=bitmap;this.matrix=matrix;this.destination=destination;
+        }
+        static ImagePaint create(Bitmap bitmap,int x,int y,int width,int height,PaintHeader.ImageFit fit){
+            if(bitmap==null||bitmap.isRecycled()||fit==null||bitmap.getWidth()<1||bitmap.getWidth()>512
+                    ||bitmap.getHeight()<1||bitmap.getHeight()>512||width<1||width>MAX_EXTENT
+                    ||height<1||height>MAX_EXTENT||x< -MAX_EXTENT||x>MAX_EXTENT||y< -MAX_EXTENT||y>MAX_EXTENT)
+                throw new IllegalArgumentException("Invalid retained raster");
+            RectF box=new RectF(x,y,x+width,y+height);
+            // Preserve the established v5/default Fill draw without a geometry conversion.
+            if(fit.mode==PaintHeader.ImageFit.FILL)return new ImagePaint(bitmap,null,box);
+            double[] e=mapImage(bitmap.getWidth(),bitmap.getHeight(),x,y,width,height,fit.mode,fit.x,fit.y);
+            if(e==null||e.length!=8)throw new IllegalArgumentException("Raster mapping refused");
+            for(double value:e)if(!Double.isFinite(value))throw new IllegalArgumentException("Nonfinite raster mapping");
+            if(e[0]<0||e[1]<0||e[2]>bitmap.getWidth()||e[3]>bitmap.getHeight()
+                    ||e[0]>=e[2]||e[1]>=e[3]||e[4]<x||e[5]<y||e[6]>x+width||e[7]>y+height
+                    ||e[4]>=e[6]||e[5]>=e[7])throw new IllegalArgumentException("Raster mapping outside bounds");
+            RectF source=new RectF((float)e[0],(float)e[1],(float)e[2],(float)e[3]);
+            RectF dest=new RectF((float)e[4],(float)e[5],(float)e[6],(float)e[7]);
+            Matrix matrix=new Matrix();
+            if(source.isEmpty()||dest.isEmpty()||!matrix.setRectToRect(source,dest,Matrix.ScaleToFit.FILL))
+                throw new IllegalArgumentException("Unrepresentable raster mapping");
+            float[] values=new float[9];matrix.getValues(values);
+            for(float value:values)if(!Float.isFinite(value))throw new IllegalArgumentException("Nonfinite raster transform");
+            return new ImagePaint(bitmap,matrix,dest);
+        }
+        void draw(Canvas canvas,Paint paint){
+            if(matrix==null){canvas.drawBitmap(bitmap,null,destination,paint);return;}
+            int save=canvas.save();
+            try{canvas.clipRect(destination);canvas.drawBitmap(bitmap,matrix,paint);}
+            finally{canvas.restoreToCount(save);}
+        }
     }
     static final class Frame {
         final int page, width, viewportHeight, pageWidth, pageHeight;
@@ -83,7 +129,7 @@ final class NativePage {
             basicStyle=(flags&1)!=0;baseRestricted=(flags&2)!=0;linkedApplied=(flags>>>2)&3;positioningFallback=(flags&16)!=0;inlineFallback=(flags&32)!=0;gradientFallback=(flags&64)!=0;
             if(linkedApplied>SafeHttps.MAX_CSS_REQUESTS||(basicStyle&&linkedApplied!=0)||(page!=REMOTE&&linkedApplied!=0))throw new IllegalArgumentException("Invalid linked stylesheet receipt");
             ArrayList<Command> list=new ArrayList<>(count);
-            ArrayList<Integer> imageIds=new ArrayList<>();int gradients=0;for(int i=0;i<count;i++) { if(bytes.remaining()<36) throw new IllegalArgumentException("Truncated paint packet"); if(bytes.getInt(bytes.position())==5&&gradients>=MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit"); Command c=new Command(bytes,linkCount);if(c.kind==4){if(page!=REMOTE||imageIds.size()>=MAX_IMAGES)throw new IllegalArgumentException("Invalid image candidate count");imageIds.add(i);}if(c.kind==5&&++gradients>MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit");list.add(c); }
+            ArrayList<Integer> imageIds=new ArrayList<>();int gradients=0;for(int i=0;i<count;i++) { if(bytes.remaining()<36) throw new IllegalArgumentException("Truncated paint packet"); if(bytes.getInt(bytes.position())==5&&gradients>=MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit"); Command c=new Command(bytes,linkCount,header.version);if(c.kind==4){if(page!=REMOTE||imageIds.size()>=MAX_IMAGES)throw new IllegalArgumentException("Invalid image candidate count");imageIds.add(i);}if(c.kind==5&&++gradients>MAX_GRADIENT_COMMANDS)throw new IllegalArgumentException("Gradient command limit");list.add(c); }
             ArrayList<String> links=new ArrayList<>(linkCount);
             for(int i=0;i<linkCount;i++){if(bytes.remaining()<4)throw new IllegalArgumentException("Truncated link table");int n=bytes.getInt();if(n<1||n>SafeHttps.MAX_URL||n>bytes.remaining())throw new IllegalArgumentException("Invalid link length");byte[] data=new byte[n];bytes.get(data);links.add(new String(data,StandardCharsets.UTF_8));}
             if(bytes.hasRemaining()) throw new IllegalArgumentException("Trailing paint data");

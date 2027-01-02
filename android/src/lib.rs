@@ -1,5 +1,5 @@
 //! Bounded Android host bridge: trusted local fixture and fetched inert HTML/text bytes.
-use space_browser::{css, html, layout};
+use space_browser::{css, html, image_fit, layout};
 use std::{cell::Cell, ffi::c_void};
 mod isolated_decode;
 
@@ -13,7 +13,8 @@ const MAX_COMMANDS: usize = 4096;
 const MAX_LINKS: usize = 256;
 const MAX_HREF: usize = 2048;
 const MAX_EXTENT: u32 = 32_000;
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
+const IMAGE_FIT_BYTES: usize = 12;
 const HEADER_BYTES: usize = 40;
 const MAX_IMAGE_CANDIDATES: usize = 16;
 const MAGIC: u32 = 0x5342_4131;
@@ -391,8 +392,8 @@ fn image_candidate<'a>(
     }
     None
 }
-/// Packet v5: magic, version, page, viewport width/height, page height, command count, link count,
-/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout, bit6 unsupported gradient text), actual bounded page width. Kind5 is actual gradient text, descriptor of four little-endian f64 line endpoints, u32 count then bounded offset/ARGB stop pairs before UTF-8.  Commands use 1-based link table IDs; length-prefixed UTF-8 links follow. Kind 4 is a candidate image placeholder with inert source string instead of alt; at most 16, never a request by itself.
+/// Packet v6 (v5 header dimensions retained): magic, version, page, viewport width/height, page height, command count, link count,
+/// flags (bit0 author CSS fell back, bit1 relative links disabled because of base URL, bits2-3 linked CSS count accepted by cascade, bit4 unsupported positioning fallback, bit5 partial inline box layout, bit6 unsupported gradient text), actual bounded page width. Kind5 is actual gradient text, descriptor of four little-endian f64 line endpoints, u32 count then bounded offset/ARGB stop pairs before UTF-8.  Commands use 1-based link table IDs; length-prefixed UTF-8 links follow. Kind 4 is a candidate image placeholder with three u32 fit/position words before the inert source string instead of alt; at most 16, never a request by itself.
 fn render_document(
     page: u32,
     input: &[u8],
@@ -552,7 +553,20 @@ fn render_document(
         } else {
             None
         };
-        let extra = gradient.map_or(0, |g| 36 + 8 * g.ramp.stops().len());
+        let image_mapping = match command.kind {
+            layout::DrawKind::ImagePlaceholder { fit, position, .. } if kind == 4 => {
+                let mode = match fit {
+                    image_fit::Fit::Fill => 0,
+                    image_fit::Fit::Contain => 1,
+                    image_fit::Fit::Cover => 2,
+                };
+                let (x, y) = position.millionths();
+                Some([mode, x, y])
+            }
+            _ => None,
+        };
+        let extra = gradient.map_or(0, |g| 36 + 8 * g.ramp.stops().len())
+            + image_mapping.map_or(0, |_| IMAGE_FIT_BYTES);
         if out
             .len()
             .saturating_add(36)
@@ -595,6 +609,11 @@ fn render_document(
                 let [r, green, b, a] = stop.rgba;
                 word(&mut out, stop.offset);
                 word(&mut out, rgba(layout::Color(r, green, b, a)));
+            }
+        }
+        if let Some(fields) = image_mapping {
+            for field in fields {
+                word(&mut out, field);
             }
         }
         out.extend_from_slice(content.as_bytes());
@@ -820,6 +839,72 @@ pub unsafe extern "C" fn sb_android_render_remote_css(
     )
 }
 
+/// Map only the actual retained (at most 512×512) bitmap dimensions to its
+/// existing CSS command box. The fixed eight doubles contain source then
+/// destination edges, not pixels or resource authority. No allocation or I/O.
+///
+/// # Safety
+/// `out` must point to exactly eight writable nonoverlapping f64 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sb_android_image_mapping(
+    sw: u32,
+    sh: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    mode: u32,
+    px: u32,
+    py: u32,
+    out: *mut f64,
+    capacity: usize,
+) -> usize {
+    if out.is_null()
+        || capacity != 8
+        || !(1..=512).contains(&sw)
+        || !(1..=512).contains(&sh)
+        || x.unsigned_abs() > MAX_EXTENT
+        || y.unsigned_abs() > MAX_EXTENT
+        || !(1..=MAX_EXTENT).contains(&width)
+        || !(1..=MAX_EXTENT).contains(&height)
+    {
+        return 0;
+    }
+    let fit = match mode {
+        0 => image_fit::Fit::Fill,
+        1 => image_fit::Fit::Contain,
+        2 => image_fit::Fit::Cover,
+        _ => return 0,
+    };
+    let Some(position) = image_fit::Position::from_millionths(px, py) else {
+        return 0;
+    };
+    let rect = layout::Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let Ok(Ok(Some(map))) =
+        std::panic::catch_unwind(|| image_fit::map(sw, sh, rect, rect, fit, position))
+    else {
+        return 0;
+    };
+    let edges = [
+        map.source.left,
+        map.source.top,
+        map.source.right,
+        map.source.bottom,
+        map.destination.left,
+        map.destination.top,
+        map.destination.right,
+        map.destination.bottom,
+    ];
+    // SAFETY: caller provides the fixed bounded writable buffer.
+    unsafe { std::ptr::copy_nonoverlapping(edges.as_ptr(), out, edges.len()) };
+    edges.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,6 +927,8 @@ mod tests {
             let kind = read(packet, at);
             let extra = if kind == 5 {
                 36 + 8 * read(packet, at + 36 + 32) as usize
+            } else if kind == 4 {
+                IMAGE_FIT_BYTES
             } else {
                 0
             };
@@ -859,6 +946,50 @@ mod tests {
         assert_eq!(at, packet.len());
         commands
     }
+    #[test]
+    fn image_fit_packet_and_mapping_use_actual_bounded_dimensions() {
+        let page = br#"<img src='/allowed.webp' width='80' height='40' style='object-fit:cover;object-position:30% 45%'>"#;
+        let packet = render_remote(page, false, 360, 600, &Measure).unwrap();
+        let mut at = HEADER_BYTES;
+        let mut found = false;
+        for _ in 0..read(&packet, 24) {
+            let len = read(&packet, at + 32) as usize;
+            if read(&packet, at) == 4 {
+                assert_eq!(read(&packet, at + 36), 2);
+                assert_eq!(read(&packet, at + 40), 300_000);
+                assert_eq!(read(&packet, at + 44), 450_000);
+                assert_eq!(
+                    &packet[at + 36 + IMAGE_FIT_BYTES..at + 36 + len],
+                    b"/allowed.webp"
+                );
+                found = true;
+            }
+            at += 36 + len;
+        }
+        assert!(found);
+        let mut output = [0.0; 8];
+        // Real retained bitmap 2×2, not the pre-scale authored dimensions.
+        let mapped = unsafe {
+            sb_android_image_mapping(
+                2, 2, 10, 10, 8, 4, 1, 500_000, 500_000, output.as_mut_ptr(), output.len(),
+            )
+        };
+        assert_eq!(mapped, 8);
+        assert_eq!(output, [0.0, 0.0, 2.0, 2.0, 12.0, 10.0, 16.0, 14.0]);
+        for (sw, mode, px) in [(0, 1, 0), (513, 1, 0), (2, 3, 0), (2, 1, 1_000_001)] {
+            let mut denied = [99.0; 8];
+            assert_eq!(
+                unsafe {
+                    sb_android_image_mapping(
+                        sw, 2, 10, 10, 8, 4, mode, px, 0, denied.as_mut_ptr(), denied.len(),
+                    )
+                },
+                0
+            );
+            assert_eq!(denied, [99.0; 8]);
+        }
+    }
+
     #[test]
     fn image_candidates_are_bounded_and_only_for_rendered_eligible_images() {
         let page=br#"<p>text</p><img src='/allowed.webp' width='50' height='20'><img hidden src='/hidden.png'><img style='display:none' src='/none.png'><img style='visibility:hidden' src='/invisible.png'><div style='opacity:0'><img src='/transparent.png'></div><picture><img src='/picture.png'></picture><img srcset='alternative.webp 1x' src='/set.png'><img crossorigin src='/cross.png'><img integrity='bad' src='/integrity.png'><img src='/zero.png' width='0' height='0'>"#;

@@ -151,6 +151,13 @@ impl Position {
         };
         Some(Self { x, y })
     }
+    /// Bounded typed transport representation for a trusted host.
+    pub fn from_millionths(x: u32, y: u32) -> Option<Self> {
+        (x <= POSITION_SCALE && y <= POSITION_SCALE).then_some(Self { x, y })
+    }
+    pub fn millionths(self) -> (u32, u32) {
+        (self.x, self.y)
+    }
     fn fractions(self) -> (f64, f64) {
         (
             f64::from(self.x) / f64::from(POSITION_SCALE),
