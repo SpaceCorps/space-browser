@@ -23,6 +23,6 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: rustup default stable
-      - run: rustfmt --edition 2024 --check src/html/dom.rs src/layout/mod.rs tests/html.rs tests/flex_layout.rs tests/conformance.rs tests/css_cache.rs
-      - run: cargo test --locked --offline --test html --test flex_layout --test conformance --test css_cache -- --nocapture
+      - run: rustfmt --edition 2024 --check src/html/dom.rs src/layout/mod.rs src/rounded_geometry.rs tests/html.rs tests/flex_layout.rs tests/conformance.rs tests/css_cache.rs
+      - run: cargo test --locked --offline --lib --test html --test flex_layout --test conformance --test css_cache -- --nocapture
       - run: cargo clippy --locked --offline --lib --test html --test flex_layout --test conformance --test css_cache -- -D warnings
