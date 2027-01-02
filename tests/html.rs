@@ -584,3 +584,286 @@ fn structured_malformed_table_sequence_keeps_links_and_chunk_parity() {
         }
     }
 }
+
+fn formatting_element_name(doc: &html::Document, node: html::NodeId) -> &str {
+    match &doc.node(node).unwrap().kind {
+        NodeKind::Element { name, .. } => name,
+        _ => panic!("expected element"),
+    }
+}
+
+#[test]
+fn ordinary_formatting_reconstruction_appends_suffix_with_actual_parent_and_attributes() {
+    let source = b"<p><b><i class=accent title='note'>One</b><!--not reconstructed--><span id=x>Two</span></i>Three</p>";
+    let doc = html::parse(source, Limits::default(), ScanMode::Scalar).unwrap();
+    assert!(doc.validate_links());
+    let p = doc.first_element("p").unwrap();
+    let children: Vec<_> = doc.children(p).collect();
+    assert_eq!(children.len(), 4);
+    let b = children[0];
+    assert_eq!(formatting_element_name(&doc, b), "b");
+    let original = doc.children(b).next().unwrap();
+    assert_eq!(formatting_element_name(&doc, original), "i");
+    assert_eq!(doc.text_content(original).as_deref(), Some("One"));
+    assert!(
+        matches!(&doc.node(children[1]).unwrap().kind, NodeKind::Comment(s) if s == "not reconstructed")
+    );
+    let reconstructed = children[2];
+    assert_eq!(formatting_element_name(&doc, reconstructed), "i");
+    assert_ne!(original, reconstructed);
+    let NodeKind::Element {
+        attributes: original_attrs,
+        ..
+    } = &doc.node(original).unwrap().kind
+    else {
+        panic!("expected original formatting element");
+    };
+    let NodeKind::Element {
+        attributes: reconstructed_attrs,
+        ..
+    } = &doc.node(reconstructed).unwrap().kind
+    else {
+        panic!("expected reconstructed formatting element");
+    };
+    assert_eq!(original_attrs, reconstructed_attrs);
+    let x = node_with_id(&doc, "x");
+    assert_eq!(doc.node(x).unwrap().parent, Some(reconstructed));
+    assert_eq!(doc.text_content(reconstructed).as_deref(), Some("Two"));
+    assert!(matches!(&doc.node(children[3]).unwrap().kind, NodeKind::Text(s) if s == "Three"));
+    for step in 1..=source.len() {
+        assert_eq!(
+            doc,
+            dom_chunks(source, step, ScanMode::Auto, Limits::default()).unwrap()
+        );
+    }
+    let source = "<p><b><i>Å</b>é🚀</i>尾</p>".as_bytes();
+    let scalar = html::parse(source, Limits::default(), ScanMode::Scalar).unwrap();
+    assert_eq!(
+        scalar,
+        dom_chunks(source, 1, ScanMode::Auto, Limits::default()).unwrap()
+    );
+    let p = scalar.first_element("p").unwrap();
+    assert_eq!(scalar.text_content(p).as_deref(), Some("Åé🚀尾"));
+}
+
+#[test]
+fn formatting_orphan_end_and_noah_equal_attribute_set_keep_only_active_entries() {
+    let source = b"<p><b><i>A</p></i><span id=x>B</span></b>C";
+    let doc = html::parse(source, Limits::default(), ScanMode::Auto).unwrap();
+    let x = node_with_id(&doc, "x");
+    let parent = doc.node(x).unwrap().parent.unwrap();
+    assert_eq!(formatting_element_name(&doc, parent), "b");
+    assert_eq!(doc.node(parent).unwrap().parent, Some(doc.body()));
+    assert_eq!(doc.text_content(parent).as_deref(), Some("B"));
+    assert_eq!(doc.text_content(doc.body()).as_deref(), Some("ABC"));
+
+    let source = b"<p><b id=a title=x><b title=x id=a><b id=a title=x><b title=x id=a>A</p>B";
+    let doc = html::parse(source, Limits::default(), ScanMode::Auto).unwrap();
+    assert!(doc.validate_links());
+    let p = doc.first_element("p").unwrap();
+    let mut current = doc.children(p).next().unwrap();
+    for _ in 0..4 {
+        assert_eq!(formatting_element_name(&doc, current), "b");
+        current = doc.children(current).next().unwrap();
+    }
+    assert!(matches!(&doc.node(current).unwrap().kind, NodeKind::Text(s) if s == "A"));
+    current = doc.children(doc.body()).last().unwrap();
+    for _ in 0..3 {
+        assert_eq!(formatting_element_name(&doc, current), "b");
+        current = doc.children(current).next().unwrap();
+    }
+    assert!(matches!(&doc.node(current).unwrap().kind, NodeKind::Text(s) if s == "B"));
+
+    let doc = html::parse(
+        b"<p><b><i>Valid</i></b>Tail</p>",
+        Limits::default(),
+        ScanMode::Auto,
+    )
+    .unwrap();
+    assert_eq!(
+        doc.nodes()
+            .iter()
+            .filter(|n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "i"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        doc.text_content(doc.first_element("p").unwrap()).as_deref(),
+        Some("ValidTail")
+    );
+}
+
+#[test]
+fn formatting_protected_incoming_and_open_contexts_do_not_reconstruct_or_clone() {
+    // The old unclosed i must never be reconstructed across newly opened
+    // anchors, controls, resources, hidden/unknown/foreign contexts or raw text.
+    for barrier in [
+        "<a href='https://example.test/'>X</a>",
+        "<input value='private'>",
+        "<img src='https://example.test/a.png'>",
+        "<span hidden>Hidden</span>",
+        "<span contenteditable>Editable</span>",
+        "<span style='display:none'>Hidden</span>",
+        "<svg><g>Foreign</g></svg>",
+        "<unknown>Unknown</unknown>",
+        "<script>const text = '<i>';</script>",
+        "<textarea>Literal &amp; text</textarea>",
+        "<select><option>Choice</select>",
+        "<form><input></form>",
+        "<table><tr><td>Cell</td></tr></table>",
+        "<body hidden>",
+        "<html contenteditable>",
+    ] {
+        let source = format!("<p><b><i>A</b>{barrier}<span id=x>B</span></i></p>");
+        let doc = html::parse(source.as_bytes(), Limits::default(), ScanMode::Scalar).unwrap();
+        assert!(doc.validate_links(), "{barrier}");
+        let x = node_with_id(&doc, "x");
+        assert_ne!(
+            formatting_element_name(&doc, doc.node(x).unwrap().parent.unwrap()),
+            "i",
+            "{barrier}"
+        );
+        assert_eq!(
+            doc.nodes()
+                .iter()
+                .filter(|n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "i"))
+                .count(),
+            1,
+            "{barrier}"
+        );
+        assert_eq!(
+            doc,
+            dom_chunks(source.as_bytes(), 3, ScanMode::Auto, Limits::default()).unwrap(),
+            "{barrier}"
+        );
+    }
+    for source in [
+        "<html hidden><body><p><b><i>A</b><span id=x>B</span></i></p>",
+        "<body contenteditable><p><b><i>A</b><span id=x>B</span></i></p>",
+        "<p><b><i hidden>A</b><span id=x>B</span></i></p>",
+        "<p><b><i style='display:none'>A</b><span id=x>B</span></i></p>",
+        "<p><b><i data-unmodeled='value'>A</b><span id=x>B</span></i></p>",
+        "<div hidden><p><b><i>A</b><span id=x>B</span></i></p></div>",
+        "<form><p><b><i>A</b><span id=x>B</span></i></p></form>",
+    ] {
+        let doc = html::parse(source.as_bytes(), Limits::default(), ScanMode::Auto).unwrap();
+        let x = node_with_id(&doc, "x");
+        assert_ne!(
+            formatting_element_name(&doc, doc.node(x).unwrap().parent.unwrap()),
+            "i",
+            "{source}"
+        );
+        assert_eq!(
+            doc.nodes()
+                .iter()
+                .filter(|n| matches!(&n.kind, NodeKind::Element { name, .. } if name == "i"))
+                .count(),
+            1,
+            "{source}"
+        );
+    }
+
+    // Furthest-block handling is deliberately not implemented. Keep the
+    // existing tree rather than pretending this is the full adoption agency.
+    let doc = html::parse(
+        b"<b><p id=x>One</b>Two</p>",
+        Limits::default(),
+        ScanMode::Auto,
+    )
+    .unwrap();
+    let x = node_with_id(&doc, "x");
+    assert_eq!(
+        formatting_element_name(&doc, doc.node(x).unwrap().parent.unwrap()),
+        "b"
+    );
+    assert!(doc.validate_links());
+}
+
+#[test]
+fn formatting_reconstruction_preserves_node_depth_payload_and_work_limits() {
+    let source = b"<p><b><i>A</b>B";
+    let limits = Limits {
+        max_nodes: 8,
+        ..Default::default()
+    };
+    let mut p = Parser::new(limits, ScanMode::Auto).unwrap();
+    // The trailing B may be buffered until finish; an explicit end tag forces it out.
+    let source = [source.as_slice(), b"</p>"].concat();
+    assert_eq!(p.push(&source), Err(Error::Limit("DOM nodes")));
+    assert_eq!(p.push(b"ignored"), Err(Error::Poisoned));
+
+    let limits = Limits {
+        max_depth: 5,
+        ..Default::default()
+    };
+    assert_eq!(
+        html::parse(b"<p><b><i>A</p><div><section>B", limits, ScanMode::Auto),
+        Err(Error::Limit("open element depth"))
+    );
+    let limits = Limits {
+        max_dom_bytes: 24,
+        ..Default::default()
+    };
+    assert_eq!(
+        html::parse(b"<p><b><i title=abc>A</b>B", limits, ScanMode::Auto),
+        Err(Error::Limit("DOM payload bytes"))
+    );
+
+    let mut many = String::new();
+    for i in 0..129 {
+        many.push_str(&format!("<b id=f{i}>"));
+    }
+    assert_eq!(
+        html::parse(many.as_bytes(), Limits::default(), ScanMode::Auto),
+        Err(Error::Limit("active formatting entries"))
+    );
+
+    let prefix = format!("<div title='{}'>", "x".repeat(1024)).repeat(40);
+    let hostile = format!("{prefix}{}", "<i>x</i>".repeat(1000));
+    let limits = Limits {
+        max_input_bytes: hostile.len(),
+        ..Default::default()
+    };
+    assert_eq!(
+        html::parse(hostile.as_bytes(), limits, ScanMode::Scalar),
+        Err(Error::Limit("active formatting work"))
+    );
+    let control = format!("{prefix}{}", "<span>x</span>".repeat(1000));
+    let limits = Limits {
+        max_input_bytes: control.len(),
+        ..Default::default()
+    };
+    assert!(
+        html::parse(control.as_bytes(), limits, ScanMode::Auto)
+            .unwrap()
+            .validate_links()
+    );
+
+    // Distinct active entries with nearly identical long values hit the
+    // conservative equality-work precharge; no large string comparison
+    // batch may be performed after the formatting budget is exhausted.
+    let common = "a".repeat(8192);
+    let mut formatted = String::new();
+    let mut plain = String::new();
+    for i in 0..64 {
+        formatted.push_str(&format!("<b title='{common}{i:03}'>"));
+        plain.push_str(&format!("<div title='{common}{i:03}'>"));
+    }
+    let formatted_limits = Limits {
+        max_input_bytes: formatted.len(),
+        ..Default::default()
+    };
+    assert_eq!(
+        html::parse(formatted.as_bytes(), formatted_limits, ScanMode::Scalar),
+        Err(Error::Limit("active formatting work"))
+    );
+    let plain_limits = Limits {
+        max_input_bytes: plain.len(),
+        ..Default::default()
+    };
+    assert!(
+        html::parse(plain.as_bytes(), plain_limits, ScanMode::Auto)
+            .unwrap()
+            .validate_links()
+    );
+}

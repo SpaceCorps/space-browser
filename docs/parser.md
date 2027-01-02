@@ -31,12 +31,54 @@ The UTF-8 carry retains at most three bytes between calls; all named-reference c
 - UTF-8 only; no legacy encoding sniffing/reparse, no complete input preprocessing/control-character diagnostics, and NUL is conservatively replaced with U+FFFD.
 - Simplified comment/doctype recovery; no complete quirks-mode table or full parse-error taxonomy.
 - Ordinary raw text/RCDATA matching is supported, but not the complete script escaped/double-escaped tokenizer states or dynamic parser re-entry.
-- HTML-only tree subset; no foreign namespaces, SVG/MathML integration, adoption-agency algorithm, full table/form/template/frameset/noscript insertion modes, fragment-context parsing, or HTML DOM API compliance. The tokenizer currently derives raw text context from recognized tag names rather than full insertion-mode feedback.
+- HTML-only tree subset; no foreign namespaces, SVG/MathML integration, full adoption-agency algorithm (including furthest-block relocation), full table/form/template/frameset/noscript insertion modes, fragment-context parsing, or HTML DOM API compliance. The tokenizer currently derives raw text context from recognized tag names rather than full insertion-mode feedback.
 - This HTML vertical does not itself evaluate CSS or render. The separate [author CSS subset](css.md) resolves style strings over the arena. There is no JavaScript/Wasm, networking, cookies, navigation, sandbox/security model, accessibility tree or GUI here. Executable-looking source is only inert text.
 
-The scoped table recovery supports ordinary misnested elements before the nearest table, whole contiguous character runs (whitespace-only stays inside), row-group/cell context clearing, implied colgroups, and ignoring stray table structure outside a table. Foster insertion is not the full table insertion-mode machine; template handling, form element pointers, active formatting reconstruction, complex malformed table/caption/column-group cases and foreign namespaces remain unsupported. Table predecessor metadata is bounded by the open-element depth and insertion is constant-time in sibling count; pending text counts against the DOM payload limit. If a node was inserted before a table, a temporary 4-byte-per-node permutation canonicalizes the final arena to actual tree order before publishing IDs, with no second DOM allocation.
+The scoped table recovery supports ordinary misnested elements before the nearest table, whole contiguous character runs (whitespace-only stays inside), row-group/cell context clearing, implied colgroups, and ignoring stray table structure outside a table. Foster insertion is not the full table insertion-mode machine; template handling, form element pointers, formatting reconstruction inside table/foster contexts, complex malformed table/caption/column-group cases and foreign namespaces remain unsupported. Table predecessor metadata is bounded by the open-element depth and insertion is constant-time in sibling count; pending text counts against the DOM payload limit. If a node was inserted before a table, a temporary 4-byte-per-node permutation canonicalizes the final arena to actual tree order before publishing IDs, with no second DOM allocation.
 
-The current [HTML Standard parsing rules](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody) support customizable select content in ordinary in-body processing, rather than the historical in-select mode. The parser now closes a select in scope on nested select/input starts and generates the appropriate implied option/optgroup end tags on option/optgroup/hr starts. Full form semantics, custom select UI, fragment parsing, and authoritative formatting reconstruction remain unsupported.
+The current [HTML Standard parsing rules](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-inbody) support customizable select content in ordinary in-body processing, rather than the historical in-select mode. The parser now closes a select in scope on nested select/input starts and generates the appropriate implied option/optgroup end tags on option/optgroup/hr starts. Full form semantics, custom select UI, fragment parsing, and formatting reconstruction within select/control contexts remain unsupported.
+
+### Scoped ordinary active formatting (phase A)
+
+The parser tracks a bounded list of actual NodeIds for the ordinary formatting
+elements b/big/code/em/font/i/s/small/strike/strong/tt/u. Eligible in-body text
+and ordinary inline start tags reconstruct only the orphan suffix of the
+list, using newly allocated ordinary child elements and the existing stack
+and DOM limits. An ordinary formatting end tag with no furthest special block
+can pop the actual open suffix/remove the matching active entry. Same-name,
+equal allowed attribute sets use a maximum of three active entries, retaining
+the original DOM nodes. Comments do not cause reconstruction. The adopted
+scope intentionally handles the original conformance fixture
+`<p><b><i>One</b><span id=x>Two</span></i></p>`, with the span expected under a
+reconstructed i. It does not implement full adoption-agency behavior; the
+separate furthest-block fixture remains a known gap. Test expectations are
+not a measured pass count until the actual suite passes.
+
+This lane requires an ordinary supported stack and accepts only class, id,
+lang, dir and title attribute sets. Existing parsed nodes remain unchanged
+when a context is unsupported. Incoming protected/unknown/raw/foreign/table,
+anchor/nobr, form/control/resource and unmodeled attribute contexts clear
+the active list before reconstruction. Repeated html/body attr merges also
+clear it, and current ancestor protection is checked on admission and
+orphan reconstruction. No node is detached or reparented; no foster-table
+metadata or tokenizer mode is changed. Authored allowed attributes can be
+copied on reconstruction just as ordinary HTML recovery does; no new
+URL/form/event/resource authority is cloned. This is not a CSS visibility
+or security policy, and is not an HTML sanitizer.
+
+The private active list is limited to min(open-depth limit, 128) NodeIds.
+The separate cumulative formatting work budget is min(64 × configured input
+byte limit, 8 Mi work units), precharging conservative stack/list search maxima, actual name and
+attribute lengths, complete bounded attribute-pair equality work, array
+removal shifts and cloned payload. Metadata-length inspection is bounded by
+the existing token/attribute limits; this is a conservative budget, not an
+exact observed operation count. The ordinary no-active text path does not walk the stack or create
+a second DOM buffer. Reconstruction checks the original node/depth/payload
+limits before fallible allocations; errors poison the parser and expose no
+partial document. All previously supported table/select/raw paths remain
+outside this scoped reconstruction lane. Full furthest-block adoption,
+foreign namespaces, and active formatting inside protected contexts need
+a separately reviewed tree/authority design.
 
 The next compatibility gate is a pinned upstream HTML tokenizer/tree corpus (e.g. html5lib/Web Platform Tests), plus differential tests against a conforming reference; record failures explicitly rather than calling this a complete web engine. Integrate with a standards-capable renderer only after the security/process architecture is settled.
 

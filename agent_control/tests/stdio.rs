@@ -487,7 +487,6 @@ fn actual_semantic_mcp_opt_in_pages_real_roles_and_revokes_old_contexts() {
     assert!(!fresh.to_string().contains("Semantic overview"));
 }
 
-
 #[test]
 fn semantic_node_uses_exact_existing_opt_in_projection_and_current_view() {
     let mut unapproved = Pipe::new(false);
@@ -543,7 +542,10 @@ fn semantic_node_uses_exact_existing_opt_in_projection_and_current_view() {
         );
         assert_eq!(response["isError"], false);
         assert!(response["structuredContent"]["next"].is_null());
-        response["structuredContent"]["rows"].as_array().unwrap().clone()
+        response["structuredContent"]["rows"]
+            .as_array()
+            .unwrap()
+            .clone()
     }
 
     let heading = query(&mut p, &context, "h1");
@@ -555,7 +557,10 @@ fn semantic_node_uses_exact_existing_opt_in_projection_and_current_view() {
         let row = lookup(&mut p, &context, id);
         assert_eq!(row, *rows.iter().find(|r| r["id"] == id).unwrap());
     }
-    assert_eq!(lookup(&mut p, &context, heading)["name"], "Semantic overview");
+    assert_eq!(
+        lookup(&mut p, &context, heading)["name"],
+        "Semantic overview"
+    );
     assert_eq!(
         lookup(&mut p, &context, protected)["states"]["protected"],
         true
@@ -589,14 +594,20 @@ fn semantic_node_uses_exact_existing_opt_in_projection_and_current_view() {
         .clone();
     assert_ne!(context, moved);
     assert_eq!(
-        p.call("browser.semantic_node", json!({"context":context,"id":heading}))["isError"],
+        p.call(
+            "browser.semantic_node",
+            json!({"context":context,"id":heading})
+        )["isError"],
         true
     );
     let moved_row = lookup(&mut p, &moved, heading);
     assert!(moved_row["bounds"].is_null());
     assert_eq!(
         moved_row,
-        *page(&mut p, &moved).iter().find(|r| r["id"] == heading).unwrap()
+        *page(&mut p, &moved)
+            .iter()
+            .find(|r| r["id"] == heading)
+            .unwrap()
     );
     let resized = p.call(
         "browser.set_viewport",
@@ -604,13 +615,19 @@ fn semantic_node_uses_exact_existing_opt_in_projection_and_current_view() {
     )["structuredContent"]["context"]
         .clone();
     assert_eq!(
-        p.call("browser.semantic_node", json!({"context":moved,"id":heading}))["isError"],
+        p.call(
+            "browser.semantic_node",
+            json!({"context":moved,"id":heading})
+        )["isError"],
         true
     );
     let resized_row = lookup(&mut p, &resized, heading);
     assert_eq!(
         resized_row,
-        *page(&mut p, &resized).iter().find(|r| r["id"] == heading).unwrap()
+        *page(&mut p, &resized)
+            .iter()
+            .find(|r| r["id"] == heading)
+            .unwrap()
     );
     let next = p.call(
         "browser.navigate",
@@ -618,7 +635,10 @@ fn semantic_node_uses_exact_existing_opt_in_projection_and_current_view() {
     )["structuredContent"]["context"]
         .clone();
     assert_eq!(
-        p.call("browser.semantic_node", json!({"context":resized,"id":heading}))["isError"],
+        p.call(
+            "browser.semantic_node",
+            json!({"context":resized,"id":heading})
+        )["isError"],
         true
     );
     let fresh = page(&mut p, &next);
